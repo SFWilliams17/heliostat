@@ -37,11 +37,22 @@ MAX_PENDING_SENDS = 4
 
 PIPELINE = (
     "pipewiresrc name=src target-object={serial} do-timestamp=true keepalive-time=1000 "
-    "! {convert} name=conv ! video/x-raw,format={format} "
-    "! x264enc name=enc tune=zerolatency speed-preset={preset} bitrate={bitrate} key-int-max=3600 {x264} "
-    "! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au "
+    "! {convert} name=conv ! {caps} "
+    "! {encoder} name=enc "
+    "! video/x-h264,profile={profile},stream-format=byte-stream,alignment=au "
     "! appsink name=sink emit-signals=true sync=false max-buffers=2 drop=false"
 )
+
+
+# Encoders, the converter that feeds each, and the raw caps between them. Every encoder is set for low delay:
+# no B-frames, no look-ahead, constant bitrate, one long key frame interval (the page asks for a key frame when it
+# needs one).
+ENCODERS = {
+    "x264": "x264enc tune=zerolatency speed-preset={preset} bitrate={bitrate} key-int-max=3600 {extra}",
+    "va": "vah264enc rate-control=cbr bitrate={bitrate} key-int-max=1024 b-frames=0 ref-frames=1 target-usage=7 {extra}",
+}
+CONVERTERS = {"x264": "videoconvert n-threads=4", "va": "vapostproc"}
+CAPS = {"va": "video/x-raw(memory:VAMemory),format=NV12"}
 
 
 class Session:
@@ -67,9 +78,12 @@ class Session:
     def start(self):
         node, connector = self.capture.start()
         print(f"capturing {connector} from PipeWire node {node}", flush=True)
-        description = PIPELINE.format(
-            serial=node_serial(node), convert=self.args.convert, format=self.args.format,
-            preset=self.args.preset, bitrate=self.args.bitrate, x264=self.args.x264)
+        args = self.args
+        encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=args.bitrate, extra=args.x264)
+        convert = args.convert or CONVERTERS[args.encoder]
+        caps = args.caps or (f"video/x-raw,format={args.format}" if args.encoder == "x264" else CAPS[args.encoder])
+        description = PIPELINE.format(serial=node_serial(node), convert=convert, caps=caps, encoder=encoder,
+                                      profile=args.profile)
         print("pipeline:", description, flush=True)
         self.pipe = Gst.parse_launch(description)
         self.sink = self.pipe.get_by_name("sink")
@@ -223,11 +237,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8082)
     parser.add_argument("--bitrate", type=int, default=8000, help="kbit/s")
+    parser.add_argument("--encoder", choices=sorted(ENCODERS), default="x264",
+                        help="x264 on the CPU, or va for the GPU through VA-API (AMD, Intel)")
     parser.add_argument("--preset", default="superfast", help="x264 speed preset")
-    parser.add_argument("--convert", default="videoconvert n-threads=4",
-                        help="GStreamer element (with properties) that converts the captured frames")
-    parser.add_argument("--format", default="I420", help="raw format handed to the encoder")
-    parser.add_argument("--x264", default="", help="extra x264enc properties, for example 'threads=4'")
+    parser.add_argument("--convert", default="",
+                        help="GStreamer element (with properties) that converts the captured frames; "
+                             "default depends on the encoder")
+    parser.add_argument("--format", default="I420", help="raw format handed to x264")
+    parser.add_argument("--caps", default="", help="raw caps between converter and encoder; overrides --format")
+    parser.add_argument("--profile", default="constrained-baseline", help="H.264 profile to ask the encoder for")
+    parser.add_argument("--x264", default="", help="extra encoder properties, for example 'threads=4'")
     args = parser.parse_args()
 
     Gst.init(None)

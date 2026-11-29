@@ -56,11 +56,21 @@ const decoder = new VideoDecoder({
   },
 });
 
-function configure() {
-  // Constrained baseline, level 4.2, as the sender asks x264 for. Annex B input, so no description.
-  decoder.configure({ codec: 'avc1.42c02a', optimizeForLatency: true, hardwareAcceleration: 'no-preference' });
+// The codec string comes from the stream's own sequence parameter set (profile, constraints, level), read from
+// the first key frame, so any encoder's H.264 profile decodes. Annex B input, so no description.
+let codec = null;
+function codecFromKeyFrame(bytes) {
+  for (let i = 0; i + 4 < bytes.length; i++) {
+    if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1 && (bytes[i + 3] & 0x1f) === 7) {
+      const hex = (b) => b.toString(16).padStart(2, '0');
+      return `avc1.${hex(bytes[i + 4])}${hex(bytes[i + 5])}${hex(bytes[i + 6])}`;
+    }
+  }
+  return null;
 }
-configure();
+function configure() {
+  if (codec) decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' });
+}
 
 ws.onopen = () => { window.heliostat.state = 'connected'; };
 ws.onclose = () => { window.heliostat.state = 'closed'; };
@@ -76,6 +86,11 @@ ws.onmessage = (event) => {
   const timestamp = Math.round(view.getFloat64(8, true));
   if (needKey && !key) return;
   needKey = false;
+  if (key) {
+    const found = codecFromKeyFrame(new Uint8Array(event.data, 16, Math.min(256, event.data.byteLength - 16)));
+    if (found && found !== codec) { codec = found; window.heliostat.codec = codec; configure(); }
+  }
+  if (!codec) { askForKeyFrame(); return; }
   // If the decoder falls behind, its queue is delay. Start again from the next key frame instead.
   if (decoder.decodeQueueSize > 3 && !key) { decodeQueueDrops++; askForKeyFrame(); return; }
   arrivedAt.set(timestamp, now);
