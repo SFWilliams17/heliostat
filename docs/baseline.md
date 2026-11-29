@@ -53,6 +53,59 @@ With the low-latency settings off (`?lowlatency=0`), two windows: jitter buffer 
 28.2 to 28.5 ms. No measurable difference. On a link with no delay or loss, Chrome's buffer is already as small as
 it gets. This setting needs a real or simulated internet link to show its effect.
 
+## Run 3: Selkies in Chrome, 29 Nov 2026
+
+Selkies at commit `bb123cfc` (pre-release build of that day, checksum verified), run unmodified in the same VM.
+
+Setup:
+
+- Desktop: Selkies' own headless Wayland compositor (software rendering), 1920x1080, with the same clock terminal
+  maximized. Selkies' mode for capturing an existing GNOME session (`--wayland-host-display`) was tried first and
+  delivered no frames: it never contacted GNOME's portal. That mode is three weeks old.
+- Encoder: x264, H.264 4:2:0 on the CPU, 60 fps target.
+- Transport: Selkies' default, a WebSocket carrying encoded frames, decoded in Chrome with WebCodecs and shown through
+  a `<video>` element fed by `MediaStreamTrackGenerator`.
+- Chrome 157 reached it through an SSH port forward (`localhost:8081`), because Selkies needs a secure page and
+  `localhost` counts as one. The forward adds a TCP hop on the same PC.
+- Measured by Selkies' own stats panel (host stages, decode, arrival to presentation) plus our own frame callback on
+  its `<video>` element (presentation to expected display), sampled over about 30 seconds.
+
+| Measure | Range across samples |
+|---|---|
+| Frame rate shown in Chrome | 50.8 to 51.8 fps |
+| Bitrate | 0.23 to 0.28 Mbit/s |
+| Host: encode | 2.5 to 2.9 ms |
+| Host: capture to sent | 2.8 to 3.2 ms |
+| Chrome: decode | 0.65 to 1.0 ms |
+| Chrome: arrival to presentation | 1.0 to 2.5 ms |
+| Chrome: presentation to expected display, average | 9.3 to 9.4 ms |
+| Chrome: presentation to expected display, 95th percentile | 12.2 to 12.5 ms |
+| Network round trip (through the forward) | 1.3 to 2.1 ms |
+| Lost frames | 0 |
+
+## Comparison: our trial against Selkies
+
+Same VM, same Chrome, same codec and encoder, CPU only. The desktops differ (GNOME against Selkies' own compositor),
+so the host column compares setups, not just code.
+
+| Stage | Our trial (WebRTC) | Selkies (WebSocket + WebCodecs) |
+|---|---|---|
+| Host: capture to packet sent | 10.7 to 12.2 ms | 2.8 to 3.2 ms |
+| Chrome: arrival to presentation | 17.3 to 18.2 ms | 1.0 to 2.5 ms |
+| Chrome: presentation to display | about 13 ms | about 9.4 ms |
+| Chrome: arrival to display | 30.3 to 33.3 ms | about 11 to 12 ms |
+| Host plus Chrome, excluding network | about 42 to 45 ms | about 14 to 15 ms |
+
+What it shows:
+
+- The biggest difference is in Chrome between a frame arriving and being handed to the screen: about 17 ms with
+  WebRTC, 1 to 2.5 ms with WebCodecs. WebRTC's jitter buffer (6 to 9 ms) and its own rendering queue account for it.
+  Turning the jitter buffer target to 0 did not remove it (Run 2).
+- On the host, Selkies sends a frame about 9 ms sooner. Our pipeline spent 4 to 6 ms in colour conversion alone, and
+  Selkies' encoder only works on what changed.
+- Caveat: a WebSocket runs over TCP. On a link with packet loss, a lost packet holds up every frame behind it, which
+  WebRTC avoids. These runs had no loss.
+
 ## Run 1: Sunshine to Moonlight reference, 29 Nov 2026
 
 Unmodified Sunshine (`738edb64`) in the same VM, on a headless sway desktop, x264 on the CPU, streamed to
@@ -71,7 +124,7 @@ Moonlight 6.1.0 on the same PC. Three runs of 20 to 30 seconds at 1920x1080.
 `tools/reference/baseline-moonlight.ps1` repeats it (needs the `sway-headless` and `sunshine-dev` services running
 in the VM instead of GNOME).
 
-## What the two runs say
+## What runs 1 and 2 say
 
 - Host side: GStreamer took about 12 ms from capture to packet, Sunshine about 22 ms. The desktops differ (GNOME
   against sway), so treat this as "GStreamer is not slower", not as a precise comparison.
