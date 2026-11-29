@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Heliostat trial sender, WebCodecs version: GNOME screen -> GStreamer -> H.264 frames over a WebSocket.
+
+The browser decodes the frames itself with WebCodecs, which skips WebRTC's jitter buffer and render queue.
+One viewer at a time. Serves the test page and the WebSocket on one port.
+
+Wire format, one binary WebSocket message per encoded frame (little-endian):
+    u8  kind        1 = video
+    u8  flags       bit 0 = key frame
+    u16 reserved
+    u32 frame id
+    f64 timestamp   microseconds, increasing
+    ... H.264 access unit, Annex B
+Text messages carry JSON: host timings from the sender, key frame requests from the page.
+"""
+import argparse
+import asyncio
+import json
+import pathlib
+import statistics
+import struct
+import threading
+
+import gi
+
+gi.require_version("Gst", "1.0")
+gi.require_version("GstVideo", "1.0")
+from aiohttp import web  # noqa: E402
+from gi.repository import GLib, Gst, GstVideo  # noqa: E402
+
+from mutter_capture import MutterCapture, node_serial  # noqa: E402
+
+HERE = pathlib.Path(__file__).parent
+HEADER = struct.Struct("<BBHId")
+FLAG_KEY = 1
+MAX_PENDING_SENDS = 4
+
+PIPELINE = (
+    "pipewiresrc name=src target-object={serial} do-timestamp=true keepalive-time=1000 "
+    "! videoconvert name=conv n-threads=4 ! video/x-raw,format=I420 "
+    "! x264enc name=enc tune=zerolatency speed-preset={preset} bitrate={bitrate} key-int-max=3600 "
+    "! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au "
+    "! appsink name=sink emit-signals=true sync=false max-buffers=2 drop=false"
+)
+
+
+class Session:
+    """One viewer: a capture, a pipeline and a WebSocket."""
+
+    def __init__(self, ws, loop, args):
+        self.ws = ws
+        self.loop = loop
+        self.args = args
+        self.capture = MutterCapture()
+        self.pipe = None
+        self.sink = None
+        self.frame_id = 0
+        self.pending = 0
+        self.waiting_for_key = False
+        self.frames = 0
+        self.dropped = 0
+        self.last_pts = {}
+        self.stage_ms = {}
+        self.lock = threading.Lock()
+        self.stats_timer = None
+
+    def start(self):
+        node, connector = self.capture.start()
+        print(f"capturing {connector} from PipeWire node {node}", flush=True)
+        self.pipe = Gst.parse_launch(PIPELINE.format(
+            serial=node_serial(node), preset=self.args.preset, bitrate=self.args.bitrate))
+        self.sink = self.pipe.get_by_name("sink")
+        self.sink.connect("new-sample", self.on_sample)
+        both = Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST
+        self.pipe.get_by_name("src").get_static_pad("src").add_probe(both, self.on_captured)
+        for element, stage in (("conv", "converted"), ("enc", "encoded")):
+            self.pipe.get_by_name(element).get_static_pad("src").add_probe(both, self.stage_probe, stage)
+        self.pipe.get_bus().add_signal_watch()
+        self.pipe.get_bus().connect("message::error", self.on_error)
+        self.pipe.set_state(Gst.State.PLAYING)
+        self.stats_timer = GLib.timeout_add(1000, self.report)
+
+    def stop(self):
+        if self.stats_timer:
+            GLib.source_remove(self.stats_timer)
+            self.stats_timer = None
+        if self.pipe:
+            self.pipe.set_state(Gst.State.NULL)
+            self.pipe = None
+        self.capture.stop()
+
+    def request_key_frame(self):
+        if self.sink:
+            event = GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0)
+            self.sink.send_event(event)
+
+    def handle(self, message):
+        if message.get("type") == "keyframe":
+            self.request_key_frame()
+
+    def on_error(self, _bus, message):
+        error, debug = message.parse_error()
+        print("pipeline error:", error.message, debug, flush=True)
+
+    # Sending
+
+    def on_sample(self, sink):
+        sample = sink.emit("pull-sample")
+        buffer = sample.get_buffer()
+        key = not buffer.has_flags(Gst.BufferFlags.DELTA_UNIT)
+        self.record_stage(sink.get_static_pad("sink"), buffer, "sent")
+
+        # TCP delivers everything in order, so a slow link builds a queue. When it does, skip frames until the
+        # next key frame rather than let delay pile up.
+        with self.lock:
+            if self.pending >= MAX_PENDING_SENDS and not key:
+                if not self.waiting_for_key:
+                    self.waiting_for_key = True
+                    GLib.idle_add(self.request_key_frame)
+                self.dropped += 1
+                return Gst.FlowReturn.OK
+            if self.waiting_for_key and not key:
+                self.dropped += 1
+                return Gst.FlowReturn.OK
+            self.waiting_for_key = False
+            self.pending += 1
+            self.frame_id += 1
+            frame_id = self.frame_id
+
+        ok, info = buffer.map(Gst.MapFlags.READ)
+        if not ok:
+            return Gst.FlowReturn.OK
+        try:
+            header = HEADER.pack(1, FLAG_KEY if key else 0, 0, frame_id, buffer.pts / 1000.0)
+            payload = header + bytes(info.data)
+        finally:
+            buffer.unmap(info)
+        future = asyncio.run_coroutine_threadsafe(self.ws.send_bytes(payload), self.loop)
+        future.add_done_callback(self.on_sent)
+        return Gst.FlowReturn.OK
+
+    def on_sent(self, _future):
+        with self.lock:
+            self.pending -= 1
+
+    # Host-side timing: how long after capture a frame reaches each stage.
+
+    def on_captured(self, _pad, _info):
+        with self.lock:
+            self.frames += 1
+        return Gst.PadProbeReturn.OK
+
+    def stage_probe(self, pad, info, stage):
+        if info.type & Gst.PadProbeType.BUFFER_LIST:
+            buffers = info.get_buffer_list()
+            buffer = buffers.get(0) if buffers.length() else None
+        else:
+            buffer = info.get_buffer()
+        if buffer is not None:
+            self.record_stage(pad, buffer, stage)
+        return Gst.PadProbeReturn.OK
+
+    def record_stage(self, pad, buffer, stage):
+        """Capture stamps each frame with the pipeline's running time; x264enc shifts timestamps, so the pad's
+        segment turns a timestamp back into running time before comparing it with the clock."""
+        clock = self.pipe.get_clock() if self.pipe else None
+        segment_event = pad.get_sticky_event(Gst.EventType.SEGMENT, 0)
+        if clock is None or segment_event is None or buffer.pts == Gst.CLOCK_TIME_NONE:
+            return
+        if self.last_pts.get(stage) == buffer.pts:
+            return
+        self.last_pts[stage] = buffer.pts
+        stamped = segment_event.parse_segment().to_running_time(Gst.Format.TIME, buffer.pts)
+        elapsed = (clock.get_time() - self.pipe.get_base_time() - stamped) / 1e6
+        with self.lock:
+            self.stage_ms.setdefault(stage, []).append(elapsed)
+
+    def report(self):
+        with self.lock:
+            stages, self.stage_ms = self.stage_ms, {}
+            frames, self.frames = self.frames, 0
+            dropped, self.dropped = self.dropped, 0
+        stats = {"type": "host", "capturedFps": frames, "droppedForQueue": dropped}
+        for stage, samples in stages.items():
+            samples.sort()
+            stats[stage] = {
+                "avg": round(statistics.fmean(samples), 2),
+                "p95": round(samples[max(0, int(len(samples) * 0.95) - 1)], 2),
+                "max": round(samples[-1], 2),
+            }
+        asyncio.run_coroutine_threadsafe(self.ws.send_str(json.dumps(stats)), self.loop)
+        return True
+
+
+async def websocket(request):
+    ws = web.WebSocketResponse(compress=False, max_msg_size=0)
+    await ws.prepare(request)
+    transport = request.transport
+    sock = transport.get_extra_info("socket") if transport else None
+    if sock is not None:
+        import socket
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    session = Session(ws, asyncio.get_running_loop(), request.app["args"])
+    try:
+        session.start()
+        async for message in ws:
+            if message.type == web.WSMsgType.TEXT:
+                session.handle(json.loads(message.data))
+    finally:
+        session.stop()
+    return ws
+
+
+async def index(_request):
+    return web.FileResponse(HERE / "webcodecs.html")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8082)
+    parser.add_argument("--bitrate", type=int, default=8000, help="kbit/s")
+    parser.add_argument("--preset", default="superfast")
+    args = parser.parse_args()
+
+    Gst.init(None)
+    threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
+    app = web.Application()
+    app["args"] = args
+    app.add_routes([web.get("/", index), web.get("/ws", websocket)])
+    web.run_app(app, port=args.port, print=lambda *_: print(f"listening on :{args.port}", flush=True))
+
+
+if __name__ == "__main__":
+    main()

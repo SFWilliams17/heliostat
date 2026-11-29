@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Heliostat trial (WebCodecs)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px/1.5 ui-monospace, Consolas, monospace; }
+  video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #meter { position: fixed; top: 8px; left: 8px; padding: 8px 10px; background: rgba(0, 0, 0, .75); white-space: pre; }
+</style>
+</head>
+<body>
+<video id="video" autoplay muted playsinline></video>
+<div id="meter">connecting…</div>
+<script>
+// Frames arrive over a WebSocket, are decoded here with WebCodecs and handed straight to a <video> element through
+// a track generator. There is no jitter buffer in this path.
+const video = document.getElementById('video');
+const meter = document.getElementById('meter');
+window.heliostat = { state: 'connecting', host: null, frames: null, decoder: null, errors: 0 };
+
+if (!window.isSecureContext || !('VideoDecoder' in window) || !('MediaStreamTrackGenerator' in window)) {
+  meter.textContent = 'Needs a secure page (https or localhost) in Chrome: WebCodecs or the track generator is missing.';
+  throw new Error('unsupported');
+}
+
+const generator = new MediaStreamTrackGenerator({ kind: 'video' });
+const writer = generator.writable.getWriter();
+video.srcObject = new MediaStream([generator]);
+
+// Per-frame bookkeeping, keyed by the frame's timestamp in microseconds.
+const arrivedAt = new Map();
+const decodedAt = new Map();
+const window_ms = 5000;
+let log = [];
+let decodeQueueDrops = 0;
+let sinkDrops = 0;
+let needKey = true;
+
+const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+ws.binaryType = 'arraybuffer';
+const askForKeyFrame = () => { needKey = true; if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'keyframe' })); };
+
+const decoder = new VideoDecoder({
+  output: (frame) => {
+    decodedAt.set(frame.timestamp, performance.now());
+    // The generator takes ownership of the frame. If it is backed up, drop this one: a newer frame is coming.
+    if (writer.desiredSize !== null && writer.desiredSize <= 0) { frame.close(); sinkDrops++; return; }
+    writer.write(frame).catch(() => {});
+  },
+  error: (e) => {
+    window.heliostat.errors++;
+    window.heliostat.state = 'decoder error: ' + e.message;
+    configure();
+    askForKeyFrame();
+  },
+});
+
+function configure() {
+  // Constrained baseline, level 4.2, as the sender asks x264 for. Annex B input, so no description.
+  decoder.configure({ codec: 'avc1.42c02a', optimizeForLatency: true, hardwareAcceleration: 'no-preference' });
+}
+configure();
+
+ws.onopen = () => { window.heliostat.state = 'connected'; };
+ws.onclose = () => { window.heliostat.state = 'closed'; };
+ws.onmessage = (event) => {
+  if (typeof event.data === 'string') {
+    const data = JSON.parse(event.data);
+    if (data.type === 'host') window.heliostat.host = data;
+    return;
+  }
+  const now = performance.now();
+  const view = new DataView(event.data);
+  const key = (view.getUint8(1) & 1) === 1;
+  const timestamp = Math.round(view.getFloat64(8, true));
+  if (needKey && !key) return;
+  needKey = false;
+  // If the decoder falls behind, its queue is delay. Start again from the next key frame instead.
+  if (decoder.decodeQueueSize > 3 && !key) { decodeQueueDrops++; askForKeyFrame(); return; }
+  arrivedAt.set(timestamp, now);
+  if (arrivedAt.size > 300) arrivedAt.delete(arrivedAt.keys().next().value);
+  if (decodedAt.size > 300) decodedAt.delete(decodedAt.keys().next().value);
+  decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data: new Uint8Array(event.data, 16) }));
+};
+
+// When a frame is handed to the compositor, and when it is expected on screen. The track generator carries the
+// frame's timestamp through as mediaTime, which links each callback to its arrival.
+function onFrame(now, meta) {
+  const timestamp = Math.round(meta.mediaTime * 1e6);
+  const arrived = arrivedAt.get(timestamp);
+  const decoded = decodedAt.get(timestamp);
+  if (arrived !== undefined) {
+    log.push({
+      at: now,
+      decode: decoded !== undefined ? decoded - arrived : NaN,
+      receiveToPresent: meta.presentationTime - arrived,
+      receiveToDisplay: meta.expectedDisplayTime - arrived,
+      presentToDisplay: meta.expectedDisplayTime - meta.presentationTime,
+      shown: meta.presentedFrames,
+    });
+  }
+  while (log.length && log[0].at < now - window_ms) log.shift();
+  video.requestVideoFrameCallback(onFrame);
+}
+video.requestVideoFrameCallback(onFrame);
+
+function summarize(values) {
+  values = values.filter((v) => Number.isFinite(v));
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const pick = (q) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
+  const avg = sorted.reduce((a, b) => a + b, 0) / sorted.length;
+  return { avg: +avg.toFixed(2), p50: +pick(0.5).toFixed(2), p95: +pick(0.95).toFixed(2), max: +sorted[sorted.length - 1].toFixed(2) };
+}
+
+setInterval(() => {
+  const span = log.length > 1 ? (log[log.length - 1].at - log[0].at) / 1000 : 0;
+  window.heliostat.frames = {
+    count: log.length,
+    shownFps: span ? +((log[log.length - 1].shown - log[0].shown) / span).toFixed(1) : 0,
+    decode: summarize(log.map((f) => f.decode)),
+    receiveToPresent: summarize(log.map((f) => f.receiveToPresent)),
+    receiveToDisplay: summarize(log.map((f) => f.receiveToDisplay)),
+    presentToDisplay: summarize(log.map((f) => f.presentToDisplay)),
+    decodeQueueDrops, sinkDrops,
+  };
+  const h = window.heliostat;
+  const f = h.frames;
+  const line = (label, s) => s ? `${label} avg ${s.avg}  p95 ${s.p95}  max ${s.max} ms` : `${label} –`;
+  const sent = h.host && h.host.sent;
+  meter.textContent = [
+    `${h.state}  WebCodecs  ${video.videoWidth}x${video.videoHeight}  ${f.shownFps} fps shown`,
+    line('decode           ', f.decode),
+    line('receive → present', f.receiveToPresent),
+    line('receive → display', f.receiveToDisplay),
+    sent ? `host capture → sent avg ${sent.avg}  p95 ${sent.p95}  max ${sent.max} ms  (${h.host.capturedFps} fps captured)` : 'host –',
+  ].join('\n');
+}, 1000);
+</script>
+</body>
+</html>
