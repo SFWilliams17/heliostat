@@ -126,13 +126,30 @@ runs the owner's other services: create, change or delete only container 480, an
 - `vah264enc` accepts `key-int-max` up to 1024; a larger value is ignored with only a warning. On this AMD driver
   it offers only constant bitrate.
 - In a bash script, `wait` with no arguments also waits for a background server it started. Wait on a PID.
-- Hyprland cannot run with only a GPU render device. Its backend library (aquamarine, checked at 0.11.0 and 0.16.0)
-  gets its buffer allocator either from a display device it can drive (`/dev/dri/card*`, as on a real screen) or
-  from a parent compositor when nested; its headless mode has none of its own. On proxmini the display device is
-  held by the host's own X server, so container 480 cannot have it. Nested in headless GNOME (which does not
-  announce its GPU device) and in headless sway (which does) both failed with "no allocator available" on Debian's
-  Hyprland 0.55.2; not yet tried with a newer Hyprland. GNOME, sway and other wlroots compositors run headless on the
-  render device alone.
+- Unpatched Hyprland cannot run with only a GPU render device. Its backend library (aquamarine, 0.11.0 to 0.16.0
+  and main) builds its buffer allocator from a display device (`/dev/dri/card*`) or a parent compositor; its headless
+  mode has no device of its own (`Headless.cpp` `drmFD()` returns -1). On proxmini the display device is held by the
+  host's X server, so container 480 cannot have it.
+- Nesting Hyprland fails for a different reason than it looks: aquamarine asks the parent for fixed protocol versions
+  (`wl_seat` 9, `xdg_wm_base` 6, `wl_compositor` 6, `Wayland.cpp`), and headless sway 1.10, Mutter 48 and Weston 14 all
+  offer lower ones, so the parent drops the connection and the error shows up later as "no allocator available".
+  Upstream knows (aquamarine issue 398); the fix was not merged. To see such errors, set both
+  `debug:disable_logs = false` and `debug:enable_stdout_logs = true`.
+- What works: `patches/aquamarine-headless-render-node.patch`. With it, `AQ_HEADLESS_RENDER_NODE=/dev/dri/renderD128`
+  gives the headless backend the render device. Verified in container 480 on 29 Nov 2026 with Hyprland 0.55.2 and a
+  patched aquamarine 0.11.0 built into `/opt/aq-rn`: a 1920x1080 headless output drawn by radeonsi, `grim` working, and
+  a portal screen cast delivering DMA-BUF frames to `vah264enc` at about 58 fps. The full setup (unit
+  `hyprland-headless.service`, `~/.config/hypr/hyprland-rn.conf`, `xdph.conf` with a picker script that chooses the
+  first screen, `~/.local/bin/hyprland-add-headless-output`) is in the container. Details that matter:
+  - Run a copy of the binary (`/opt/aq-rn/bin/Hyprland`): `/usr/bin/Hyprland` has `cap_sys_nice`, so the loader
+    ignores `LD_LIBRARY_PATH`.
+  - The headless output must be created after start (`hyprctl output create headless`); `exec-once` does not run
+    until an output exists.
+  - The unit needs `TimeoutStopSec=5`: a forked Hyprland child hangs on exit.
+  - `pipewiresrc` needs `stream-properties="props,media.type=Video"` for WirePlumber 0.5.8 to find the target, and a
+    `vapostproc` after it so the DMA-BUF format negotiates as linear.
+- Hyprland's portal has no remote input and the container has no `/dev/uinput`, so input on Hyprland goes through
+  its virtual keyboard and virtual pointer protocols.
 
 ## Rules
 
