@@ -37,12 +37,14 @@ Set by the owner on 29 Nov 2026, "for now":
 
 | Path | What it is |
 |---|---|
-| `trial/` | The first working stream: GNOME screen to Chrome. Python, about 300 lines. A trial, not the final design. |
+| `trial/` | The first working stream: a Wayland desktop to Chrome. Python. A trial, not the final design. |
+| `trial/portal_capture.py` | Screen capture through the desktop portal (Hyprland, GNOME, KDE). The sender's default. |
+| `patches/` | Patches we carry for other projects (aquamarine, so Hyprland runs headless on a render device) |
 | `trial/sender_ws.py` | Host program, WebCodecs version: capture, encode, frames over a WebSocket, host-side timing |
 | `trial/webcodecs.html` | Its Chrome page: WebCodecs decode, display through a track generator, timing meter |
 | `trial/sender.py` | Host program, WebRTC version, kept for comparison |
 | `trial/index.html` | Its Chrome page |
-| `trial/mutter_capture.py` | Screen capture on GNOME through Mutter's ScreenCast interface, used by both |
+| `trial/mutter_capture.py` | Screen capture on GNOME through Mutter's own interface, no permission dialog (`--capture mutter`; the WebRTC sender always uses it) |
 | `docs/ROADMAP.md` | Features ranked by payoff against effort |
 | `docs/baseline.md` | Measurements. Every optimization adds a before and after number here. |
 | `tools/reference/` | Script for the Sunshine-to-Moonlight reference measurement |
@@ -56,8 +58,11 @@ WebCodecs over a WebSocket (`sender_ws.py`, `webcodecs.html`). WebCodecs only ru
 reaches it through an SSH port forward to `localhost`. In the dev VM:
 
 ```sh
-cd ~/trial && python3 sender_ws.py --port 8082
+cd ~/trial && python3 sender_ws.py --port 8082 --capture mutter
 ```
+
+(The VM's desktop is GNOME, where the portal would wait for a permission dialog nobody can click, so the VM uses
+`--capture mutter`. The GPU container runs Hyprland and uses the default, `--capture portal`.)
 
 On the Windows PC, keep this running, then open `http://localhost:8082/` in Chrome:
 
@@ -100,8 +105,10 @@ runs the owner's other services: create, change or delete only container 480, an
 - Connect: `ssh -F C:/Hyper-V/heliostat-dev/ssh_config heliostat-gpu` (root, same key as the dev VM). Run the trial
   as user `dev`: `sudo -u dev ~/trial/serve.sh --encoder va` (or `--encoder x264`), then forward port 8082 to
   `localhost` on this PC as for the VM and open it in Chrome.
-- `gnome-headless` runs as a `systemctl --user` service of `dev` and draws on the GPU. `vainfo --display drm` shows
-  the encoders: H.264, HEVC and AV1.
+- The desktop is Hyprland: `hyprland-headless`, a `systemctl --user` service of `dev`, enabled, starting the patched
+  build in `/opt/aq-rn` (see the Hyprland notes below). `gnome-headless` is still installed but disabled; the two
+  services conflict, so start one or the other. Both draw on the GPU. `vainfo --display drm` shows the encoders:
+  H.264, HEVC and AV1.
 
 ## Things learned the hard way
 

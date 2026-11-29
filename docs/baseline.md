@@ -91,6 +91,37 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 7: Hyprland through the desktop portal (proxmini), 29 Nov 2026
+
+The trial now captures through the desktop portal instead of GNOME's own interface (`trial/portal_capture.py`,
+`sender_ws.py --capture portal`, now the default). The desktop is Hyprland 0.55.2 running headless on the render device
+with the patched aquamarine (`patches/aquamarine-headless-render-node.patch`), 1920x1080 at 60 Hz, same container,
+GPU, clock terminal and Chrome as Run 6. Frames come through `xdg-desktop-portal-hyprland` 1.4.1.
+
+Host only (`trial/bench_cpu.sh`, 16 second runs):
+
+| Encoder | Runs | Capture to sent, average | 95th percentile | Convert | Encode | Frame rate | Bitrate | CPU: sender |
+|---|---|---|---|---|---|---|---|---|
+| x264 (CPU) | 2 | 3.60 to 4.28 ms | 4.0 to 4.8 ms | 1.5 to 1.7 ms | 1.8 to 2.3 ms | 56 to 57 fps | 0.7 Mbit/s | 72 to 80% |
+| VA-API (GPU) | 2 | 7.39 to 7.40 ms | 7.5 ms | 0.07 ms | 7.15 ms | 58 fps | 7.7 Mbit/s | 4% |
+
+In Chrome, three 5 second windows each (the first CPU window had one start-up reading of -330 ms for receive to
+display, a mismatched frame, and is left out):
+
+| Encoder | Host: capture to sent | Chrome: receive to present | Chrome: receive to display | Frame rate shown |
+|---|---|---|---|---|
+| x264 (CPU) | 4.1 to 4.4 ms | 0.63 to 0.70 ms | 9.3 to 11.0 ms (p95 11.4 to 14.2) | 56 fps |
+| VA-API (GPU) | 7.4 ms | 0.52 to 0.53 ms | 9.1 to 10.7 ms (p95 11.4 to 14.1) | 58 fps |
+
+No dropped frames and no decoder errors.
+
+Compared with GNOME (Run 6): the host and Chrome numbers are the same within the noise, so moving to Hyprland costs
+nothing. Two differences: the CPU path now holds 56 fps where GNOME gave 37 to 42, and x264's bitrate is lower (0.7
+against 2.7 Mbit/s), most likely because Hyprland's screen here is only the terminal with no wallpaper or panel. The
+GPU encoder still fills its constant 7.7 Mbit/s.
+
+Totals from capture to on screen, excluding network: about 14 to 15 ms with x264, about 17 to 18 ms with the GPU.
+
 ## Run 6: real hardware with a GPU (proxmini), 29 Nov 2026
 
 The same sender and page, on a machine with a GPU instead of the GPU-less VM.
