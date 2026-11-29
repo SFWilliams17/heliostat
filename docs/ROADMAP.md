@@ -95,4 +95,11 @@ Full colour resolution, which removes the coloured fringes on small text.
 
 - Sunshine (`SunshineStream/Sunshine` on GitHub) is worth reading for its encoder settings per GPU vendor, its
   capture methods on Linux and its input handling. Read, do not copy.
-- Selkies is an existing GStreamer-based browser remote desktop. Not yet reviewed.
+- Selkies (`selkies-project/selkies`, MPL-2.0), reviewed 29 Nov 2026 at `bb123cfc`. It dropped GStreamer in
+  2.0 (8 Nov 2026) for its own Rust capture and encode library (`pixelflux`) and now streams over a WebSocket into
+  WebCodecs by default, with WebRTC optional. It already has most of this roadmap: a cursor drawn in the browser,
+  Pointer and Keyboard Lock with raw mouse, resolution following the window, error correction on WebRTC, and
+  capture of an existing GNOME or KDE session through the portal with input through libei (added 6 Nov 2026, so
+  new). It is large (about 460,000 lines of Rust and TypeScript) and aimed at containers, clusters and gaming as
+  well as desktops. In Chrome it shows frames through a `<video>` element fed by `MediaStreamTrackGenerator`.
+  MPL-2.0 is per file: a file copied from it stays MPL, the rest of Heliostat does not have to.
