@@ -53,6 +53,44 @@ With the low-latency settings off (`?lowlatency=0`), two windows: jitter buffer 
 28.2 to 28.5 ms. No measurable difference. On a link with no delay or loss, Chrome's buffer is already as small as
 it gets. This setting needs a real or simulated internet link to show its effect.
 
+## Run 4: our trial with WebCodecs over a WebSocket, 29 Nov 2026
+
+The change measured here: the same GStreamer host pipeline as Run 2 up to the encoder, but encoded frames go to the
+browser over a WebSocket instead of WebRTC, and Chrome decodes them with WebCodecs and hands them to a `<video>`
+element through `MediaStreamTrackGenerator` (`trial/sender_ws.py`, `trial/webcodecs.html`).
+
+Setup as Run 2 (GNOME, x264 `superfast` `zerolatency`, 1920x1080, Chrome 157), except that Chrome reached the page
+through an SSH port forward to `localhost`, as in Run 3, because WebCodecs only works on a secure page.
+
+Four 5 second windows:
+
+| Measure | Range across windows |
+|---|---|
+| Frame rate shown in Chrome | 44.3 to 48.3 fps |
+| Frame rate captured on the host | 45 to 48 fps |
+| Host: capture to sent, average | 11.2 to 15.0 ms |
+| Host: capture to sent, 95th percentile | 14.7 to 21.1 ms |
+| Host: of which colour conversion, average | 5.9 to 6.8 ms |
+| Chrome: decode, average | 0.70 to 1.01 ms |
+| Chrome: receive to present, average | 0.77 to 1.11 ms |
+| Chrome: receive to present, 95th percentile | 1.6 to 2.5 ms |
+| Chrome: receive to display, average | 9.25 to 9.77 ms |
+| Chrome: receive to display, 95th percentile | 12.5 to 13.9 ms |
+| Frames dropped (decoder queue, display sink, send queue) | 0, 0, 0 |
+| Decoder errors | 0 |
+
+### Before and after
+
+| Stage | Before: WebRTC (Run 2) | After: WebCodecs (Run 4) | Selkies (Run 3) |
+|---|---|---|---|
+| Host: capture to sent | 10.7 to 12.2 ms | 11.2 to 15.0 ms | 2.8 to 3.2 ms |
+| Chrome: receive to present | 17.3 to 18.2 ms | 0.77 to 1.11 ms | 1.0 to 2.5 ms |
+| Chrome: receive to display | 30.3 to 33.3 ms | 9.25 to 9.77 ms | about 11 to 12 ms |
+| Host plus Chrome, excluding network | about 42 to 45 ms | about 21 to 25 ms | about 14 to 15 ms |
+
+The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
+expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
+
 ## Run 3: Selkies in Chrome, 29 Nov 2026
 
 Selkies at commit `bb123cfc` (pre-release build of that day, checksum verified), run unmodified in the same VM.
