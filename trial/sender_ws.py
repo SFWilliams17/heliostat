@@ -37,8 +37,8 @@ MAX_PENDING_SENDS = 4
 
 PIPELINE = (
     "pipewiresrc name=src target-object={serial} do-timestamp=true keepalive-time=1000 "
-    "! videoconvert name=conv n-threads=4 ! video/x-raw,format=I420 "
-    "! x264enc name=enc tune=zerolatency speed-preset={preset} bitrate={bitrate} key-int-max=3600 "
+    "! {convert} name=conv ! video/x-raw,format={format} "
+    "! x264enc name=enc tune=zerolatency speed-preset={preset} bitrate={bitrate} key-int-max=3600 {x264} "
     "! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au "
     "! appsink name=sink emit-signals=true sync=false max-buffers=2 drop=false"
 )
@@ -67,14 +67,18 @@ class Session:
     def start(self):
         node, connector = self.capture.start()
         print(f"capturing {connector} from PipeWire node {node}", flush=True)
-        self.pipe = Gst.parse_launch(PIPELINE.format(
-            serial=node_serial(node), preset=self.args.preset, bitrate=self.args.bitrate))
+        description = PIPELINE.format(
+            serial=node_serial(node), convert=self.args.convert, format=self.args.format,
+            preset=self.args.preset, bitrate=self.args.bitrate, x264=self.args.x264)
+        print("pipeline:", description, flush=True)
+        self.pipe = Gst.parse_launch(description)
         self.sink = self.pipe.get_by_name("sink")
         self.sink.connect("new-sample", self.on_sample)
         both = Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST
         self.pipe.get_by_name("src").get_static_pad("src").add_probe(both, self.on_captured)
-        for element, stage in (("conv", "converted"), ("enc", "encoded")):
-            self.pipe.get_by_name(element).get_static_pad("src").add_probe(both, self.stage_probe, stage)
+        for element, pad, stage in (("conv", "sink", "toConvert"), ("conv", "src", "converted"),
+                                    ("enc", "src", "encoded")):
+            self.pipe.get_by_name(element).get_static_pad(pad).add_probe(both, self.stage_probe, stage)
         self.pipe.get_bus().add_signal_watch()
         self.pipe.get_bus().connect("message::error", self.on_error)
         self.pipe.set_state(Gst.State.PLAYING)
@@ -219,7 +223,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8082)
     parser.add_argument("--bitrate", type=int, default=8000, help="kbit/s")
-    parser.add_argument("--preset", default="superfast")
+    parser.add_argument("--preset", default="superfast", help="x264 speed preset")
+    parser.add_argument("--convert", default="videoconvert n-threads=4",
+                        help="GStreamer element (with properties) that converts the captured frames")
+    parser.add_argument("--format", default="I420", help="raw format handed to the encoder")
+    parser.add_argument("--x264", default="", help="extra x264enc properties, for example 'threads=4'")
     args = parser.parse_args()
 
     Gst.init(None)
