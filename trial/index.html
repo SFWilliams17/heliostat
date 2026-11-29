@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Heliostat trial</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px/1.5 ui-monospace, Consolas, monospace; }
+  video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #meter { position: fixed; top: 8px; left: 8px; padding: 8px 10px; background: rgba(0, 0, 0, .75); white-space: pre; }
+</style>
+</head>
+<body>
+<video id="video" autoplay muted playsinline></video>
+<div id="meter">connecting…</div>
+<script>
+const video = document.getElementById('video');
+const meter = document.getElementById('meter');
+const lowLatency = new URLSearchParams(location.search).get('lowlatency') !== '0';
+
+// Everything measured ends up here so a test can read it.
+window.heliostat = { lowLatency, host: null, rtc: null, frames: null, state: 'connecting' };
+
+const ws = new WebSocket(`ws://${location.host}/ws`);
+const pc = new RTCPeerConnection();
+const send = (message) => ws.send(JSON.stringify(message));
+
+pc.ontrack = (event) => {
+  if (lowLatency) {
+    // Ask Chrome not to hold frames back to smooth out network jitter.
+    event.receiver.jitterBufferTarget = 0;
+    if ('playoutDelayHint' in event.receiver) event.receiver.playoutDelayHint = 0;
+  }
+  video.srcObject = event.streams[0] || new MediaStream([event.track]);
+};
+pc.onicecandidate = (event) => {
+  if (event.candidate) send({ type: 'ice', sdpMLineIndex: event.candidate.sdpMLineIndex, candidate: event.candidate.candidate });
+};
+pc.onconnectionstatechange = () => { window.heliostat.state = pc.connectionState; };
+pc.ondatachannel = (event) => {
+  event.channel.onmessage = (message) => {
+    const data = JSON.parse(message.data);
+    if (data.type === 'host') window.heliostat.host = data;
+  };
+};
+
+ws.onmessage = async (event) => {
+  const message = JSON.parse(event.data);
+  if (message.type === 'offer') {
+    await pc.setRemoteDescription({ type: 'offer', sdp: message.sdp });
+    await pc.setLocalDescription(await pc.createAnswer());
+    send({ type: 'answer', sdp: pc.localDescription.sdp });
+  } else if (message.type === 'ice') {
+    await pc.addIceCandidate({ candidate: message.candidate, sdpMLineIndex: message.sdpMLineIndex });
+  } else if (message.type === 'error') {
+    window.heliostat.state = 'host error: ' + message.message;
+  }
+};
+
+// Per-frame timing from Chrome: when the frame's last packet arrived, and when it is due on screen.
+const window_ms = 5000;
+let frameLog = [];
+function onFrame(now, meta) {
+  if (meta.receiveTime !== undefined) {
+    frameLog.push({
+      at: now,
+      receiveToDisplay: meta.expectedDisplayTime - meta.receiveTime,
+      receiveToPresent: meta.presentationTime - meta.receiveTime,
+      decode: (meta.processingDuration || 0) * 1000,
+    });
+  }
+  while (frameLog.length && frameLog[0].at < now - window_ms) frameLog.shift();
+  video.requestVideoFrameCallback(onFrame);
+}
+video.requestVideoFrameCallback(onFrame);
+
+function summarize(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const pick = (q) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
+  const avg = sorted.reduce((a, b) => a + b, 0) / sorted.length;
+  return { avg: +avg.toFixed(2), p50: +pick(0.5).toFixed(2), p95: +pick(0.95).toFixed(2), max: +sorted[sorted.length - 1].toFixed(2) };
+}
+
+let previous = null;
+setInterval(async () => {
+  const report = await pc.getStats();
+  let inbound = null, pair = null;
+  report.forEach((entry) => {
+    if (entry.type === 'inbound-rtp' && entry.kind === 'video') inbound = entry;
+    if (entry.type === 'candidate-pair' && entry.nominated) pair = entry;
+  });
+  if (inbound) {
+    const delta = (key) => previous ? inbound[key] - previous[key] : 0;
+    const frames = delta('framesDecoded') || 1;
+    const emitted = delta('jitterBufferEmittedCount') || 1;
+    window.heliostat.rtc = {
+      codec: (report.get(inbound.codecId) || {}).mimeType,
+      size: `${inbound.frameWidth}x${inbound.frameHeight}`,
+      fps: inbound.framesPerSecond || 0,
+      decodeMs: +(delta('totalDecodeTime') / frames * 1000).toFixed(2),
+      jitterBufferMs: +(delta('jitterBufferDelay') / emitted * 1000).toFixed(2),
+      processingMs: +(delta('totalProcessingDelay') / frames * 1000).toFixed(2),
+      framesDropped: inbound.framesDropped,
+      packetsLost: inbound.packetsLost,
+      freezes: inbound.freezeCount,
+      kbps: Math.round(delta('bytesReceived') * 8 / 1000),
+      rttMs: pair && pair.currentRoundTripTime !== undefined ? +(pair.currentRoundTripTime * 1000).toFixed(2) : null,
+      decoder: inbound.decoderImplementation,
+    };
+    previous = inbound;
+  }
+  window.heliostat.frames = {
+    count: frameLog.length,
+    receiveToDisplay: summarize(frameLog.map((f) => f.receiveToDisplay)),
+    receiveToPresent: summarize(frameLog.map((f) => f.receiveToPresent)),
+    decode: summarize(frameLog.map((f) => f.decode)),
+  };
+  const h = window.heliostat;
+  const line = (label, s) => s ? `${label} avg ${s.avg}  p95 ${s.p95}  max ${s.max} ms` : `${label} –`;
+  meter.textContent = [
+    `${h.state}  low-latency ${lowLatency ? 'on' : 'off'}`,
+    h.rtc ? `${h.rtc.codec} ${h.rtc.size} ${h.rtc.fps} fps ${h.rtc.kbps} kbit/s  rtt ${h.rtc.rttMs} ms` : '',
+    h.rtc ? `jitter buffer ${h.rtc.jitterBufferMs} ms  decode ${h.rtc.decodeMs} ms  dropped ${h.rtc.framesDropped}  lost ${h.rtc.packetsLost}` : '',
+    line('receive → display', h.frames.receiveToDisplay),
+    h.host && h.host.packetized ? `host capture → packet avg ${h.host.packetized.avg}  p95 ${h.host.packetized.p95}  max ${h.host.packetized.max} ms  (${h.host.capturedFps} fps captured)` : 'host –',
+  ].join('\n');
+}, 1000);
+</script>
+</body>
+</html>
