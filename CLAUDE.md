@@ -85,6 +85,20 @@ CPUs, 8 GB RAM, 40 GB disk, no GPU. It is separate from the `fleet-*` VMs, which
   used for the reference measurement. Sunshine's test login is in `~/.config/heliostat-dev-creds` in the VM. Do not
   print it.
 
+## GPU test container (proxmini)
+
+For anything that needs a GPU, use container 480 `heliostat-gpu` on the owner's Proxmox host `proxmini`. Proxmini also
+runs the owner's other services: create, change or delete only container 480, and nothing on the host itself.
+
+- Debian 13, 8 cores, 8 GB RAM, 24 GB disk, LAN address 192.0.2.13 (DHCP). Radeon 780M shared in through
+  `dev0: /dev/dri/renderD128,gid=992` (992 is the container's `render` group). Starts only when asked (`onboot 0`).
+- Start and stop it from this PC: `ssh proxmini pct start 480`, `ssh proxmini pct shutdown 480`. Stop it when idle.
+- Connect: `ssh -F C:/Hyper-V/heliostat-dev/ssh_config heliostat-gpu` (root, same key as the dev VM). Run the trial
+  as user `dev`: `sudo -u dev ~/trial/serve.sh --encoder va` (or `--encoder x264`), then forward port 8082 to
+  `localhost` on this PC as for the VM and open it in Chrome.
+- `gnome-headless` runs as a `systemctl --user` service of `dev` and draws on the GPU. `vainfo --display drm` shows
+  the encoders: H.264, HEVC and AV1.
+
 ## Things learned the hard way
 
 - PipeWire's session manager links a client to a node by the node's serial number, not the id that GNOME or the
@@ -103,6 +117,11 @@ CPUs, 8 GB RAM, 40 GB disk, no GPU. It is separate from the `fleet-*` VMs, which
   target at 0. WebCodecs into a `MediaStreamTrackGenerator` takes about 1 ms (`docs/baseline.md`, Run 4).
 - With a track generator, `requestVideoFrameCallback`'s `mediaTime` is the `VideoFrame`'s timestamp in seconds, which
   is how a displayed frame is matched to its arrival.
+- Host timings from the GPU-less VM are not representative: the same pipeline took 11 to 15 ms there and about 4 ms
+  on real hardware. Measure host changes on `heliostat-gpu`.
+- `vah264enc` accepts `key-int-max` up to 1024; a larger value is ignored with only a warning. On this AMD driver
+  it offers only constant bitrate.
+- In a bash script, `wait` with no arguments also waits for a background server it started. Wait on a PID.
 
 ## Rules
 

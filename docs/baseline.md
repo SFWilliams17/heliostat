@@ -91,6 +91,53 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 6: real hardware with a GPU (proxmini), 29 Nov 2026
+
+The same sender and page, on a machine with a GPU instead of the GPU-less VM.
+
+Setup:
+
+- Host: container `heliostat-gpu` (ID 480) on proxmini. AMD Ryzen 7 255 (8 of 16 threads given to the container),
+  8 GB RAM, Radeon 780M integrated GPU shared into the container through its render device.
+- Desktop: GNOME Shell 48 with no monitor, 1920x1080 at 60 Hz, drawing on the GPU. Same clock terminal.
+- Encoders: x264 on the CPU (`superfast`, `zerolatency`, as before) and the GPU's H.264 encoder through VA-API
+  (`vapostproc` then `vah264enc`, constant bitrate 8 Mbit/s, no B-frames, one reference frame, fastest setting).
+  Mesa 25.0.7, GStreamer 1.26.2.
+- Client: Chrome 157 on the Windows PC over the LAN, through an SSH port forward to `localhost` (WebCodecs needs a
+  secure page).
+
+Host only (`trial/bench_cpu.sh`, 16 second runs, CPU sampled over 5 seconds in each run; 100% is one core):
+
+| Encoder | Runs | Capture to sent, average | 95th percentile | Convert | Encode | Frame rate | Bitrate | CPU: sender, GNOME |
+|---|---|---|---|---|---|---|---|---|
+| x264 (CPU) | 2 | 4.02 to 4.04 ms | 4.6 ms | 1.5 ms | 2.3 ms | 42 fps | 2.6 to 2.7 Mbit/s | 61 to 64%, 10% |
+| VA-API (GPU) | 2 | 6.2 to 7.4 ms | 6.4 to 7.5 ms | 0.1 ms | 5.9 to 7.2 ms | 56 to 58 fps | 7.5 to 7.7 Mbit/s | 4 to 8%, 2 to 3% |
+| VA-API, 4 slices | 1 | 8.46 ms | 9.9 ms | 0.1 ms | 8.2 ms | 56 fps | 7.5 Mbit/s | 4%, 3% |
+
+In Chrome, three 5 second windows each:
+
+| Encoder | Host: capture to sent | Chrome: receive to present | Chrome: receive to display | Frame rate shown |
+|---|---|---|---|---|
+| x264 (CPU) | 3.8 to 4.1 ms | 0.65 to 0.74 ms | 10.7 to 11.0 ms (p95 14.2) | 37 to 42 fps |
+| VA-API (GPU) | 7.4 to 7.5 ms | 0.59 to 0.61 ms | 7.5 to 7.7 ms (p95 10.4) | 58 fps |
+
+No dropped frames and no decoder errors in either.
+
+What it shows:
+
+- On real hardware our pipeline is as fast as Selkies: about 15 ms from capture to on screen either way, against 14
+  to 15 ms for Selkies in the VM. The VM's 11 to 15 ms host time (Runs 4 and 5) came from the VM, not the pipeline.
+- The CPU encoder is about 3 ms quicker on the host; the GPU encoder uses about a tenth of the CPU and kept the full
+  frame rate. Chrome's receive-to-display is shorter for the GPU run, most likely because frames arrive at 58 instead
+  of about 40 per second, so each waits less for the next screen refresh. Total delay ends up about equal.
+- Settings that made no difference on the GPU encoder: `target-usage` 4 against 7, and asking for VBR or CQP (the
+  driver offers only CBR, so those requests are ignored). Capturing straight into GPU memory (`memory:DMABuf`) ran no
+  faster. Four slices was slower.
+- The GPU encoder fills its constant bitrate (7.5 Mbit/s for a mostly still screen, against 2.7 for x264). That is
+  wasted bandwidth on an internet link; it needs a variable rate mode or frames skipped when nothing changed.
+- On shutdown the GPU encoder logs "Failed to push one frame". It appears when the pipeline is stopped and has not
+  affected a stream.
+
 ## Run 5: host pipeline settings, 29 Nov 2026
 
 Host side only, measured with `trial/host_bench.py` (connects to `sender_ws.py` without a browser and averages the

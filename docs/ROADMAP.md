@@ -14,7 +14,12 @@ against about 3 ms in Selkies. That puts host speed near the top.
 
 ## 0a. Faster host pipeline
 
-Close the 9 ms gap to Selkies on the host. Tuning GStreamer's stock elements on the CPU did not help (Run 5): the
+Mostly answered by Run 6: on real hardware the pipeline is level with Selkies, about 15 ms from capture to on screen
+with either the CPU or the GPU encoder. The gap measured in the VM came from the VM. Left to do: stop the GPU
+encoder filling its bitrate on a still screen (it sent 7.5 Mbit/s where x264 sent 2.7), and choose between the CPU
+encoder (about 3 ms quicker on the host) and the GPU encoder (a tenth of the CPU, steadier frame rate) per host.
+
+Notes from the VM runs, kept for the CPU fallback: Tuning GStreamer's stock elements on the CPU did not help (Run 5): the
 time is 3.5 to 3.8 ms converting colour and 6 to 7 ms encoding, and no converter or x264 setting moved it beyond the
 noise. What is left needs more than settings:
 
