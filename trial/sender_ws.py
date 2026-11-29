@@ -29,6 +29,7 @@ from aiohttp import web  # noqa: E402
 from gi.repository import GLib, Gst, GstVideo  # noqa: E402
 
 from mutter_capture import MutterCapture, node_serial  # noqa: E402
+from portal_capture import STREAM_PROPERTIES, PortalCapture  # noqa: E402
 
 HERE = pathlib.Path(__file__).parent
 HEADER = struct.Struct("<BBHId")
@@ -36,7 +37,7 @@ FLAG_KEY = 1
 MAX_PENDING_SENDS = 4
 
 PIPELINE = (
-    "pipewiresrc name=src target-object={serial} do-timestamp=true keepalive-time=1000 "
+    "pipewiresrc name=src {source} do-timestamp=true keepalive-time=1000 "
     "! {convert} name=conv ! {caps} "
     "! {encoder} name=enc "
     "! video/x-h264,profile={profile},stream-format=byte-stream,alignment=au "
@@ -62,7 +63,7 @@ class Session:
         self.ws = ws
         self.loop = loop
         self.args = args
-        self.capture = MutterCapture()
+        self.capture = PortalCapture() if args.capture == "portal" else MutterCapture()
         self.pipe = None
         self.sink = None
         self.frame_id = 0
@@ -76,13 +77,19 @@ class Session:
         self.stats_timer = None
 
     def start(self):
-        node, connector = self.capture.start()
-        print(f"capturing {connector} from PipeWire node {node}", flush=True)
         args = self.args
+        if args.capture == "portal":
+            fd, serial, size = self.capture.start()
+            print(f"capturing through the portal: PipeWire stream {serial}, size {size}", flush=True)
+            source = f'fd={fd} target-object={serial} stream-properties="{STREAM_PROPERTIES}"'
+        else:
+            node, connector = self.capture.start()
+            print(f"capturing {connector} from PipeWire node {node}", flush=True)
+            source = f"target-object={node_serial(node)}"
         encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=args.bitrate, extra=args.x264)
         convert = args.convert or CONVERTERS[args.encoder]
         caps = args.caps or (f"video/x-raw,format={args.format}" if args.encoder == "x264" else CAPS[args.encoder])
-        description = PIPELINE.format(serial=node_serial(node), convert=convert, caps=caps, encoder=encoder,
+        description = PIPELINE.format(source=source, convert=convert, caps=caps, encoder=encoder,
                                       profile=args.profile)
         print("pipeline:", description, flush=True)
         self.pipe = Gst.parse_launch(description)
@@ -237,6 +244,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8082)
     parser.add_argument("--bitrate", type=int, default=8000, help="kbit/s")
+    parser.add_argument("--capture", choices=["portal", "mutter"], default="portal",
+                        help="portal: the desktop portal (Hyprland, GNOME, KDE); mutter: GNOME's own interface")
     parser.add_argument("--encoder", choices=sorted(ENCODERS), default="x264",
                         help="x264 on the CPU, or va for the GPU through VA-API (AMD, Intel)")
     parser.add_argument("--preset", default="superfast", help="x264 speed preset")
