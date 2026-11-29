@@ -3,8 +3,24 @@
 Ranked by payoff against effort, best first. The base is GStreamer. Paths marked (new) do not exist yet and are
 proposed names. `trial/` holds the first working stream; see `docs/baseline.md` for its numbers.
 
-The baseline showed where the delay is: the host takes about 12 ms, Chrome takes about 30 ms from receiving a frame
-to showing it. That is why the items that change how Chrome receives and shows frames rank high.
+Where the delay is now (`docs/baseline.md`, Run 4): switching from WebRTC to WebCodecs over a WebSocket cut Chrome's
+part from about 30 ms to under 10 ms. The host now takes the larger share, about 11 to 15 ms from capture to sent,
+against about 3 ms in Selkies. That puts host speed near the top.
+
+## Done
+
+- WebCodecs decode in Chrome, frames over a WebSocket (29 Nov 2026). Before and after in `docs/baseline.md`. The
+  WebSocket is TCP, so a lost packet holds up the frames behind it; item 5 replaces it for internet use.
+
+## 0a. Faster host pipeline
+
+Close the 9 ms gap to Selkies on the host before adding features that add work there.
+
+- Colour conversion takes 6 to 7 ms. Options to measure one at a time: ask PipeWire for a format the encoder takes
+  directly, convert on the GPU where there is one, and the encoder parts that accept RGB.
+- Encode only what changed, and tune x264 for screen content.
+- Payoff: up to about 9 ms. Effort: small to medium.
+- Files: `trial/sender_ws.py`, `trial/mutter_capture.py`.
 
 ## 0. Turn the trial into the real sender (prerequisite)
 
@@ -40,17 +56,11 @@ movement shows with no network delay.
 - Files: `trial/mutter_capture.py` (cursor mode), `host/cursor.py` (new: read cursor metadata from PipeWire),
   `trial/sender.py` (send it), `trial/index.html` (draw it).
 
-## 3. WebRTC low-latency mode
+## 3. WebRTC low-latency mode (dropped for video)
 
-Playout-delay extension with minimum 0 on the host's video packets, `jitterBufferTarget = 0` in the browser, audio
-and video in separate streams.
-
-- Payoff: unknown until measured on a real link. On the test link it changed nothing, because Chrome's buffer was
-  already minimal. It should matter once there is jitter.
-- Effort: small for the browser half (done in the trial). Medium for the host half: stock GStreamer has no
-  playout-delay part, so we write a small one.
-- Files: `trial/index.html`, `host/playout_delay.py` (new).
-- Needs first: a way to add delay, jitter and loss to the test link, so the effect can be measured.
+Video no longer goes through WebRTC's media path, so the playout-delay and jitter-buffer settings no longer apply to
+it. With them on, WebRTC still added about 17 ms that WebCodecs does not (Runs 2 and 4). They may still matter for
+audio if audio goes over WebRTC; that is decided with audio in item 0.
 
 ## 4. Host resolution follows the browser window
 
@@ -62,16 +72,16 @@ Resizing the Chrome window changes the host screen to match, so the picture is n
 - Files: `trial/mutter_capture.py` (record a virtual screen instead of a monitor), `trial/sender.py` (renegotiate
   size), `trial/index.html` (report window size).
 
-## 5. WebCodecs decode over unreliable datagrams with our own error correction
+## 5. Unreliable datagrams with our own error correction
 
-Replace Chrome's WebRTC video path with our own: frames sent as datagrams, decoded with WebCodecs, lost packets
-repaired by our own error correction.
+WebCodecs decode is done (see Done). What remains is the transport: replace the WebSocket with datagrams (WebTransport
+or a WebRTC data channel set to unreliable), with our own error correction, so a lost packet over the internet does
+not hold up later frames.
 
-- Payoff: the highest ceiling. This is the item aimed at the 30 ms Chrome spends between receiving and showing a
-  frame, and it unlocks 4:4:4.
-- Effort: the largest. A transport on the host, and receive, repair, decode and presentation code in the browser.
-- Files: `host/transport/` (new), `web/worker.js` (new), `trial/sender.py` (take encoded frames out of the pipeline).
-- Before building: a short test of how fast Chrome can show a WebCodecs-decoded frame, to confirm the gain is real.
+- Payoff: high on a real internet link with loss. None on the test link, which has no loss.
+- Effort: large. A datagram transport on the host, and receive and repair code in the browser.
+- Files: `host/transport/` (new), `trial/sender_ws.py`, `trial/webcodecs.html`.
+- Needs first: a way to add delay, jitter and loss to the test link, so the gain can be measured.
 
 ## 6. Encode only on change, and build to lossless
 

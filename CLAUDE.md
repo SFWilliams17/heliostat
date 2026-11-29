@@ -34,23 +34,37 @@ Set by the owner on 29 Nov 2026, "for now":
 | Path | What it is |
 |---|---|
 | `trial/` | The first working stream: GNOME screen to Chrome. Python, about 300 lines. A trial, not the final design. |
-| `trial/sender.py` | Host program: capture, encode, WebRTC, signalling, host-side timing |
-| `trial/mutter_capture.py` | Screen capture on GNOME through Mutter's ScreenCast interface |
-| `trial/index.html` | The Chrome page: video, signalling and the timing meter |
+| `trial/sender_ws.py` | Host program, WebCodecs version: capture, encode, frames over a WebSocket, host-side timing |
+| `trial/webcodecs.html` | Its Chrome page: WebCodecs decode, display through a track generator, timing meter |
+| `trial/sender.py` | Host program, WebRTC version, kept for comparison |
+| `trial/index.html` | Its Chrome page |
+| `trial/mutter_capture.py` | Screen capture on GNOME through Mutter's ScreenCast interface, used by both |
 | `docs/ROADMAP.md` | Features ranked by payoff against effort |
 | `docs/baseline.md` | Measurements. Every optimization adds a before and after number here. |
 | `tools/reference/` | Script for the Sunshine-to-Moonlight reference measurement |
 
 ## Run the trial
 
-In the dev VM, with the GNOME session running:
+There are two senders with the same capture and encoder. The WebCodecs one is the current direction; the WebRTC one is
+kept for comparison.
+
+WebCodecs over a WebSocket (`sender_ws.py`, `webcodecs.html`). WebCodecs only runs on a secure page, so Chrome
+reaches it through an SSH port forward to `localhost`. In the dev VM:
 
 ```sh
-cd ~/trial && python3 sender.py --port 8080
+cd ~/trial && python3 sender_ws.py --port 8082
 ```
 
-Then open `http://heliostat-dev.mshome.net:8080/` in Chrome on the Windows PC. The meter is in the top left, and the
-same numbers are in `window.heliostat` for scripts. Add `?lowlatency=0` to turn the low-latency settings off.
+On the Windows PC, keep this running, then open `http://localhost:8082/` in Chrome:
+
+```powershell
+ssh -F C:/Hyper-V/heliostat-dev/ssh_config -N -L 127.0.0.1:8082:127.0.0.1:8082 heliostat-dev
+```
+
+WebRTC (`sender.py`, `index.html`): run `python3 sender.py --port 8080` in the VM and open
+`http://heliostat-dev.mshome.net:8080/`. Add `?lowlatency=0` to turn the low-latency settings off.
+
+Both pages show a meter in the top left, and the same numbers are in `window.heliostat` for scripts.
 
 Packages it needs on Debian 13: `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice gstreamer1.0-pipewire python3-gi
@@ -83,7 +97,12 @@ CPUs, 8 GB RAM, 40 GB disk, no GPU. It is separate from the `fleet-*` VMs, which
   also offers no cursor-as-metadata mode. GNOME's capture works without a GPU.
 - Stock GStreamer 1.26 has no part for WebRTC's playout-delay extension, and Debian 13 does not package the newer
   Rust WebRTC parts (`webrtcsink`).
-- `pkill -f "python3 sender.py"` over ssh kills the ssh command itself. Use `pkill -f sender\\.py`.
+- `pkill -f "python3 sender.py"` over ssh kills the ssh command itself, because the pattern is in its own command
+  line. Write the pattern so it does not match itself: `pkill -f "sender_ws[.]py"`.
+- Chrome's WebRTC receive path adds about 17 ms between a frame arriving and being shown, even with the jitter buffer
+  target at 0. WebCodecs into a `MediaStreamTrackGenerator` takes about 1 ms (`docs/baseline.md`, Run 4).
+- With a track generator, `requestVideoFrameCallback`'s `mediaTime` is the `VideoFrame`'s timestamp in seconds, which
+  is how a displayed frame is matched to its arrival.
 
 ## Rules
 
