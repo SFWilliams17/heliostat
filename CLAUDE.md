@@ -16,6 +16,10 @@ The owner is not a programmer. Explain decisions in plain language and give exac
 Set by the owner on 29 Nov 2026, "for now":
 
 - Wayland only. X11 is not a target.
+- The desktop will probably be Hyprland (owner, 29 Nov 2026). The trial still captures GNOME; Hyprland's portal
+  (`xdg-desktop-portal-hyprland`) offers screen capture but no remote input, so input will go through Wayland's
+  virtual keyboard and pointer protocols. Hyprland packages: Arch 0.57.2, Debian 13 backports 0.55.2, Ubuntu 26.04
+  0.53.3.
 - Current Debian, Ubuntu and Arch.
 - Any GPU. A feature may not depend on one vendor. GStreamer has an encoder part for each (VA-API for AMD and Intel,
   NVENC for NVIDIA, Vulkan Video) and x264 on the CPU as the fallback.
@@ -122,6 +126,13 @@ runs the owner's other services: create, change or delete only container 480, an
 - `vah264enc` accepts `key-int-max` up to 1024; a larger value is ignored with only a warning. On this AMD driver
   it offers only constant bitrate.
 - In a bash script, `wait` with no arguments also waits for a background server it started. Wait on a PID.
+- Hyprland cannot run with only a GPU render device. Its backend library (aquamarine, checked at 0.11.0 and 0.16.0)
+  gets its buffer allocator either from a display device it can drive (`/dev/dri/card*`, as on a real screen) or
+  from a parent compositor when nested; its headless mode has none of its own. On proxmini the display device is
+  held by the host's own X server, so container 480 cannot have it. Nested in headless GNOME (which does not
+  announce its GPU device) and in headless sway (which does) both failed with "no allocator available" on Debian's
+  Hyprland 0.55.2; not yet tried with a newer Hyprland. GNOME, sway and other wlroots compositors run headless on the
+  render device alone.
 
 ## Rules
 
