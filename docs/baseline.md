@@ -91,6 +91,41 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 5: host pipeline settings, 29 Nov 2026
+
+Host side only, measured with `trial/host_bench.py` (connects to `sender_ws.py` without a browser and averages the
+host's own timings). Same VM, GNOME desktop and clock terminal as Run 4. Runs of 15 or 20 seconds.
+
+Where the time goes in the current pipeline (two runs): about 0.6 to 1.0 ms from capture to the converter, 3.5 to
+3.8 ms converting BGRA to I420, 6 to 7 ms encoding, under 0.2 ms handing the frame to the socket. While streaming,
+GNOME's software drawing used about 2.2 of the 6 cores and the sender about 1.3; 35% of the CPU was idle.
+
+| Variant | Runs | Capture to sent, average | Result |
+|---|---|---|---|
+| Current: `videoconvert n-threads=4`, I420, x264 `superfast` | 5 | 10.7 to 14.2 ms | before |
+| `videoconvert n-threads=6` | 2 | 14.0 to 14.6 ms | no gain |
+| `chroma-resampler=nearest` | 2 | 13.2 to 13.7 ms | no gain |
+| `chroma-resampler=nearest dither=none` | 2 | 11.9 to 13.8 ms | no gain |
+| NV12 instead of I420 | 2 | 13.7 to 14.2 ms | no gain |
+| `videoconvert n-threads=1` | 2 | 18.6 to 22.0 ms | worse |
+| x264 `ultrafast` | 2 | 10.6 to 12.0 ms | within noise |
+| x264 `superfast threads=4` | 2 | 10.7 to 11.0 ms | within noise |
+| x264 `ultrafast threads=4` | 2 | 10.1 to 10.3 ms | tested further below |
+
+Interleaved before and after, four runs each, alternating to cancel drift:
+
+| | Capture to sent, average | 95th percentile | Encode | Bitrate |
+|---|---|---|---|---|
+| Before: `superfast` | 11.96 ms (10.19 to 12.97) | 16.55 ms | 6.40 ms | 460 kbit/s |
+| After: `ultrafast threads=4` | 11.41 ms (10.70 to 12.02) | 15.55 ms | 5.88 ms | 583 kbit/s |
+
+0.5 ms with overlapping ranges, for 27% more bitrate. Not adopted. The defaults stay as they were.
+
+Why Selkies is faster here (from its source, `crates/pixelflux/src/encoders/software.rs`): it already uses
+`ultrafast` and `zerolatency`, so presets are not the difference. It passes the compositor's damage to x264 as
+per-block "unchanged" hints, so x264 skips those blocks without analysing them, and it converts colour with a SIMD
+library it measured as faster than libyuv. GStreamer's `x264enc` exposes neither.
+
 ## Run 3: Selkies in Chrome, 29 Nov 2026
 
 Selkies at commit `bb123cfc` (pre-release build of that day, checksum verified), run unmodified in the same VM.

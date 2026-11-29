@@ -14,13 +14,20 @@ against about 3 ms in Selkies. That puts host speed near the top.
 
 ## 0a. Faster host pipeline
 
-Close the 9 ms gap to Selkies on the host before adding features that add work there.
+Close the 9 ms gap to Selkies on the host. Tuning GStreamer's stock elements on the CPU did not help (Run 5): the
+time is 3.5 to 3.8 ms converting colour and 6 to 7 ms encoding, and no converter or x264 setting moved it beyond the
+noise. What is left needs more than settings:
 
-- Colour conversion takes 6 to 7 ms. Options to measure one at a time: ask PipeWire for a format the encoder takes
-  directly, convert on the GPU where there is one, and the encoder parts that accept RGB.
-- Encode only what changed, and tune x264 for screen content.
-- Payoff: up to about 9 ms. Effort: small to medium.
-- Files: `trial/sender_ws.py`, `trial/mutter_capture.py`.
+- On a host with a GPU: convert and encode on the GPU (`vapostproc` and `vah264enc` for AMD and Intel,
+  `nvh264enc` for NVIDIA). This is the main target, since hosts are expected to have a GPU. It can only be measured
+  on a Linux machine with a GPU; the dev VM has none.
+- On the CPU fallback: pass the compositor's damage to x264 so unchanged blocks are skipped, and use a faster
+  colour converter, as Selkies does. Stock `x264enc` cannot do this, so it means a small encoder element or calling
+  x264 directly.
+- Payoff: up to about 9 ms. Effort: medium for the GPU path, larger for the CPU path.
+- Files: `trial/sender_ws.py`, an encoder element (new).
+- Tooling: `trial/host_bench.py` measures host settings without a browser; `sender_ws.py` takes `--convert`,
+  `--format`, `--preset` and `--x264` to switch them.
 
 ## 0. Turn the trial into the real sender (prerequisite)
 
