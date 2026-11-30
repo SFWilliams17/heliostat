@@ -51,7 +51,8 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/webcodecs.html` | Its Chrome page: WebCodecs decode, display through a track generator, timing meter |
 | `trial/flow_control.py` | Bitrate and frame skipping from the page's per-frame acknowledgements (`test_flow_control.py`) |
 | `trial/datagram_transport.py` | Video over WebTransport datagrams: QUIC server, packets with XOR parity, the `heliostat-steady` window (`test_datagram_fec.py`) |
-| `trial/datagram.js` | The page's side: rebuilds frames from datagrams, hands them on in order, acknowledges or gives up each |
+| `trial/datagram.js` | The page's side: rebuilds frames from datagrams, hands them on in order, acknowledges or gives up each; sends input as datagrams |
+| `trial/input_datagrams.py` | Applies input that arrives as datagrams in order and once each (`test_input_datagrams.py`) |
 | `trial/sender.py` | Host program, WebRTC version, kept for comparison |
 | `trial/index.html` | Its Chrome page |
 | `trial/mutter_capture.py` | Screen capture on GNOME through Mutter's own interface, no permission dialog (`--capture mutter`; the WebRTC sender always uses it) |
@@ -103,7 +104,9 @@ started from inside the session (`serve.sh --wayland-display wayland-1` on the G
 Datagrams: video goes over WebTransport datagrams by default (`--no-datagrams` turns it off), on UDP at the web
 server's port number, so the page's `connect-src 'self'` allows it. The page gets a one-time token over its signed-in
 WebSocket. `?transport=websocket` on the page keeps video on the WebSocket. `--quic-congestion reno` swaps the steady
-window for QUIC's usual algorithm, which throttles on random loss (Run 17). Input still goes over the WebSocket.
+window for QUIC's usual algorithm, which throttles on random loss (Run 17). Input goes as datagrams too while the
+session is open: each carries the pointer's latest state and every unacknowledged key, button and wheel event, resent
+every 20 ms until the host acknowledges. `?input=websocket` keeps input on the WebSocket.
 
 Packages it needs on Debian 13: `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice gstreamer1.0-pipewire python3-gi
@@ -168,7 +171,9 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 
 - `trial/netem.sh <profile>` (as root in container 480) shapes outgoing traffic on eth0: `wifi`, `cable`, `mobile`,
   `bad`, `burst`, `slow`, `tight`, `spike`, `off`. It needs `sch_netem` loaded on proxmini (`ssh proxmini modprobe
-  sch_netem`; the owner allowed this for tests on 30 Nov 2026; unload with `modprobe -r sch_netem` after). Shaping
+  sch_netem`; the owner allowed this for tests on 30 Nov 2026; unload with `modprobe -r sch_netem` after). `IN=1`
+  shapes incoming traffic (input) the same way through an ifb device (`IN=only`: incoming alone), which also needs `ifb numifbs=0`, `act_mirred`,
+  `cls_matchall` and `sch_ingress` loaded on proxmini (unload them after too). Shaping
   slows everything to and from 480, SSH included, so tell any other session using 480 first.
 - `tools/net-profiles.sh` runs profiles in two or more modes (`MODES="--no-datagrams|--datagrams"`, default flow
   control off and on) against a test sender on 8084 (a transient user

@@ -4,7 +4,8 @@
 # Run as root inside the container. Shapes traffic leaving eth0, which is the direction video travels to the viewer
 # (and, through Tailscale, the encrypted tunnel that carries it). Needs the host's sch_netem kernel module loaded.
 # With IN=1 the same profile also shapes traffic arriving on eth0 (input from the viewer), through an ifb device;
-# that needs the host's ifb, act_mirred, cls_matchall and sch_ingress modules too.
+# that needs the host's ifb, act_mirred, cls_matchall and sch_ingress modules too. IN=only shapes incoming traffic
+# alone, to test input with a clean video path.
 #
 #   netem.sh <profile>      apply a profile (IN=1 netem.sh <profile>: both directions)
 #   netem.sh off            remove all shaping
@@ -31,8 +32,8 @@ clear() {
 }
 apply() {
   clear
-  tc qdisc add dev "$DEV" root netem "$@"
-  if [ "${IN:-0}" = 1 ]; then
+  if [ "${IN:-0}" != only ]; then tc qdisc add dev "$DEV" root netem "$@"; fi
+  if [ "${IN:-0}" != 0 ]; then
     # Incoming packets are redirected to the ifb device, whose outgoing queue applies the same netem settings.
     ip link add "$IFB" type ifb
     ip link set "$IFB" up
@@ -42,8 +43,8 @@ apply() {
   fi
 }
 change() {
-  tc qdisc change dev "$DEV" root netem "$@"
-  if [ "${IN:-0}" = 1 ]; then tc qdisc change dev "$IFB" root netem "$@"; fi
+  if [ "${IN:-0}" != only ]; then tc qdisc change dev "$DEV" root netem "$@"; fi
+  if [ "${IN:-0}" != 0 ]; then tc qdisc change dev "$IFB" root netem "$@"; fi
 }
 
 case "${1:-status}" in

@@ -91,6 +91,80 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 20: input as datagrams, with loss on the input path only (tailnet, proxmini, Hyprland), 30 Nov 2026
+
+To see the input transport on its own, only traffic arriving in the container was shaped (`IN=only trial/netem.sh`),
+so video ran on a clean path and only input (and the page's acknowledgements) met the delay and loss. Video went as
+datagrams in every run; input over the WebSocket against input as datagrams (`?input=websocket`). Three rounds, each
+row one run of 20 moves:
+
+| Profile | Input over | Move to presented, median, rounds 1 to 3 | p95, rounds 1 to 3 | Moves lost |
+|---|---|---|---|---|
+| mobile | WebSocket | 46, 55, 47 ms | 295, 69, 75 ms | 0 |
+| mobile | datagrams | 51, 51, 49 ms | 76, 65, 78 ms | 0 |
+| bad | WebSocket | 76, 78, 76 ms | 357, 405, 121 ms | 0 |
+| bad | datagrams | 64, 79, 84 ms | 100, 135, 150 ms | 0 |
+| burst | WebSocket | 31, 28, 33 ms | 264, 257, 259 ms | 3 |
+| burst | datagrams | 31, 31, 30 ms | 43, 40, 88 ms | 0 |
+
+What it shows:
+
+- The typical move is the same either way: the delay is the link's.
+- The slow moves are TCP's: a lost packet holds input until it is resent, about 230 ms here. With input as datagrams
+  the slowest moves on burst drop from about 260 ms to 40 to 90 ms, and on bad from up to 405 ms to at most 150 ms. On
+  mobile the WebSocket's p95 was fine in two rounds out of three and 295 ms in the other; datagrams stayed under 80.
+- The page resent its input datagram 30 to 78 times per run on mobile and bad (every 20 ms until acknowledged).
+
+## Run 19: the wifi case, a stall with loss both ways, and input as datagrams (tailnet, proxmini, Hyprland), 30 Nov 2026
+
+The wifi row of Run 18 (move to on screen 133 ms on datagrams, against 31) was not the transport. That run's move to
+presented, which ends when the frame is handed to Chrome's compositor, was 23 ms against 22 on the WebSocket. The 110
+ms difference was Chrome's step from presented to on screen (Run 10), its own estimate. Rerun, wifi on datagrams gave
+24 ms to presented (p95 43). Six alternating lan runs then showed the same step jumping on both transports (median of
+the step: WebSocket 36, 8 and 24 ms; datagrams 7, 8 and 15 ms). From here, transports are compared on move to
+presented. The sender's report now also carries QUIC's view of the path: on wifi, QUIC counted 60% of its packets as
+lost while the page rebuilt or received nearly all of them. Netem's jitter reorders packets and QUIC's loss detection
+reads that as loss. With the steady window this costs nothing; with New Reno it is why the rate collapsed in Run 17.
+
+Input now goes as datagrams too (`trial/input_datagrams.py`, `trial/datagram.js`). To test it, `trial/netem.sh` can
+shape incoming traffic as well (`IN=1`, through an ifb device; the host's `ifb`, `act_mirred`, `cls_matchall` and
+`sch_ingress` modules were loaded for these runs and unloaded after).
+
+With loss both ways, the first runs found a stall: on the bad profile the picture stopped for good in 4 of 7 runs.
+The page's acknowledgement datagrams can now be lost, and flow control skips frames until its backlog clears, so a
+lost acknowledgement left nothing sent that could clear it. The page now repeats "done through frame N" every 100 ms
+and asks for a key frame over the WebSocket when it gives one up. After the fix, three runs of the same case had no
+stall and no gaps over 250 ms.
+
+Both directions shaped, after the fix, one run per row. "Video and input" is where each travels:
+
+| Profile | Video, input | Frame rate | Gaps over 250 ms | Longest gap | Move to presented, median (p95) | Frames given up |
+|---|---|---|---|---|---|---|
+| wifi | WebSocket, WebSocket | 56 fps | 0 | 241 ms | 25 ms (73) | |
+| wifi | datagrams, WebSocket | 56 fps | 0 | 104 ms | 22 ms (123) | 12 |
+| wifi | datagrams, datagrams | 55 fps | 0 | 107 ms | 25 ms (126) | 11 |
+| mobile | WebSocket, WebSocket | 52 fps | 3 | 286 ms | 109 ms (366) | |
+| mobile | datagrams, WebSocket | 54 fps | 0 | 120 ms | 96 ms (152) | 11 |
+| mobile | datagrams, datagrams | 53 fps | 0 | 121 ms | 89 ms (265) | 18 |
+| bad | WebSocket, WebSocket | 33 fps | 26 | 675 ms | 211 ms (950) | |
+| bad | datagrams, datagrams | 36 fps | 0 | 161 ms | 170 ms (307) | 59 |
+| burst | WebSocket, WebSocket | 56 fps | 0 | 249 ms | 46 ms (351) | |
+| burst | datagrams, WebSocket | 55 fps | 0 | 136 ms | 46 ms (144) | 19 |
+| burst | datagrams, datagrams | 52 fps | 0 | 103 ms | 45 ms (153) | 24 |
+| lan (no shaping) | WebSocket, WebSocket | 58 fps | 0 | 28 ms | 14 ms (29) | |
+| lan (no shaping) | datagrams, datagrams | 58 fps | 0 | 39 ms | 12 ms (26) | 0 |
+
+The bad row with input on the WebSocket failed to run (the test Chrome did not report) and is left out.
+
+What it shows:
+
+- Datagrams for video hold up with loss both ways: no gaps over 250 ms on any profile, against 3 on mobile and 26 on
+  bad over the WebSocket, and the slowest moves on bad drop from 950 to 307 ms.
+- With loss both ways, video losses dominate the slowest moves (each given-up frame waits for a key frame), and one
+  run per row cannot separate the input transport from that: mobile p95 was better with input on the WebSocket here
+  and better on datagrams in an earlier run (119 against 201 ms). Run 20 tests input alone.
+- On a clean link, datagrams cost nothing: 12 ms to presented against 14.
+
 ## Run 18: datagrams after two fixes (tailnet, proxmini, Hyprland), 30 Nov 2026
 
 Run 17 showed datagrams losing on the lossy profiles for two reasons, each fixed here:
@@ -127,9 +201,8 @@ What it shows:
   on mobile from 147 to 68 ms. The page loses some frames instead (101 on bad), each costing a short wait for the
   next key frame rather than a freeze.
 - Reno is the worst of the three on mobile and bad, which confirms the first fix.
-- Open problem: on wifi the steady window made moves slower (median 133 ms against 31), while the link carried 3.7
-  Mbit/s against 1.0. Most likely the fixed 512 KB window lets a queue build in netem or in aioquic's send buffer
-  when the bitrate is high, and flow control does not see it soon enough. Not investigated yet.
+- On wifi the steady window seemed to make moves slower (median 133 ms against 31). Run 19 found that was Chrome's
+  presented-to-on-screen step jumping in that run, not the transport.
 - Input still travels over the WebSocket, so a lost input packet still waits for TCP to resend it.
 
 ## Run 17: first datagram comparison (tailnet, proxmini, Hyprland), 30 Nov 2026

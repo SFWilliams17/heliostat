@@ -17,8 +17,9 @@ against about 3 ms in Selkies. That puts host speed near the top.
   viewers. Before and after on six network profiles in `docs/baseline.md`, Run 15.
 - Video over unreliable datagrams with our own error correction (30 Nov 2026): WebTransport through aioquic, XOR
   parity over interleaved groups, a QUIC window that does not shrink on loss. On 3% loss with jitter: no freezes over
-  250 ms (15 on the WebSocket), slowest moves 284 ms (640). Runs 17 and 18 in `docs/baseline.md`. What is left is
-  item 5.
+  250 ms (15 on the WebSocket), slowest moves 284 ms (640). Runs 17 and 18 in `docs/baseline.md`. Input as
+  datagrams too (Runs 19 and 20): with loss on the input path, the slowest moves on burst loss drop from about 260 ms
+  to 40 to 90 ms. Holds up with loss in both directions after a fix for lost acknowledgements.
 - HTTPS and a password sign-in (30 Nov 2026). Self-signed certificate by default; a real one can be supplied.
   No measurable delay added (`docs/baseline.md`, Run 11). Reached from anywhere over the owner's tailnet with a
   Let's Encrypt certificate from Tailscale (Run 12).
@@ -99,14 +100,12 @@ Resizing the Chrome window changes the host screen to match, so the picture is n
 
 ## 5. Datagrams, the rest
 
-Video goes over datagrams now (see Done). Left:
+Video and input go as datagrams now (see Done). Left:
 
-- The wifi case: with the fixed QUIC window, moves were slower than on the WebSocket (median 133 ms against 31, Run
-  18) while the link carried more. Probably a queue in front of the datagrams that flow control does not see. Look at
-  aioquic's send buffer and whether the window should follow the target bitrate.
-- Input over datagrams (or a second unreliable channel), so a lost input packet does not wait for TCP.
-- Payoff: medium. Effort: small to medium. Files: `trial/datagram_transport.py`, `trial/datagram.js`,
-  `trial/input.js`, `trial/sender_ws.py`.
+- Fewer given-up frames on lossy links: each one waits for a key frame. Options: more parity on key frames, or
+  frames that refer back only to frames the page has confirmed (needs the encoder's reference control).
+- Payoff: medium on bad links. Effort: medium. Files: `trial/datagram_transport.py`, `trial/datagram.js`,
+  `trial/sender_ws.py`.
 - UDP reaches the container through Tailscale's userspace mode, so no tun device was needed.
 
 ## 6. Encode only on change, and build to lossless
