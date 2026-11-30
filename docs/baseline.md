@@ -91,6 +91,26 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 14: the viewer's screen at 144 Hz (tailnet, proxmini, Hyprland), 30 Nov 2026
+
+Host as left by Run 13: Hyprland's output at 120 Hz, the GPU encoder, the tailnet service, with flow control on
+(added the same day). Only the viewer's monitor changed, from 60 Hz to 144 Hz (2560x1440, Windows display
+settings). Three runs of `tools/browser-check.mjs` in fresh test Chrome profiles over the tailnet, with nothing else
+connected to the container and no network shaping.
+
+| Run | Round trip, median | Move to presented, median (average) | Move to on screen, median (average) |
+|---|---|---|---|
+| 1 | 0.9 ms | 12.8 ms (14.3) | left out* |
+| 2 | 0.9 ms | 11.3 ms (13.5) | 36.7 ms (38.0) |
+| 3 | 1.0 ms | 12.6 ms (15.3) | 35.0 ms (36.8) |
+
+\* 151 ms, the meaningless figure Chrome predicts for a window that is not in front (Run 11).
+
+Against the same tailnet check with a 60 Hz screen: 19 ms to presented in one run earlier the same day, after the
+switch to 120 Hz; 33.2 ms to presented and 56.6 ms to on screen in Run 12 (60 Hz output, x264). The move-to-presented
+gain from the faster screen is consistent with Chrome handing a frame over at its next display refresh, which
+comes every 6.9 ms at 144 Hz instead of every 16.7 ms. "On screen" is still Chrome's own estimate.
+
 ## Run 13: 120 Hz output with the GPU encoder (proxmini, Hyprland), 30 Nov 2026
 
 Run 9 left 240 Hz off because x264 doubled the CPU. This run tries 120 Hz, and the GPU encoder (`vah264enc`), where
