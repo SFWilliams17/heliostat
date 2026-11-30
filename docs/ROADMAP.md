@@ -15,6 +15,10 @@ against about 3 ms in Selkies. That puts host speed near the top.
 - Coping with unreliable connections, first part (30 Nov 2026): flow control from per-frame acknowledgements
   (bitrate and frame skipping), automatic reconnect, sign-ins that survive a restart, a heartbeat for vanished
   viewers. Before and after on six network profiles in `docs/baseline.md`, Run 15.
+- Video over unreliable datagrams with our own error correction (30 Nov 2026): WebTransport through aioquic, XOR
+  parity over interleaved groups, a QUIC window that does not shrink on loss. On 3% loss with jitter: no freezes over
+  250 ms (15 on the WebSocket), slowest moves 284 ms (640). Runs 17 and 18 in `docs/baseline.md`. What is left is
+  item 5.
 - HTTPS and a password sign-in (30 Nov 2026). Self-signed certificate by default; a real one can be supplied.
   No measurable delay added (`docs/baseline.md`, Run 11). Reached from anywhere over the owner's tailnet with a
   Let's Encrypt certificate from Tailscale (Run 12).
@@ -93,20 +97,17 @@ Resizing the Chrome window changes the host screen to match, so the picture is n
 - Files: `trial/mutter_capture.py` (record a virtual screen instead of a monitor), `trial/sender.py` (renegotiate
   size), `trial/index.html` (report window size).
 
-## 5. Unreliable datagrams with our own error correction
+## 5. Datagrams, the rest
 
-WebCodecs decode is done (see Done). What remains is the transport: replace the WebSocket with datagrams (WebTransport
-or a WebRTC data channel set to unreliable), with our own error correction, so a lost packet over the internet does
-not hold up later frames.
+Video goes over datagrams now (see Done). Left:
 
-- Payoff: high on a real internet link with loss. Run 15 shows where: with flow control, TCP copes with slow and
-  mildly lossy links, but at 3% loss with jitter it still froze 10 times in 20 s and the slowest moves took 0.65 s.
-- Effort: large. A datagram transport on the host, and receive and repair code in the browser.
-- Files: `host/transport/` (new), `trial/sender_ws.py`, `trial/webcodecs.html`.
-- Test tools are ready: `trial/netem.sh` shapes the container's network (needs the host's `sch_netem` module, which
-  the owner allowed loading for tests), `tools/net-profiles.sh` and `tools/net-test.mjs` run and score profiles.
-- Constraint: the container's Tailscale runs in userspace mode, which may not pass inbound UDP; a tun device for
-  container 480 would be a Proxmox config change to ask the owner about.
+- The wifi case: with the fixed QUIC window, moves were slower than on the WebSocket (median 133 ms against 31, Run
+  18) while the link carried more. Probably a queue in front of the datagrams that flow control does not see. Look at
+  aioquic's send buffer and whether the window should follow the target bitrate.
+- Input over datagrams (or a second unreliable channel), so a lost input packet does not wait for TCP.
+- Payoff: medium. Effort: small to medium. Files: `trial/datagram_transport.py`, `trial/datagram.js`,
+  `trial/input.js`, `trial/sender_ws.py`.
+- UDP reaches the container through Tailscale's userspace mode, so no tun device was needed.
 
 ## 6. Encode only on change, and build to lossless
 

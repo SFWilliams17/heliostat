@@ -91,6 +91,81 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 18: datagrams after two fixes (tailnet, proxmini, Hyprland), 30 Nov 2026
+
+Run 17 showed datagrams losing on the lossy profiles for two reasons, each fixed here:
+
+- QUIC's own congestion control (New Reno in aioquic) halved its window on every lost packet, treating random loss as
+  congestion, and throttled the bad profile to 28 kbit/s. The sender now uses `heliostat-steady`
+  (`trial/datagram_transport.py`): a fixed 512 KB cap on data in flight that does not shrink on loss. The bitrate is
+  already set by flow control, which backs off when acknowledgements show a queue (the sign of real congestion).
+  `--quic-congestion reno` brings the old behaviour back for comparison.
+- The page gave up on out-of-order frames too early under jitter. It now waits 60 ms after a later frame completes
+  (was 30) and at most 200 ms after a frame's first packet (was 150) before giving a frame up (`trial/datagram.js`).
+
+Setup as Run 15 and Run 17. One run per row:
+
+| Profile | Transport | Frame rate | Gaps over 250 ms | Longest gap | Move to on screen, median (p95) | Packets rebuilt | Frames given up |
+|---|---|---|---|---|---|---|---|
+| wifi | WebSocket | 57 fps | 0 | 210 ms | 31 ms (52) | | |
+| wifi | datagrams, steady | 56 fps | 0 | 96 ms | 133 ms (229) | 1747 | 2 |
+| wifi | datagrams, Reno | 55 fps | 2 | 282 ms | 29 ms (82) | 706 | 0 |
+| mobile | WebSocket | 55 fps | 0 | 148 ms | 62 ms (147) | | |
+| mobile | datagrams, steady | 55 fps | 0 | 116 ms | 49 ms (68) | 806 | 10 |
+| mobile | datagrams, Reno | 48 fps | 0 | 204 ms | 76 ms (267) | 211 | 11 |
+| bad | WebSocket | 41 fps | 15 | 683 ms | 172 ms (640) | | |
+| bad | datagrams, steady | 36 fps | 0 | 140 ms | 101 ms (284) | 227 | 101 |
+| bad | datagrams, Reno | 17 fps | 17 | 389 ms | 209 ms (800) | 192 | 20 |
+| burst | WebSocket | 55 fps | 1 | 633 ms | 38 ms (734) | | |
+| burst | datagrams, steady | 53 fps | 0 | 139 ms | 39 ms (85) | 44 | 25 |
+| burst | datagrams, Reno | 53 fps | 0 | 130 ms | 43 ms (170) | 28 | 24 |
+
+What it shows:
+
+- With the steady window, datagrams fix the freezes TCP cannot: on the bad profile no gaps over 250 ms (15 on the
+  WebSocket), longest gap 140 ms (683), slowest moves 284 ms (640). On burst the slowest moves drop from 734 to 85 ms,
+  on mobile from 147 to 68 ms. The page loses some frames instead (101 on bad), each costing a short wait for the
+  next key frame rather than a freeze.
+- Reno is the worst of the three on mobile and bad, which confirms the first fix.
+- Open problem: on wifi the steady window made moves slower (median 133 ms against 31), while the link carried 3.7
+  Mbit/s against 1.0. Most likely the fixed 512 KB window lets a queue build in netem or in aioquic's send buffer
+  when the bitrate is high, and flow control does not see it soon enough. Not investigated yet.
+- Input still travels over the WebSocket, so a lost input packet still waits for TCP to resend it.
+
+## Run 17: first datagram comparison (tailnet, proxmini, Hyprland), 30 Nov 2026
+
+The change measured: video can go over WebTransport datagrams instead of the WebSocket (`--datagrams`, on by
+default). Each frame is split into datagrams of 1000 bytes plus one XOR parity packet per five, spread over
+interleaved groups so a burst of losses lands in different groups. The page rebuilds one missing packet per group,
+hands frames on in order, acknowledges each one (for flow control) and gives up a frame it cannot rebuild, then waits
+for a key frame. The QUIC server (aioquic) listens on UDP at the web server's port number, so the page's
+`connect-src 'self'` policy allows it. The page gets a one-time token over its signed-in WebSocket, since
+WebTransport sends no cookies. UDP reaches the container through Tailscale's userspace mode without a tun device.
+
+Setup as Run 15. `?transport=websocket` on the page keeps video on the WebSocket for the comparison rows. QUIC used
+aioquic's default congestion control (New Reno). One run per row:
+
+| Profile | Transport | Frame rate | Gaps over 250 ms | Longest gap | Move to on screen, median (p95) | Packets rebuilt | Frames given up |
+|---|---|---|---|---|---|---|---|
+| lan | WebSocket | 57 fps | 0 | 30 ms | 19 ms (40) | | |
+| lan | datagrams | 57 fps | 0 | 34 ms | 23 ms (39) | 0 | 0 |
+| wifi | WebSocket | 57 fps | 0 | 221 ms | 28 ms (66) | | |
+| wifi | datagrams | 56 fps | 0 | 76 ms | 29 ms (129) | 680 | 0 |
+| mobile | WebSocket | 55 fps | 0 | 136 ms | 61 ms (125) | | |
+| mobile | datagrams | 52 fps | 0 | 186 ms | 62 ms (82) | 196 | 11 |
+| bad | WebSocket | 34 fps | 23 | 622 ms | 287 ms (691) | | |
+| bad | datagrams | 20 fps | 19 | 639 ms | 407 ms (804) | 153 | 43 |
+| burst | WebSocket | 57 fps | 0 | 234 ms | 36 ms (260) | | |
+| burst | datagrams | 56 fps | 0 | 112 ms | 43 ms (259) | 22 | 19 |
+| slow | WebSocket | 58 fps | 0 | 51 ms | 38 ms (91) | | |
+| slow | datagrams | 57 fps | 0 | 83 ms | 38 ms (292) | 0 | 0 |
+| tight | WebSocket | 54 fps | 0 | 128 ms | 38 ms (465) | | |
+| tight | datagrams | 57 fps | 0 | 90 ms | 75 ms (129) | 0 | 0 |
+
+The bad profile came out worse on datagrams: the link carried only 28 kbit/s because QUIC halved its window on every
+loss, and frames were given up too soon under jitter. Run 18 fixes both. On a clean link (lan) the two transports are
+the same within noise.
+
 ## Run 16: 16 Mbit/s at 120 Hz, and a Hyprland crash (tailnet, proxmini), 30 Nov 2026
 
 The tailnet service's top bitrate went from 8 to 16 Mbit/s (owner's choice), so a frame at 120 fps gets the data it

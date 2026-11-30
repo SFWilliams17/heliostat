@@ -49,6 +49,9 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/signed_in.py` | Signs the host test tools in (`--password-file`) |
 | `trial/sender_ws.py` | Host program, WebCodecs version: capture, encode, frames over a WebSocket, host-side timing |
 | `trial/webcodecs.html` | Its Chrome page: WebCodecs decode, display through a track generator, timing meter |
+| `trial/flow_control.py` | Bitrate and frame skipping from the page's per-frame acknowledgements (`test_flow_control.py`) |
+| `trial/datagram_transport.py` | Video over WebTransport datagrams: QUIC server, packets with XOR parity, the `heliostat-steady` window (`test_datagram_fec.py`) |
+| `trial/datagram.js` | The page's side: rebuilds frames from datagrams, hands them on in order, acknowledges or gives up each |
 | `trial/sender.py` | Host program, WebRTC version, kept for comparison |
 | `trial/index.html` | Its Chrome page |
 | `trial/mutter_capture.py` | Screen capture on GNOME through Mutter's own interface, no permission dialog (`--capture mutter`; the WebRTC sender always uses it) |
@@ -97,9 +100,14 @@ mouse (raw)" sends raw relative motion; "Fullscreen + keyboard lock" passes shor
 `python3-pywayland` and `python3-xkbcommon`, and `--wayland-display` naming Hyprland's socket when the sender is not
 started from inside the session (`serve.sh --wayland-display wayland-1` on the GPU container).
 
+Datagrams: video goes over WebTransport datagrams by default (`--no-datagrams` turns it off), on UDP at the web
+server's port number, so the page's `connect-src 'self'` allows it. The page gets a one-time token over its signed-in
+WebSocket. `?transport=websocket` on the page keeps video on the WebSocket. `--quic-congestion reno` swaps the steady
+window for QUIC's usual algorithm, which throttles on random loss (Run 17). Input still goes over the WebSocket.
+
 Packages it needs on Debian 13: `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice gstreamer1.0-pipewire python3-gi
-python3-gst-1.0 gir1.2-gst-plugins-bad-1.0 python3-aiohttp`.
+python3-gst-1.0 gir1.2-gst-plugins-bad-1.0 python3-aiohttp python3-aioquic`.
 
 ## Dev VM
 
@@ -148,8 +156,8 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   operator, which allows that without root.
 - The container has no `/dev/net/tun`, so `tailscaled` runs with `--tun=userspace-networking` (in
   `/etc/default/tailscaled`). Consequences: every tailnet visitor reaches the sender as 127.0.0.1, so the per-address
-  sign-in limit acts as one shared limit; and UDP datagrams to the container may need a tun device later, which is a
-  change to 480's Proxmox config to ask the owner about.
+  sign-in limit acts as one shared limit. UDP (the WebTransport datagrams) does get through in this mode, so no tun
+  device is needed.
 - The owner sets his own password with one command from his PC:
   `ssh -t proxmini pct exec 480 -- su - dev -c /home/dev/.local/bin/heliostat-set-password`
 - `/etc/hosts` in the container maps the tailnet name to 127.0.0.1, so `auth_test.py` can check the real
@@ -162,7 +170,8 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   `bad`, `burst`, `slow`, `tight`, `spike`, `off`. It needs `sch_netem` loaded on proxmini (`ssh proxmini modprobe
   sch_netem`; the owner allowed this for tests on 30 Nov 2026; unload with `modprobe -r sch_netem` after). Shaping
   slows everything to and from 480, SSH included, so tell any other session using 480 first.
-- `tools/net-profiles.sh` runs profiles with flow control off and on against a test sender on 8084 (a transient user
+- `tools/net-profiles.sh` runs profiles in two or more modes (`MODES="--no-datagrams|--datagrams"`, default flow
+  control off and on) against a test sender on 8084 (a transient user
   unit `heliostat-test`, so SSH returns at once), each scored by `tools/net-test.mjs` in a test Chrome with a session
   cookie. `tools/net-watch.mjs` prints the page's link figures every 2 s, for watching drops and reconnects.
 - Starting a background process over `ssh ... bash -s <<EOF` hangs SSH even with output redirected; use
