@@ -91,6 +91,43 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 8: input-to-display delay (proxmini, Hyprland), 30 Nov 2026
+
+First measurement of the whole loop: from the page sending a mouse move to the moved cursor reaching the screen.
+
+How it is measured (`trial/input.js`, button "Measure input delay", or `window.heliostat.measureInputDelay(40)`):
+the page moves the host pointer to an empty spot A, waits 300 to 400 ms (random, so the start falls at a random
+point in the 60 Hz frame cycle), sends a move to empty spot B, and on every frame the video element is about to
+show reads a 24x24 patch at B. The first frame where the patch turns bright holds the cursor. All times are taken
+in the page, so no clock sync is needed.
+- input to presented: send to the browser handing that frame to the compositor (`presentationTime`)
+- input to display: send to the time the browser expects that frame on screen (`expectedDisplayTime`)
+
+The path: browser event, WebSocket through the SSH forward, `sender_ws.py` injecting with Hyprland's virtual pointer
+(`trial/wayland_input.py`), Hyprland drawing the cursor into its next frame, the portal capture, x264 on the CPU,
+WebSocket back, WebCodecs decode, display. Same setup as Run 7 otherwise.
+
+Two runs of 40 moves each, none missed:
+
+| | Run 8a | Run 8b |
+|---|---|---|
+| Input to presented: min / median / p95 / max | 12.2 / 41.4 / 60.9 / 68.2 ms | 12.4 / 41.9 / 57.2 / 61.5 ms |
+| Input to display: min / median / p95 / max | 27.6 / 64.9 / 81.8 / 90.7 ms | 31.5 / 64.3 / 81.4 / 81.8 ms |
+| Ordinary frames during the run: receive to display, average | 23.5 ms | 22.9 ms |
+| Host capture to sent, average | 3.5 ms | not read |
+
+Where the time goes, median input to display of about 64 ms:
+- About 35 ms on the host before a frame leaves capture: input injection, Hyprland drawing the cursor into its next
+  frame (up to one 16.7 ms frame), and the portal handing that frame on (probably another frame). Worked out by
+  subtraction (41 ms to presented, less about 4 ms host encode and send, 1 ms decode, 1 to 2 ms network); not
+  measured stage by stage yet.
+- About 22 to 23 ms in this PC's Chrome between a frame being presented and reaching the screen. In Runs 4 to 7 the
+  same step took 8 to 9 ms. The display runs at 60 Hz, and hiding the page's overlays changed nothing. The cause is
+  on the client PC and not found yet; it adds about 14 ms that earlier runs did not have.
+
+A first version of the test read pixels from each decoded frame. That held frames back and pushed ordinary frames to
+146 ms at the 95th percentile, so it measured itself. The current version reads from the video element instead.
+
 ## Run 7: Hyprland through the desktop portal (proxmini), 29 Nov 2026
 
 The trial now captures through the desktop portal instead of GNOME's own interface (`trial/portal_capture.py`,

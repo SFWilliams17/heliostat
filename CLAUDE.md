@@ -39,6 +39,9 @@ Set by the owner on 29 Nov 2026, "for now":
 |---|---|
 | `trial/` | The first working stream: a Wayland desktop to Chrome. Python. A trial, not the final design. |
 | `trial/portal_capture.py` | Screen capture through the desktop portal (Hyprland, GNOME, KDE). The sender's default. |
+| `trial/wayland_input.py` | Mouse and keyboard injection through Hyprland's virtual pointer and keyboard protocols |
+| `trial/input.js` | The page's input (mouse, wheel, keys, Pointer Lock, Keyboard Lock) and the input-to-display test |
+| `trial/protocols/` | Wayland protocol files for the injector; bindings are generated into `trial/wlproto/` on first use |
 | `patches/` | Patches we carry for other projects (aquamarine, so Hyprland runs headless on a render device) |
 | `trial/sender_ws.py` | Host program, WebCodecs version: capture, encode, frames over a WebSocket, host-side timing |
 | `trial/webcodecs.html` | Its Chrome page: WebCodecs decode, display through a track generator, timing meter |
@@ -74,6 +77,12 @@ WebRTC (`sender.py`, `index.html`): run `python3 sender.py --port 8080` in the V
 `http://heliostat-dev.mshome.net:8080/`. Add `?lowlatency=0` to turn the low-latency settings off.
 
 Both pages show a meter in the top left, and the same numbers are in `window.heliostat` for scripts.
+
+Input: the WebCodecs page sends mouse and keyboard to the host while the video has focus (click it first). "Lock
+mouse (raw)" sends raw relative motion; "Fullscreen + keyboard lock" passes shortcuts like Alt+Tab to the host.
+"Measure input delay" runs the input-to-display test (`docs/baseline.md`, Run 8). On the host, input needs
+`python3-pywayland` and `python3-xkbcommon`, and `--wayland-display` naming Hyprland's socket when the sender is not
+started from inside the session (`serve.sh --wayland-display wayland-1` on the GPU container).
 
 Packages it needs on Debian 13: `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice gstreamer1.0-pipewire python3-gi
