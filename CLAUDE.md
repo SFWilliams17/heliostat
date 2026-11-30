@@ -39,6 +39,8 @@ Set by the owner on 29 Nov 2026, "for now":
 |---|---|
 | `trial/` | The first working stream: a Wayland desktop to Chrome. Python. A trial, not the final design. |
 | `trial/portal_capture.py` | Screen capture through the desktop portal (Hyprland, GNOME, KDE). The sender's default. |
+| `trial/web_auth.py` | HTTPS (self-signed or supplied certificate) and the password sign-in for the sender |
+| `trial/auth_test.py` | Checks every sign-in and socket rule against a running sender |
 | `trial/wayland_input.py` | Mouse and keyboard injection through Hyprland's virtual pointer and keyboard protocols |
 | `trial/input.js` | The page's input (mouse, wheel, keys, Pointer Lock, Keyboard Lock) and the input-to-display test |
 | `trial/protocols/` | Wayland protocol files for the injector; bindings are generated into `trial/wlproto/` on first use |
@@ -54,6 +56,13 @@ Set by the owner on 29 Nov 2026, "for now":
 
 ## Run the trial
 
+Sign-in: `sender_ws.py` serves HTTPS and needs a password. Set it once on the host with
+`python3 sender_ws.py --set-password` (it asks twice; only a scrypt hash is kept, in `~/.config/heliostat/auth.json`).
+Without `--cert`/`--key` it makes a self-signed certificate in `~/.config/heliostat/tls/` on first start, which
+browsers warn about. `--insecure-http` turns TLS off, only for testing through an SSH forward to `localhost`. The
+GPU container has a generated test password in `~dev/.config/heliostat/test-password`; never print it.
+`tools/browser-check.mjs` signs in and streams in a separate test Chrome.
+
 There are two senders with the same capture and encoder. The WebCodecs one is the current direction; the WebRTC one is
 kept for comparison.
 
@@ -67,7 +76,7 @@ cd ~/trial && python3 sender_ws.py --port 8082 --capture mutter
 (The VM's desktop is GNOME, where the portal would wait for a permission dialog nobody can click, so the VM uses
 `--capture mutter`. The GPU container runs Hyprland and uses the default, `--capture portal`.)
 
-On the Windows PC, keep this running, then open `http://localhost:8082/` in Chrome:
+On the Windows PC, keep this running, then open `https://localhost:8082/` in Chrome and sign in (or start the sender with `--insecure-http` and use `http://`):
 
 ```powershell
 ssh -F C:/Hyper-V/heliostat-dev/ssh_config -N -L 127.0.0.1:8082:127.0.0.1:8082 heliostat-dev

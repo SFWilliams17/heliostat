@@ -91,6 +91,30 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 11: HTTPS and sign-in (proxmini, Hyprland), 30 Nov 2026
+
+The sender now serves HTTPS (a self-signed certificate made on first start, or one given with `--cert`/`--key`)
+and needs a password sign-in; see `CLAUDE.md`. `trial/auth_test.py` checks the rules: 13 of 13 passed (no page,
+script or socket without signing in, wrong passwords refused and limited, cookie HttpOnly/Secure/SameSite=Strict,
+security headers present, socket refused from another site's page, video streams after signing in, signing out
+ends the session).
+
+Delay, HTTPS against plain HTTP (`--insecure-http`), alternated twice in a separate test Chrome that signed in with
+the generated test password (`tools/browser-check.mjs`), both through the SSH forward to `localhost`:
+
+| Run | Round trip, median (p95) | Receive to present | Host capture to sent | Move to presented, median (p95) |
+|---|---|---|---|---|
+| HTTPS 1 | 1.3 ms (1.9) | 0.48 to 0.77 ms | 3.84 to 3.89 ms | 34.1 ms (44.4) |
+| HTTP 1 | 1.4 ms (1.8) | 0.36 to 0.41 ms | 3.62 to 3.79 ms | 17.3 ms (30.6) |
+| HTTPS 2 | 1.8 ms (4.4) | 0.54 to 0.55 ms | 3.54 to 3.65 ms | 17.4 ms (30.1) |
+| HTTP 2 | 1.4 ms (2.3) | 0.52 to 0.55 ms | 3.57 to 3.61 ms | 19.2 ms (29.4) |
+
+HTTPS adds no delay beyond the noise. The one high reading (34 ms, the first run) matches the first-run effect in
+a fresh Chrome profile seen in Run 10.
+
+The "on screen" figures from these runs are left out: they ranged from 36 to 335 ms because this script did not
+bring the test window to the front, and Chrome's predicted display time is meaningless for a window behind others.
+
 ## Run 10: Chrome's step from presented to on screen (this PC), 30 Nov 2026
 
 The page measures this step as `expectedDisplayTime - presentationTime` from `requestVideoFrameCallback`. It is

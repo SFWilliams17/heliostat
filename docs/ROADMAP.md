@@ -12,6 +12,10 @@ against about 3 ms in Selkies. That puts host speed near the top.
 - WebCodecs decode in Chrome, frames over a WebSocket (29 Nov 2026). Before and after in `docs/baseline.md`. The
   WebSocket is TCP, so a lost packet holds up the frames behind it; item 5 replaces it for internet use.
 
+- HTTPS and a password sign-in (30 Nov 2026). Self-signed certificate by default; a real one can be supplied.
+  No measurable delay added (`docs/baseline.md`, Run 11). Still open: which certificate and route to use for
+  access over the internet.
+
 ## 0a. Faster host pipeline
 
 Mostly answered by Run 6: on real hardware the pipeline is level with Selkies, about 15 ms from capture to on screen
