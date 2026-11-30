@@ -20,6 +20,7 @@
 <script type="module">
 import { setupInput, setupLatencyTest } from './input.js';
 import { openDatagrams } from './datagram.js';
+import { createAudio } from './audio.js';
 // Frames arrive over a WebSocket, are decoded here with WebCodecs and handed straight to a <video> element through
 // a track generator. There is no jitter buffer in this path.
 const video = document.getElementById('video');
@@ -48,6 +49,9 @@ let needKey = true;
 const net = { drops: 0, reconnects: 0, gaps: [], lastArrival: 0, bytes: [], connectedAt: 0, failedTries: 0, window: {},
   outages: [], frozenSince: 0 };
 window.heliostat.net = net;
+// Sound: ?audio=0 leaves it off.
+const audio = new URLSearchParams(location.search).get('audio') === '0' ? null : createAudio({ send: (m) => send(m) });
+if (audio) { window.heliostat.audio = audio.stats; window.heliostat.measureAudioDelay = audio.measureAudioDelay; }
 let ws = null;
 let dt = null;   // the WebTransport datagram session, when the host offers one (datagram.js)
 const send = (message) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(message)); };
@@ -164,6 +168,7 @@ function onMessage(event) {
         url: `https://${location.host}/wt?token=${encodeURIComponent(data.token)}`,
         onFrame: (id, key, timestamp, bytes) => handleFrame(key, timestamp, bytes),
         onLost: () => { askForKeyFrame(); },
+        onAudio: (seq, timestamp, bytes, copy) => { if (audio) audio.onPacket(seq, timestamp, bytes, copy); },
       }).then((session) => { dt = session; window.heliostat.datagram = session.stats; })
         .catch((e) => { window.heliostat.datagramError = String(e); });
       return;
@@ -175,6 +180,10 @@ function onMessage(event) {
     return;
   }
   const view = new DataView(event.data);
+  if (view.getUint8(0) === 2) {   // audio over the WebSocket: type 2, sequence number, timestamp, Opus
+    if (audio) audio.onPacket(view.getUint32(4, true), view.getFloat64(8, true), new Uint8Array(event.data, 16));
+    return;
+  }
   const key = (view.getUint8(1) & 1) === 1;
   // Acknowledge at once: the host uses these to see how far behind the link is (flow_control.py).
   send({ type: 'ack', id: view.getUint32(4, true) });
@@ -280,6 +289,9 @@ setInterval(() => {
       (h.datagramError ? `  datagrams unavailable: ${h.datagramError}` : ''),
     `link ${net.window.kbps} kbit/s  longest gap ${net.window.longestGapMs ?? '–'} ms  drops ${net.drops}` +
       (h.host && h.host.flow ? `  ack ${h.host.flow.ackMs} ms (floor ${h.host.flow.ackFloorMs})  queue ${h.host.flow.queueMs} ms  target ${h.host.flow.targetKbps} kbit/s  skipped ${h.host.droppedForQueue}` : ''),
+    h.audio ? `audio ${h.audio.state}  buffer ${h.audio.bufferedMs} ms (target ${h.audio.targetMs})  device ${h.audio.outputLatencyMs} ms  ` +
+      `underruns ${h.audio.underruns}  rebuilt ${h.audio.recovered}  skipped ${h.audio.skipped}` +
+      (h.audio.state === 'suspended' ? '  (click the page for sound)' : '') : 'audio off',
   ].join('\n');
 }, 1000);
 </script>

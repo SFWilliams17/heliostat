@@ -25,7 +25,8 @@ Datagram layout (little-endian), every packet:
 Datagrams from the page: u8 kind 4 = acknowledgement (u32 frame id), 5 = frame given up (u32 frame id),
 8 = done with every frame up to this one (u32 frame id; repeated every 100 ms, in case an acknowledgement was lost),
 6 = input (UTF-8 JSON after the kind byte; input_datagrams.py has the format).
-Datagrams to the page, besides video: u8 kind 7 = input applied (u32 events, u32 absolute, u32 relative).
+Datagrams to the page, besides video: u8 kind 7 = input applied (u32 events, u32 absolute, u32 relative);
+kind 9 = audio (audio_stream.py has the layout).
 """
 import asyncio
 import json
@@ -178,6 +179,19 @@ class DatagramSession:
             out["maxInFlight"] = cc.max_in_flight
             cc.max_in_flight = cc.bytes_in_flight
         return out
+
+    def send_packet(self, packet):
+        """One ready-made datagram (audio, audio_stream.py). Call on the event loop thread."""
+        if self.closed:
+            return
+        try:
+            self.protocol.h3.send_datagram(self.stream_id, packet)
+            self.sent_packets += 1
+            self.protocol.transmit()
+        except Exception as error:
+            print(f"datagrams: send failed: {error}", flush=True)
+            self.closed = True
+            self.owner.detach_datagrams(self)
 
     def on_datagram(self, data):
         if len(data) < 2:

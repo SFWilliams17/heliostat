@@ -12,6 +12,7 @@
 const HEADER = 24;
 const PAYLOAD = 1000;
 const KIND_DATA = 2, KIND_PARITY = 3, KIND_ACK = 4, KIND_LOST = 5, KIND_INPUT = 6, KIND_INPUT_ACK = 7, KIND_DONE = 8;
+const KIND_AUDIO = 9;   // layout in audio_stream.py: this packet plus a copy of the one two before it
 // Acknowledgements are datagrams too and can be lost; this often, tell the host every frame up to the last one
 // handed on or given up is done, so its flow control never waits on an acknowledgement that will not come.
 const DONE_MS = 100;
@@ -21,7 +22,7 @@ const INPUT_BYTES = 1000;   // keep each input datagram under Chrome's datagram 
 const REORDER_MS = 60;
 const GIVE_UP_MS = 200;
 
-export async function openDatagrams({ url, onFrame, onLost }) {
+export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
   const transport = new WebTransport(url);
   await transport.ready;
   const writer = transport.datagrams.writable.getWriter();
@@ -155,6 +156,15 @@ export async function openDatagrams({ url, onFrame, onLost }) {
           input.ackA = Math.max(input.ackA, v.getUint32(5, true));
           input.ackR = Math.max(input.ackR, v.getUint32(9, true));
           input.events = input.events.filter((e) => e.s > input.ackD);
+          continue;
+        }
+        if (kind === KIND_AUDIO && value.byteLength >= 23) {
+          const seq = v.getUint32(1, true), length = v.getUint16(13, true);
+          const body = value.subarray(23);
+          if (onAudio) {
+            onAudio(seq, v.getFloat64(5, true), body.subarray(0, length), false);
+            if (body.length > length && seq > 2) onAudio(seq - 2, v.getFloat64(15, true), body.subarray(length), true);
+          }
           continue;
         }
         if (kind !== KIND_DATA && kind !== KIND_PARITY) continue;

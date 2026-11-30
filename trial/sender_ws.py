@@ -40,12 +40,17 @@ except ImportError:
     DatagramServer = None
 
 try:
+    import audio_stream
+except ImportError:
+    audio_stream = None
+
+try:
     from wayland_input import WaylandInput
 except ImportError:  # pywayland or xkbcommon missing: video only
     WaylandInput = None
 
 HERE = pathlib.Path(__file__).parent
-HEADER = struct.Struct("<BBHId")
+HEADER = struct.Struct("<BBHId")   # WebSocket binary messages: type (1 video, 2 audio), flags, 0, id, timestamp us
 FLAG_KEY = 1
 MAX_PENDING_SENDS = 4
 
@@ -102,6 +107,10 @@ class Session:
         # Connection health: acknowledgements from the page drive the bitrate and frame skipping (flow_control.py).
         self.flow = FlowControl(args.bitrate, min_kbps=args.min_bitrate) if args.adapt else None
         self.adapt_timer = None
+        # Sound (audio_stream.py): Opus packets, the last few kept so each datagram can carry an earlier one too.
+        self.audio = None
+        self.audio_recent = {}
+        self.clicker = None
 
     def start(self):
         args = self.args
@@ -133,6 +142,17 @@ class Session:
         self.stats_timer = GLib.timeout_add(1000, self.report)
         if self.flow:
             self.adapt_timer = GLib.timeout_add(int(TICK_SECONDS * 1000), self.adapt)
+        if args.audio:
+            if audio_stream is None:
+                print("audio: audio_stream.py could not load, no sound", flush=True)
+            else:
+                try:
+                    self.audio = audio_stream.AudioStream(self.on_audio, args.audio_device, args.audio_bitrate)
+                    self.audio.start()
+                    print(f"audio: Opus {args.audio_bitrate} kbit/s from {args.audio_device}", flush=True)
+                except Exception as error:  # the stream still works without sound
+                    print(f"audio: not available: {error}", flush=True)
+                    self.audio = None
         if args.input == "wayland":
             if WaylandInput is None:
                 print("input: pywayland or xkbcommon not installed, input is off", flush=True)
@@ -153,6 +173,12 @@ class Session:
         if self.pipe:
             self.pipe.set_state(Gst.State.NULL)
             self.pipe = None
+        if self.audio:
+            self.audio.stop()
+            self.audio = None
+        if self.clicker:
+            self.clicker.stop()
+            self.clicker = None
         if self.input:
             self.input.close()
             self.input = None
@@ -172,6 +198,9 @@ class Session:
             if self.flow:
                 with self.lock:
                     self.flow.on_ack(int(message["id"]))
+            return
+        if kind == "audioprobe":  # the audio delay test: play a click into the desktop's sound output
+            GLib.idle_add(self.click)
             return
         if kind == "ping":  # round trip over the same socket as video and input
             asyncio.ensure_future(self.ws.send_str(json.dumps({"type": "pong", "t": message.get("t")})))
@@ -200,7 +229,27 @@ class Session:
         error, debug = message.parse_error()
         print("pipeline error:", error.message, debug, flush=True)
 
+    def click(self):
+        if audio_stream is None:
+            return False
+        if self.clicker is None:
+            self.clicker = audio_stream.Clicker()  # the first click of a test may come late while its stream starts
+        return self.clicker.click()
+
     # Sending
+
+    def on_audio(self, seq, timestamp_us, payload):
+        """One Opus packet, on a GStreamer thread."""
+        self.audio_recent[seq] = (timestamp_us, payload)
+        self.audio_recent.pop(seq - audio_stream.REDUNDANCY_BACK - 1, None)
+        dt = self.dt
+        if dt is not None:
+            packet = audio_stream.pack(seq, timestamp_us, payload,
+                                       self.audio_recent.get(seq - audio_stream.REDUNDANCY_BACK))
+            self.loop.call_soon_threadsafe(dt.send_packet, packet)
+            return
+        message = HEADER.pack(2, 0, 0, seq, timestamp_us) + payload
+        asyncio.run_coroutine_threadsafe(self.ws.send_bytes(message), self.loop)
 
     def on_sample(self, sink):
         sample = sink.emit("pull-sample")
@@ -388,6 +437,8 @@ class Session:
             except Exception as error:  # a reading of aioquic internals; never let it break the report
                 stats["datagrams"] = {"error": str(error)}
         stats["lostFrames"] = self.lost_frames
+        if self.audio:
+            stats["audioPackets"] = self.audio.packets
         for stage, samples in stages.items():
             samples.sort()
             stats[stage] = {
@@ -431,6 +482,14 @@ async def datagram_script(_request):
     return web.FileResponse(HERE / "datagram.js", headers={"Content-Type": "text/javascript"})
 
 
+async def audio_script(_request):
+    return web.FileResponse(HERE / "audio.js", headers={"Content-Type": "text/javascript"})
+
+
+async def audio_worklet_script(_request):
+    return web.FileResponse(HERE / "audio-worklet.js", headers={"Content-Type": "text/javascript"})
+
+
 async def input_script(_request):
     return web.FileResponse(HERE / "input.js", headers={"Content-Type": "text/javascript"})
 
@@ -454,6 +513,11 @@ def main():
                         help="offer video over WebTransport datagrams with error correction (needs HTTPS and aioquic)")
     parser.add_argument("--quic-congestion", default="heliostat-steady",
                         help="QUIC congestion control for datagrams: heliostat-steady (no shrinking on loss) or reno")
+    parser.add_argument("--audio", action=argparse.BooleanOptionalAction, default=True,
+                        help="send the desktop's sound (Opus, from PipeWire through its PulseAudio interface)")
+    parser.add_argument("--audio-device", default="@DEFAULT_MONITOR@",
+                        help="PulseAudio source to capture; default: the monitor of the default output")
+    parser.add_argument("--audio-bitrate", type=int, default=96, help="kbit/s for Opus")
     parser.add_argument("--adapt", action=argparse.BooleanOptionalAction, default=True,
                         help="adjust bitrate and skip frames from the page's acknowledgements (--no-adapt: fixed)")
     parser.add_argument("--capture", choices=["portal", "mutter"], default="portal",
@@ -500,7 +564,9 @@ def main():
                 await _app["datagrams"].start()
                 print(f"datagrams: WebTransport on udp {args.bind}:{args.port}", flush=True)
             app.on_startup.append(start_datagrams)
-    app.add_routes([web.get("/", index), web.get("/input.js", input_script), web.get("/datagram.js", datagram_script), web.get("/ws", websocket)])
+    app.add_routes([web.get("/", index), web.get("/input.js", input_script), web.get("/datagram.js", datagram_script),
+                    web.get("/audio.js", audio_script), web.get("/audio-worklet.js", audio_worklet_script),
+                    web.get("/ws", websocket)])
     scheme = "https" if ssl_context else "http"
     web.run_app(app, host=args.bind, port=args.port, ssl_context=ssl_context,
                 print=lambda *_: print(f"listening on {scheme}://{args.bind}:{args.port}", flush=True))
