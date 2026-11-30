@@ -144,7 +144,9 @@ function onFrame(now, meta) {
 video.requestVideoFrameCallback(onFrame);
 
 const controls = document.getElementById('controls');
-setupInput({ video, send, controls });
+const params = new URLSearchParams(location.search);
+// ?noinput=1 leaves input off, to compare display timing with and without it.
+if (params.get('noinput') !== '1') setupInput({ video, send, controls });
 setupLatencyTest({ video, send, controls, hooks });
 
 function summarize(values) {

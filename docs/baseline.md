@@ -91,6 +91,32 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 10: Chrome's step from presented to on screen (this PC), 30 Nov 2026
+
+The page measures this step as `expectedDisplayTime - presentationTime` from `requestVideoFrameCallback`. It is
+Chrome's own estimate, not a physical measurement. In Runs 4 to 7 it was 8 to 9 ms; in Runs 8 and 9, 16 to 25 ms.
+
+Six page loads, 7 seconds each, alternating three variants of the page:
+
+| Load | Page | Presented to on screen, average |
+|---|---|---|
+| 1 | input on, `pointermove` | 16.38 ms |
+| 2 | input on, `pointerrawupdate` | 16.48 ms |
+| 3 | input off | 16.62 ms |
+| 4 | input on, `pointermove` | 24.84 ms |
+| 5 | input on, `pointerrawupdate` | 24.64 ms |
+| 6 | input off | 24.72 ms |
+
+The page makes no difference. The value sits near half a frame, one frame or one and a half frames at 60 Hz
+(about 8, 16.5 or 25 ms) and moves between them over time by itself, here between loads 3 and 4. An earlier single
+comparison that seemed to show `pointerrawupdate` adding 8 ms was this drift, not the listener. Hiding the page's
+overlays did not change it either (Run 8).
+
+Most likely cause (inference, not measured): the window is composited by Windows' desktop window manager, and
+whether Chrome's video gets its own flip or overlay plane changes with what else is on screen. Fullscreen usually
+removes that composition step. Fullscreen could not be tested here: Chrome does not accept an automated click as
+permission to go fullscreen.
+
 ## Run 9: where the host time goes, and a faster Hyprland output (proxmini), 30 Nov 2026
 
 New measurement on the host: `sender_ws.py` now times each probe move itself, from injecting it to the first

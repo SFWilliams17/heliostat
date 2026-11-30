@@ -26,6 +26,9 @@ const EVDEV = {
 const BUTTONS = [0x110, 0x112, 0x111, 0x113, 0x114]; // browser button 0 left, 1 middle, 2 right, 3 back, 4 forward
 
 export function setupInput({ video, send, controls }) {
+  // Test switches: ?raw=0 uses pointermove instead of pointerrawupdate, ?wheel=0 leaves the wheel off,
+  // ?keys=0 leaves the keyboard off.
+  const flags = new URLSearchParams(location.search);
   const locked = () => document.pointerLockElement === video;
 
   // Browser pixels over the video to stream pixels, allowing for object-fit: contain letterboxing.
@@ -39,7 +42,7 @@ export function setupInput({ video, send, controls }) {
   }
 
   // pointerrawupdate fires as soon as the OS reports motion, before the next animation frame.
-  const moveEvent = 'onpointerrawupdate' in video ? 'pointerrawupdate' : 'pointermove';
+  const moveEvent = flags.get('raw') !== '0' && 'onpointerrawupdate' in video ? 'pointerrawupdate' : 'pointermove';
   video.addEventListener(moveEvent, (e) => {
     if (locked()) {
       if (e.movementX || e.movementY) send({ type: 'move', dx: e.movementX, dy: e.movementY });
@@ -58,7 +61,7 @@ export function setupInput({ video, send, controls }) {
     e.preventDefault();
   });
   video.addEventListener('contextmenu', (e) => e.preventDefault());
-  video.addEventListener('wheel', (e) => {
+  if (flags.get('wheel') !== '0') video.addEventListener('wheel', (e) => {
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
     send({ type: 'wheel', dx: e.deltaX * unit, dy: e.deltaY * unit });
     e.preventDefault();
@@ -74,8 +77,10 @@ export function setupInput({ video, send, controls }) {
     send({ type: 'key', code, down });
     e.preventDefault();
   };
-  window.addEventListener('keydown', onKey(true));
-  window.addEventListener('keyup', onKey(false));
+  if (flags.get('keys') !== '0') {
+    window.addEventListener('keydown', onKey(true));
+    window.addEventListener('keyup', onKey(false));
+  }
   const releaseAll = () => send({ type: 'release' });
   window.addEventListener('blur', releaseAll);
   document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
