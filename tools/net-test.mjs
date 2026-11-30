@@ -1,6 +1,6 @@
 // One network-condition run in a separate test Chrome: stream for a while, then summarise how it held up.
 //
-//   node tools/net-test.mjs <url> cookie:<file> <profile-dir> [label] [seconds]
+//   node tools/net-test.mjs <url> cookie:<file> <profile-dir> [label] [seconds] [page query, e.g. input=websocket]
 //
 // Uses a session cookie (value in the file), so no password is typed. After a 6 s warm-up it samples the page every
 // second for <seconds> (default 20), then runs the input-to-screen test (20 moves). Prints one JSON summary line:
@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const [url, cookieArg, profile, label = '', seconds = '20'] = process.argv.slice(2);
+const [url, cookieArg, profile, label = '', seconds = '20', query = ''] = process.argv.slice(2);
 if (!url || !cookieArg?.startsWith('cookie:') || !profile) throw new Error('usage: net-test.mjs <url> cookie:<file> <profile-dir> [label] [seconds]');
 const cookie = readFileSync(cookieArg.slice(7), 'utf8').trim();
 const port = 9336;
@@ -40,7 +40,7 @@ try {
   await cdp('Page.bringToFront');
   await cdp('Network.setCookie', { name: 'heliostat_session', value: cookie, domain: new URL(url).hostname, path: '/',
     secure: true, httpOnly: true, sameSite: 'Strict' });
-  await cdp('Page.navigate', { url: `${url}/` });
+  await cdp('Page.navigate', { url: `${url}/${query ? `?${query}` : ''}` });
   await sleep(6000);
   await evaluate('window.heliostat.net.gaps = []; window.heliostat.net.outages = []; window.__d0 = window.heliostat.net.drops; 1');
   const samples = [];
@@ -52,18 +52,28 @@ try {
       return { state: h.state, fps: h.frames && h.frames.shownFps, kbps: n.window && n.window.kbps, recent,
         flow: h.host && h.host.flow, skipped: h.host && h.host.droppedForQueue,
         r2p: h.frames && h.frames.receiveToPresent && h.frames.receiveToPresent.avg,
-        transport: h.host && h.host.transport, dg: h.datagram, dgErr: h.datagramError }; })())`));
+        transport: h.host && h.host.transport, dg: h.datagram, dgErr: h.datagramError,
+        quic: h.host && h.host.datagrams }; })())`));
     samples.push(s);
     gaps.push(...s.recent);
   }
   const end = JSON.parse(await evaluate('JSON.stringify({ drops: window.heliostat.net.drops - window.__d0, outages: window.heliostat.net.outages })'));
   const delay = JSON.parse(await evaluate('window.heliostat.measureInputDelay(20).then((x) => JSON.stringify(x.summary))', true));
+  const dgAfter = JSON.parse(await evaluate("JSON.stringify(window.heliostat.datagram || null)"));
   const flows = samples.map((s) => s.flow).filter(Boolean);
   const last = samples[samples.length - 1] || {};
+  const quic = samples.map((s) => s.quic).filter((q) => q && !q.error);
   console.log(JSON.stringify({
     label,
     transport: last.transport, datagramError: last.dgErr,
     rebuilt: last.dg && last.dg.recovered, framesLost: last.dg && last.dg.lost, packets: last.dg && last.dg.packets,
+    late: last.dg && last.dg.late,
+    timeline: samples.map((s) => [s.state, s.recent.length, s.dg ? s.dg.packets : null, s.dg ? s.dg.framesIn : null, s.dg ? s.dg.lost : null, s.dg ? s.dg.open : null, s.quic && s.quic.inFlight, s.quic && s.quic.pending, s.quic && s.quic.rttMs, s.quic && s.quic.quicLost, s.quic && s.quic.sentPackets]),
+    quicRttAvg: avg(quic.map((q) => q.rttMs)), quicRttMax: quic.length ? Math.max(...quic.map((q) => q.rttLatestMs)) : null,
+    quicLost: quic.length ? quic[quic.length - 1].quicLost - quic[0].quicLost : null,
+    quicSent: quic.length ? quic[quic.length - 1].sentPackets - quic[0].sentPackets : null,
+    pendingMax: quic.length ? Math.max(...quic.map((q) => q.pending)) : null,
+    inFlightMax: quic.length ? Math.max(...quic.map((q) => q.maxInFlight || 0)) : null,
     fps: avg(samples.map((s) => s.fps)),
     kbps: avg(samples.map((s) => s.kbps)),
     gapP95: pct(gaps, 0.95), gapMax: gaps.length ? +Math.max(...gaps).toFixed(0) : null,
@@ -73,7 +83,9 @@ try {
     targetKbpsEnd: flows.length ? flows[flows.length - 1].targetKbps : null,
     skipped: samples.reduce((a, s) => a + (s.skipped || 0), 0),
     inputToScreenP50: delay.inputToDisplay && delay.inputToDisplay.p50, inputToScreenP95: delay.inputToDisplay && delay.inputToDisplay.p95,
-    inputToPresentedP50: delay.inputToPresented && delay.inputToPresented.p50, missedMoves: delay.missed,
+    inputSent: dgAfter && dgAfter.inputSent, inputResent: dgAfter && dgAfter.inputResent,
+    inputToPresentedP50: delay.inputToPresented && delay.inputToPresented.p50,
+    inputToPresentedP95: delay.inputToPresented && delay.inputToPresented.p95, missedMoves: delay.missed,
     hostWait: delay.hostInjectToCapture && delay.hostInjectToCapture.p50,
   }));
 } finally {

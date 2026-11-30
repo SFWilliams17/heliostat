@@ -3,8 +3,10 @@
 #
 # Run as root inside the container. Shapes traffic leaving eth0, which is the direction video travels to the viewer
 # (and, through Tailscale, the encrypted tunnel that carries it). Needs the host's sch_netem kernel module loaded.
+# With IN=1 the same profile also shapes traffic arriving on eth0 (input from the viewer), through an ifb device;
+# that needs the host's ifb, act_mirred, cls_matchall and sch_ingress modules too.
 #
-#   netem.sh <profile>      apply a profile
+#   netem.sh <profile>      apply a profile (IN=1 netem.sh <profile>: both directions)
 #   netem.sh off            remove all shaping
 #   netem.sh status         show what is applied
 #
@@ -20,9 +22,29 @@
 #   spike     5 ms delay normally; a 400 ms stall every 10 s (runs in the foreground; Ctrl+C ends it)
 set -e
 DEV=${DEV:-eth0}
+IFB=${IFB:-ifb0}
 
-clear() { tc qdisc del dev "$DEV" root 2>/dev/null || true; }
-apply() { clear; tc qdisc add dev "$DEV" root netem "$@"; }
+clear() {
+  tc qdisc del dev "$DEV" root 2>/dev/null || true
+  tc qdisc del dev "$DEV" ingress 2>/dev/null || true
+  ip link del "$IFB" 2>/dev/null || true
+}
+apply() {
+  clear
+  tc qdisc add dev "$DEV" root netem "$@"
+  if [ "${IN:-0}" = 1 ]; then
+    # Incoming packets are redirected to the ifb device, whose outgoing queue applies the same netem settings.
+    ip link add "$IFB" type ifb
+    ip link set "$IFB" up
+    tc qdisc add dev "$DEV" handle ffff: ingress
+    tc filter add dev "$DEV" parent ffff: matchall action mirred egress redirect dev "$IFB"
+    tc qdisc add dev "$IFB" root netem "$@"
+  fi
+}
+change() {
+  tc qdisc change dev "$DEV" root netem "$@"
+  if [ "${IN:-0}" = 1 ]; then tc qdisc change dev "$IFB" root netem "$@"; fi
+}
 
 case "${1:-status}" in
   off|lan) clear ;;
@@ -38,11 +60,12 @@ case "${1:-status}" in
     trap 'clear; exit 0' INT TERM
     while :; do
       sleep 10
-      tc qdisc change dev "$DEV" root netem delay 400ms
+      change delay 400ms
       sleep 0.4
-      tc qdisc change dev "$DEV" root netem delay 5ms
+      change delay 5ms
     done ;;
   status) ;;
   *) echo "unknown profile: $1" >&2; exit 2 ;;
 esac
 tc qdisc show dev "$DEV"
+if ip link show "$IFB" >/dev/null 2>&1; then tc qdisc show dev "$IFB"; fi
