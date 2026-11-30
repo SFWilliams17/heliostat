@@ -2,8 +2,8 @@
 
 On the Radeon 780M a VA encoder in constant bitrate gives each frame the bitrate divided by the frame rate in its
 caps (the display's, 120 on proxmini), however fast frames really come (docs/baseline.md, Run 24). The capture only
-delivers a frame when the screen changes, so a full-screen video that the browser paints at 80 fps goes out at
-two-thirds of the target. On top of that, pictures with large flat areas get 20 to 30 percent more than the budget.
+delivers a frame when the screen changes, so a full-screen video captured at 80 fps goes out at two-thirds of the
+target. On top of that, pictures with large flat areas get 20 to 30 percent more than the budget.
 
 RateTrim corrects both. The figure the encoder is given is target x picture x pace:
 - pace = nominal fps / the highest frame rate of the last three windows, 1 to 2. The frame rate is of frames

@@ -11,8 +11,8 @@ control's target into:
   rising (under 0.4 of it for 4 s, or under 0.2 for 1 s), to twice the target, so a ramp back up has room; it goes
   back to the full bitrate when the target passes it. A short slow spell costs no restart, a long one two.
 - a frame rate: target / what an encoded frame has really cost lately. Measured, not worked out from the encoder's
-  budget: with fewer frames each one costs more (1.2 to 1.9 times its budget at 25 to 40 fps, Run 25), and the
-  capture delivers more frames when fewer are encoded.
+  budget: with fewer frames each one costs more (1.2 to 1.9 times its budget at 25 to 40 fps, Run 25), and how
+  many frames the capture delivers moves with the picture (70 to 120 for a 60 fps film, Run 26).
 
 A frame that comes 100 ms or more after the last one let through always goes, so typing and a mostly still screen
 are never held back. The last frame of a burst can still be left out; the capture's keepalive repeats the screen,

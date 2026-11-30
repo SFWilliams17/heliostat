@@ -243,7 +243,7 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   it offers only constant bitrate.
 - On the 780M a VA encoder in constant bitrate gives each frame bitrate / the caps' frame rate. The capture's caps
   say `framerate=0/1, max-framerate=120/1`, so it budgets for 120 and sends bitrate x (real fps / 120): full-screen
-  video that Firefox paints at 80 fps went out at two-thirds (Run 24). It also sends about half for its first
+  video captured at about 80 fps went out at two-thirds (Run 24). It also sends about half for its first
   2 seconds, and pictures with large flat areas overshoot by 20 to 30 percent. Measure a bitrate over 10 s or more,
   never a 3 s clip (Run 22 did; Run 23). `rate_trim.py` corrects for all three.
 - Every change of the VA encoder's bitrate starts a new sequence (GStreamer sends rate control settings only at a
@@ -251,9 +251,12 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   `cpb-size` and `max-qp` do not help (Run 25). A key frame asked for without a bitrate change costs only a
   quarter-second. So flow control leaves frames out before the encoder (`frame_gate.py`) and changes the bitrate
   only for a big, lasting cut.
-- With fewer frames encoded the capture delivers more (about 80 fps full-screen video with every frame encoded, 110
-  to 118 with half left out), and each frame costs more (1.2 to 1.9 times its budget at 25 to 40 fps). Something on
-  the host side, not Firefox, holds full-screen video to about 80 fps (Run 25).
+- With fewer frames encoded each frame costs more (1.2 to 1.9 times its budget at 25 to 40 fps, Run 25).
+- The capture's frame rate is not the app's. A 60 fps film in Firefox gives 60 new frames a second, and the capture
+  delivers 70 to 120, the rest repeats (Hyprland renders for the app's other commits). The pipeline carries 120 new
+  full-screen frames a second at about 3 ms each, so nothing on the host holds video back (Run 26). Count an app's
+  real frames with `WAYLAND_DEBUG=client` (its `wl_surface.attach` calls).
+- Firefox runs its animation loop at 60 on Hyprland's 120 Hz output unless `layout.frame_rate` is set to 120.
 - `vaav1enc` on the 780M encodes 1920x1080 as 1920x1082 and Chrome shows the two extra lines; `vaav1dec` refuses
   caps that pin the height to 1080.
 - The VA encoders shift timestamps by 1000 hours, like `x264enc`.

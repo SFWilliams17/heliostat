@@ -91,6 +91,32 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 26: what holds full-screen video at about 80 fps (tailnet, proxmini, Hyprland), 30 Nov 2026
+
+Nothing does. Big Buck Bunny on YouTube is a 60 fps film, and Firefox attaches exactly 60 new buffers a second to its
+one Wayland surface (counted with `WAYLAND_DEBUG=client`, with and without a viewer; it uses no subsurfaces). The
+capture delivers 70 to 90 frames a second of it, and the ones beyond 60 repeat the screen: Hyprland also renders for
+Firefox's other commits (about 180 a second in all). Every new frame of the film reaches the viewer.
+
+Same setup as Run 25, the live settings, no flow control cuts. The sender's pipeline is not the limit:
+- At about 80 fps, capture to encoded averaged 3.7 to 5.0 ms a frame (95th percentile 4.3 to 6.7 ms), the GPU was
+  25 percent busy and the CPU about 90 percent idle.
+- Queues between capture, convert and encode, so each runs in its own thread, made no difference: three alternating
+  pairs, 68 to 92 fps both ways. One early run with queues reached 119 fps; later ones with the same queues did not,
+  so that was the stretch of film.
+- A page panning a full-screen picture taken from the film 9 pixels every frame, 120 new frames a second: captured
+  at 118 to 120 fps, encode 3.0 ms, with the live pipeline unchanged.
+
+Input to display with the film full screen (a black strip across it for the cursor test, 40 moves a run): median
+27.2 and 25.9 ms without queues, 23.7 and 25.1 with. With the film in the top half of the screen both ran at 120 fps
+and measured 20.1 and 20.8 ms. The queues are not worth a change.
+
+Firefox (ESR 153.8) on its own runs its animation loop at 60 a second, although Hyprland's output reports 120 Hz.
+With `layout.frame_rate` set to 120 it runs at 120. A 60 fps video gives 60 new frames either way, but scrolling and
+animation in Firefox on the remote desktop run at 60 unless that is set.
+
+Run 24's and Run 25's readings of an 80 fps limit are corrected below.
+
 ## Run 25: flow control without restarting the encoder (tailnet, proxmini, Hyprland), 30 Nov 2026
 
 Same setup as Run 24 (Big Buck Bunny full screen in Firefox on 480, test sender on 8084, test Chrome on this PC).
@@ -111,9 +137,9 @@ the budget in the 1.5 s after each: default 0.60, `cpb-size=1000` 0.61, `cpb-siz
 
 Leaving frames out before the encoder lowers what it sends at once, with no restart: passing half the frames sent
 0.95 to 1.1 of the budget from the first half-second. Two things showed up that a fixed share of frames gets wrong:
-- When fewer frames are encoded, the capture delivers more: about 80 fps with every frame encoded, 110 to 118 with
-  half left out. So Run 24's reading that Firefox could not paint it at 120 is doubtful: something on the host
-  side holds full-screen video to about 80 fps when every frame is encoded.
+- The capture delivered more while frames were left out: about 80 fps with every frame encoded, 110 to 118 with
+  half left out. Run 26 found the capture's rate moves between 68 and 120 with the stretch of film even when every
+  frame is encoded, and that everything above 60 repeats the screen, so leaving frames out is not shown to cause it.
 - Each frame costs more when there are fewer: 1.2 to 1.9 times its budget at 25 to 40 fps.
 
 `frame_gate.py` therefore measures what an encoded frame has really cost lately and lets through target / that cost
@@ -162,7 +188,7 @@ second measured:
 | Picture | Frames/s | Sent at `--bitrate 16000` |
 |---|---|---|
 | Big Buck Bunny in the YouTube page (window) | 120 | 16.0 Mbit/s |
-| Big Buck Bunny full screen (not 120: the host side holds it back, Run 25) | 75 to 117 | 9.6 to 15.5, average 11.9 |
+| Big Buck Bunny full screen (a 60 fps film; the frames above 60 repeat the screen, Run 26) | 75 to 117 | 9.6 to 15.5, average 11.9 |
 | Tears of Steel full screen | 98 to 118 | 12.5 to 15.7 |
 | The foot terminal's millisecond clock | 57 | 7.7 |
 
