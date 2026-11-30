@@ -15,7 +15,7 @@ const chromePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 if (!profile) throw new Error('give a throwaway profile directory as the second argument');
 
 const chrome = spawn(chromePath, [`--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, '--no-first-run',
-  '--no-default-browser-check', '--window-position=32,94', '--window-size=1157,1048', url], { stdio: 'ignore' });
+  '--no-default-browser-check', '--mute-audio', '--window-position=32,94', '--window-size=1157,1048', url], { stdio: 'ignore' });
 
 let target;
 for (let i = 0; i < 50 && !target; i++) {

@@ -14,7 +14,7 @@ if (!url || !cookieArg?.startsWith('cookie:') || !profile) throw new Error('usag
 const cookie = readFileSync(cookieArg.slice(7), 'utf8').trim();
 const port = 9336;
 const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [`--user-data-dir=${profile}`,
-  `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--window-position=32,94',
+  `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--autoplay-policy=no-user-gesture-required', '--mute-audio', '--window-position=32,94',
   '--window-size=1157,1048', 'about:blank'], { stdio: 'ignore' });
 
 let target;
@@ -53,12 +53,13 @@ try {
         flow: h.host && h.host.flow, skipped: h.host && h.host.droppedForQueue,
         r2p: h.frames && h.frames.receiveToPresent && h.frames.receiveToPresent.avg,
         transport: h.host && h.host.transport, dg: h.datagram, dgErr: h.datagramError,
-        quic: h.host && h.host.datagrams }; })())`));
+        quic: h.host && h.host.datagrams, audio: h.audio && { ...h.audio } }; })())`));
     samples.push(s);
     gaps.push(...s.recent);
   }
   const end = JSON.parse(await evaluate('JSON.stringify({ drops: window.heliostat.net.drops - window.__d0, outages: window.heliostat.net.outages })'));
   const delay = JSON.parse(await evaluate('window.heliostat.measureInputDelay(20).then((x) => JSON.stringify(x.summary))', true));
+  const audioDelay = JSON.parse(await evaluate('window.heliostat.measureAudioDelay ? window.heliostat.measureAudioDelay(10).then((x) => JSON.stringify(x.summary)) : "null"', true));
   const dgAfter = JSON.parse(await evaluate("JSON.stringify(window.heliostat.datagram || null)"));
   const flows = samples.map((s) => s.flow).filter(Boolean);
   const last = samples[samples.length - 1] || {};
@@ -82,6 +83,19 @@ try {
     queueMsAvg: avg(flows.map((f) => f.queueMs)), backlogMsMax: flows.length ? Math.max(...flows.map((f) => f.backlogMs)) : null,
     targetKbpsEnd: flows.length ? flows[flows.length - 1].targetKbps : null,
     skipped: samples.reduce((a, s) => a + (s.skipped || 0), 0),
+    audio: (() => {
+      const a = samples.map((s) => s.audio).filter(Boolean);
+      if (!a.length) return null;
+      const first = a[0], end = a[a.length - 1];
+      return { state: end.state, underruns: end.underruns - first.underruns, skipped: end.skipped - first.skipped,
+        rebuilt: end.recovered - first.recovered, late: end.late - first.late, bufferAvgMs: avg(a.map((x) => x.bufferedMs)),
+        targetEndMs: end.targetMs, trimmedMs: end.trimmedMs - first.trimmedMs, deviceMs: end.outputLatencyMs,
+        packets: end.packets - first.packets, errors: end.errors, lastError: end.lastError };
+    })(),
+    audioHeardP50: audioDelay && audioDelay.heard && audioDelay.heard.p50,
+    audioHeardP95: audioDelay && audioDelay.heard && audioDelay.heard.p95,
+    audioToOutputP50: audioDelay && audioDelay.toOutput && audioDelay.toOutput.p50,
+    audioMissed: audioDelay && audioDelay.missed,
     inputToScreenP50: delay.inputToDisplay && delay.inputToDisplay.p50, inputToScreenP95: delay.inputToDisplay && delay.inputToDisplay.p95,
     inputSent: dgAfter && dgAfter.inputSent, inputResent: dgAfter && dgAfter.inputResent,
     inputToPresentedP50: delay.inputToPresented && delay.inputToPresented.p50,

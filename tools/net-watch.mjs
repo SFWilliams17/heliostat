@@ -13,7 +13,7 @@ if (!url || !cookieArg?.startsWith('cookie:') || !profile) throw new Error('usag
 const cookie = readFileSync(cookieArg.slice(7), 'utf8').trim();
 const port = 9335;
 const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [`--user-data-dir=${profile}`,
-  `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--window-position=32,94',
+  `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--mute-audio', '--window-position=32,94',
   '--window-size=1157,1048', 'about:blank'], { stdio: 'ignore' });
 
 let target;
