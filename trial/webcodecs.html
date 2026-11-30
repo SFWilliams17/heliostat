@@ -6,13 +6,19 @@
 <style>
   html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px/1.5 ui-monospace, Consolas, monospace; }
   video { width: 100%; height: 100%; object-fit: contain; background: #000; }
-  #meter { position: fixed; top: 8px; left: 8px; padding: 8px 10px; background: rgba(0, 0, 0, .75); white-space: pre; }
+  #meter { position: fixed; top: 8px; left: 8px; padding: 8px 10px; background: rgba(0, 0, 0, .75); white-space: pre; pointer-events: none; }
+  #controls { position: fixed; top: 8px; right: 8px; display: flex; gap: 6px; }
+  #controls button { font: inherit; padding: 4px 8px; }
+  :fullscreen #controls { display: none; }
+  video:focus { outline: none; }
 </style>
 </head>
 <body>
 <video id="video" autoplay muted playsinline></video>
 <div id="meter">connecting…</div>
-<script>
+<div id="controls"></div>
+<script type="module">
+import { setupInput, setupLatencyTest } from './input.js';
 // Frames arrive over a WebSocket, are decoded here with WebCodecs and handed straight to a <video> element through
 // a track generator. There is no jitter buffer in this path.
 const video = document.getElementById('video');
@@ -39,11 +45,15 @@ let needKey = true;
 
 const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
 ws.binaryType = 'arraybuffer';
+const send = (message) => { if (ws.readyState === 1) ws.send(JSON.stringify(message)); };
+const hooks = { onDecoded: null, onPresented: null };
 const askForKeyFrame = () => { needKey = true; if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'keyframe' })); };
 
 const decoder = new VideoDecoder({
   output: (frame) => {
-    decodedAt.set(frame.timestamp, performance.now());
+    const now = performance.now();
+    decodedAt.set(frame.timestamp, now);
+    if (hooks.onDecoded) hooks.onDecoded(frame, now);
     // The generator takes ownership of the frame. If it is backed up, drop this one: a newer frame is coming.
     if (writer.desiredSize !== null && writer.desiredSize <= 0) { frame.close(); sinkDrops++; return; }
     writer.write(frame).catch(() => {});
@@ -102,6 +112,7 @@ ws.onmessage = (event) => {
 // When a frame is handed to the compositor, and when it is expected on screen. The track generator carries the
 // frame's timestamp through as mediaTime, which links each callback to its arrival.
 function onFrame(now, meta) {
+  if (hooks.onPresented) hooks.onPresented(meta);
   const timestamp = Math.round(meta.mediaTime * 1e6);
   const arrived = arrivedAt.get(timestamp);
   const decoded = decodedAt.get(timestamp);
@@ -119,6 +130,10 @@ function onFrame(now, meta) {
   video.requestVideoFrameCallback(onFrame);
 }
 video.requestVideoFrameCallback(onFrame);
+
+const controls = document.getElementById('controls');
+setupInput({ video, send, controls });
+setupLatencyTest({ video, send, controls, hooks });
 
 function summarize(values) {
   values = values.filter((v) => Number.isFinite(v));

@@ -31,6 +31,11 @@ from gi.repository import GLib, Gst, GstVideo  # noqa: E402
 from mutter_capture import MutterCapture, node_serial  # noqa: E402
 from portal_capture import STREAM_PROPERTIES, PortalCapture  # noqa: E402
 
+try:
+    from wayland_input import WaylandInput
+except ImportError:  # pywayland or xkbcommon missing: video only
+    WaylandInput = None
+
 HERE = pathlib.Path(__file__).parent
 HEADER = struct.Struct("<BBHId")
 FLAG_KEY = 1
@@ -75,6 +80,7 @@ class Session:
         self.stage_ms = {}
         self.lock = threading.Lock()
         self.stats_timer = None
+        self.input = None
 
     def start(self):
         args = self.args
@@ -104,6 +110,15 @@ class Session:
         self.pipe.get_bus().connect("message::error", self.on_error)
         self.pipe.set_state(Gst.State.PLAYING)
         self.stats_timer = GLib.timeout_add(1000, self.report)
+        if args.input == "wayland":
+            if WaylandInput is None:
+                print("input: pywayland or xkbcommon not installed, input is off", flush=True)
+            else:
+                try:
+                    self.input = WaylandInput(args.wayland_display or None)
+                    print("input: virtual pointer and keyboard ready", flush=True)
+                except Exception as error:  # the stream still works without input
+                    print(f"input: not available: {error}", flush=True)
 
     def stop(self):
         if self.stats_timer:
@@ -112,6 +127,9 @@ class Session:
         if self.pipe:
             self.pipe.set_state(Gst.State.NULL)
             self.pipe = None
+        if self.input:
+            self.input.close()
+            self.input = None
         self.capture.stop()
 
     def request_key_frame(self):
@@ -120,8 +138,24 @@ class Session:
             self.sink.send_event(event)
 
     def handle(self, message):
-        if message.get("type") == "keyframe":
+        kind = message.get("type")
+        if kind == "keyframe":
             self.request_key_frame()
+            return
+        if not self.input:
+            return
+        if kind == "pointer":
+            self.input.move_to(message["x"], message["y"])
+        elif kind == "move":
+            self.input.move_by(message["dx"], message["dy"])
+        elif kind == "button":
+            self.input.button(int(message["button"]), bool(message["down"]))
+        elif kind == "wheel":
+            self.input.scroll(message.get("dx", 0), message.get("dy", 0))
+        elif kind == "key":
+            self.input.key(int(message["code"]), bool(message["down"]))
+        elif kind == "release":
+            self.input.release_all()
 
     def on_error(self, _bus, message):
         error, debug = message.parse_error()
@@ -240,12 +274,20 @@ async def index(_request):
     return web.FileResponse(HERE / "webcodecs.html")
 
 
+async def input_script(_request):
+    return web.FileResponse(HERE / "input.js", headers={"Content-Type": "text/javascript"})
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8082)
     parser.add_argument("--bitrate", type=int, default=8000, help="kbit/s")
     parser.add_argument("--capture", choices=["portal", "mutter"], default="portal",
                         help="portal: the desktop portal (Hyprland, GNOME, KDE); mutter: GNOME's own interface")
+    parser.add_argument("--input", choices=["wayland", "none"], default="wayland",
+                        help="wayland: inject mouse and keyboard through the compositor's virtual input protocols")
+    parser.add_argument("--wayland-display", default="",
+                        help="compositor socket to inject input into (default: $WAYLAND_DISPLAY)")
     parser.add_argument("--encoder", choices=sorted(ENCODERS), default="x264",
                         help="x264 on the CPU, or va for the GPU through VA-API (AMD, Intel)")
     parser.add_argument("--preset", default="superfast", help="x264 speed preset")
@@ -262,7 +304,7 @@ def main():
     threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
     app = web.Application()
     app["args"] = args
-    app.add_routes([web.get("/", index), web.get("/ws", websocket)])
+    app.add_routes([web.get("/", index), web.get("/input.js", input_script), web.get("/ws", websocket)])
     web.run_app(app, port=args.port, print=lambda *_: print(f"listening on :{args.port}", flush=True))
 
 
