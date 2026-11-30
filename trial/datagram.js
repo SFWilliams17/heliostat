@@ -3,14 +3,15 @@
 // The host splits each frame into datagrams plus XOR parity packets (datagram_transport.py has the layout). Here:
 // - Each datagram is filed under its frame. A frame is complete when all its data packets are in, or when each
 //   group is missing at most one packet and that group's parity packet arrived (the missing one is rebuilt).
-// - Frames are handed on in order. A frame still incomplete when a later one is complete and 30 ms have passed, or
-//   150 ms after its first packet, is given up: the host is told, and the page waits for the next key frame.
+// - Frames are handed on in order. A frame still incomplete when a later one is complete and 60 ms have passed, or
+//   200 ms after its first packet, is given up: the host is told, and the page waits for the next key frame.
 // - Every frame handed on is acknowledged with a datagram, which feeds the host's flow control.
 const HEADER = 24;
 const PAYLOAD = 1000;
 const KIND_DATA = 2, KIND_PARITY = 3, KIND_ACK = 4, KIND_LOST = 5;
-const REORDER_MS = 30;
-const GIVE_UP_MS = 150;
+// Jitter delivers frames out of order; wait this long after a later frame completes before giving one up.
+const REORDER_MS = 60;
+const GIVE_UP_MS = 200;
 
 export async function openDatagrams({ url, onFrame, onLost }) {
   const transport = new WebTransport(url);

@@ -33,7 +33,44 @@ from aioquic.asyncio import QuicConnectionProtocol, serve
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import DatagramReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.congestion.base import QuicCongestionControl, register_congestion_control
 from aioquic.quic.events import ProtocolNegotiated, QuicEvent
+
+
+class SteadyWindow(QuicCongestionControl):
+    """QUIC congestion control that does not shrink its window when packets are lost.
+
+    QUIC's usual algorithm (New Reno) halves the sending window on every loss, treating loss as congestion. On a
+    lossy but uncongested link (Wi-Fi, mobile) that throttles the stream to a trickle: Run 17 measured 28 kbit/s on the
+    3% loss profile. The stream's rate is already set by flow_control.py, which backs off when acknowledgements show
+    a queue building (the sign of real congestion), so here QUIC only needs a fixed cap on data in flight.
+    """
+
+    WINDOW_BYTES = 512 * 1024  # about half a second at 8 Mbit/s
+
+    def __init__(self, *, max_datagram_size):
+        super().__init__(max_datagram_size=max_datagram_size)
+        self.congestion_window = self.WINDOW_BYTES
+
+    def on_packet_acked(self, *, now, packet):
+        self.bytes_in_flight -= packet.sent_bytes
+
+    def on_packet_sent(self, *, packet):
+        self.bytes_in_flight += packet.sent_bytes
+
+    def on_packets_expired(self, *, packets):
+        for packet in packets:
+            self.bytes_in_flight -= packet.sent_bytes
+
+    def on_packets_lost(self, *, now, packets):
+        for packet in packets:
+            self.bytes_in_flight -= packet.sent_bytes
+
+    def on_rtt_measurement(self, *, now, rtt):
+        pass
+
+
+register_congestion_control("heliostat-steady", SteadyWindow)
 
 HEADER = struct.Struct("<BBIHHHId")
 PAYLOAD = 1000          # bytes of frame per datagram; with headers this stays under Chrome's datagram size limit
@@ -167,10 +204,10 @@ class _Protocol(QuicConnectionProtocol):
 
 
 class DatagramServer:
-    def __init__(self, host, port, cert, key):
+    def __init__(self, host, port, cert, key, congestion="heliostat-steady"):
         self.host, self.port = host, port
         self.config = QuicConfiguration(alpn_protocols=H3_ALPN, is_client=False, max_datagram_frame_size=65536,
-                                        idle_timeout=15)
+                                        idle_timeout=15, congestion_control_algorithm=congestion)
         self.config.load_cert_chain(cert, key)
         self.tokens = {}            # token -> (owner, expiry)
 

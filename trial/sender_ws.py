@@ -442,6 +442,8 @@ def main():
     parser.add_argument("--min-bitrate", type=int, default=500, help="kbit/s; the least flow control will go to")
     parser.add_argument("--datagrams", action=argparse.BooleanOptionalAction, default=True,
                         help="offer video over WebTransport datagrams with error correction (needs HTTPS and aioquic)")
+    parser.add_argument("--quic-congestion", default="heliostat-steady",
+                        help="QUIC congestion control for datagrams: heliostat-steady (no shrinking on loss) or reno")
     parser.add_argument("--adapt", action=argparse.BooleanOptionalAction, default=True,
                         help="adjust bitrate and skip frames from the page's acknowledgements (--no-adapt: fixed)")
     parser.add_argument("--capture", choices=["portal", "mutter"], default="portal",
@@ -482,7 +484,7 @@ def main():
             print("datagrams: aioquic not installed, video stays on the WebSocket", flush=True)
         else:
             # Same port number as the web server, on UDP: the page's own origin, so its security policy allows it.
-            app["datagrams"] = DatagramServer(args.bind, args.port, str(cert), key_file)
+            app["datagrams"] = DatagramServer(args.bind, args.port, str(cert), key_file, args.quic_congestion)
 
             async def start_datagrams(_app):
                 await _app["datagrams"].start()
