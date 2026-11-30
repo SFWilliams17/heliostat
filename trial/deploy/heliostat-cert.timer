@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew Heliostat's tailnet certificate daily
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1d
+RandomizedDelaySec=1h
+[Install]
+WantedBy=timers.target

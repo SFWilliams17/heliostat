@@ -3,20 +3,22 @@
 //   node tools/browser-check.mjs <url> <password-file> <profile-dir> [spki-hash] [label]
 //
 // <url> is the server root (e.g. https://localhost:8083). The password is read from the file and typed into the
-// sign-in form; it is never printed. [spki-hash] (base64 SHA-256 of the certificate's public key) makes this Chrome
-// accept that one self-signed certificate and no other.
+// sign-in form; it is never printed. Give `cookie:<file>` instead to set an existing session cookie (its value in
+// the file) and skip the form. [spki-hash] (base64 SHA-256 of the certificate's public key) makes this Chrome
+// accept that one self-signed certificate and no other; leave it empty for a real certificate.
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const [url, passwordFile, profile, spki = '', label = ''] = process.argv.slice(2);
 if (!url || !passwordFile || !profile) throw new Error('usage: browser-check.mjs <url> <password-file> <profile-dir> [spki] [label]');
-const password = readFileSync(passwordFile, 'utf8').trim();
+const cookieMode = passwordFile.startsWith('cookie:');
+const secret = readFileSync(cookieMode ? passwordFile.slice(7) : passwordFile, 'utf8').trim();
 const port = 9334;
 const args = [`--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check',
   '--window-position=32,94', '--window-size=1157,1048'];
 if (spki) args.push(`--ignore-certificate-errors-spki-list=${spki}`);
-const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [...args, `${url}/login`], { stdio: 'ignore' });
+const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [...args, 'about:blank'], { stdio: 'ignore' });
 
 let target;
 for (let i = 0; i < 50 && !target; i++) {
@@ -38,9 +40,20 @@ const evaluate = async (expression) => {
 const out = (o) => console.log(JSON.stringify({ label, ...o }));
 
 try {
-  await sleep(2500);
-  out({ step: 'sign-in page', at: await evaluate('location.href'), secure: await evaluate('window.isSecureContext') });
-  await evaluate(`(() => { const f = document.querySelector('form'); f.password.value = ${JSON.stringify(password)}; f.submit(); })()`);
+  await sleep(1500);
+  await cdp('Page.enable');
+  await cdp('Page.bringToFront'); // a window behind others gets meaningless display times
+  if (cookieMode) {
+    const r = await cdp('Network.setCookie', { name: 'heliostat_session', value: secret, domain: new URL(url).hostname,
+      path: '/', secure: true, httpOnly: true, sameSite: 'Strict' });
+    out({ step: 'session cookie set', ok: !!(r.result && r.result.success) });
+    await cdp('Page.navigate', { url: `${url}/` });
+  } else {
+    await cdp('Page.navigate', { url: `${url}/login` });
+    await sleep(2500);
+    out({ step: 'sign-in page', at: await evaluate('location.href'), secure: await evaluate('window.isSecureContext') });
+    await evaluate(`(() => { const f = document.querySelector('form'); f.password.value = ${JSON.stringify(secret)}; f.submit(); })()`);
+  }
   await sleep(6000);
   out({ step: 'after sign-in', at: await evaluate('location.href'), state: await evaluate('window.heliostat && window.heliostat.state'),
     codec: await evaluate('window.heliostat && window.heliostat.codec') });

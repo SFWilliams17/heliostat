@@ -331,6 +331,8 @@ async def input_script(_request):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8082)
+    parser.add_argument("--bind", default="0.0.0.0",
+                        help="address to listen on; 127.0.0.1 keeps it off the LAN (Tailscale in userspace mode still reaches it)")
     parser.add_argument("--set-password", action="store_true",
                         help="set the sign-in password (asks twice, or reads one line from stdin) and exit")
     parser.add_argument("--config-dir", default=str(web_auth.default_config_dir()),
@@ -374,8 +376,8 @@ def main():
     web_auth.install(app, auth, tls=ssl_context is not None)
     app.add_routes([web.get("/", index), web.get("/input.js", input_script), web.get("/ws", websocket)])
     scheme = "https" if ssl_context else "http"
-    web.run_app(app, port=args.port, ssl_context=ssl_context,
-                print=lambda *_: print(f"listening on {scheme}://0.0.0.0:{args.port}", flush=True))
+    web.run_app(app, host=args.bind, port=args.port, ssl_context=ssl_context,
+                print=lambda *_: print(f"listening on {scheme}://{args.bind}:{args.port}", flush=True))
 
 
 if __name__ == "__main__":

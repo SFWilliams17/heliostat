@@ -1,0 +1,8 @@
+#!/bin/sh
+# Fetch or renew the tailnet certificate for heliostat-gpu.example.ts.net; restart Heliostat if it changed.
+set -e
+before=$(sha256sum /home/dev/.config/heliostat/tls/tailnet.crt 2>/dev/null || true)
+tailscale cert --cert-file /home/dev/.config/heliostat/tls/tailnet.crt --key-file /home/dev/.config/heliostat/tls/tailnet.key heliostat-gpu.example.ts.net
+chmod 600 /home/dev/.config/heliostat/tls/tailnet.key
+after=$(sha256sum /home/dev/.config/heliostat/tls/tailnet.crt)
+if [ "$before" != "$after" ] && systemctl --user is-active --quiet heliostat; then systemctl --user restart heliostat; fi

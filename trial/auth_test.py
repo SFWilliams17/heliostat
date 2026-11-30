@@ -12,7 +12,7 @@ import aiohttp
 
 
 async def main(url, password, cafile):
-    context = ssl.create_default_context(cafile=cafile) if cafile else False
+    context = False if cafile == "insecure" else ssl.create_default_context(cafile=cafile)
     results = []
 
     def check(name, ok, detail=""):
@@ -75,6 +75,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="https://localhost:8082")
     parser.add_argument("--password-file", required=True)
-    parser.add_argument("--cafile", default="", help="certificate to trust; default: do not verify")
+    parser.add_argument("--cafile", default="",
+                        help="certificate to trust (e.g. the self-signed one); default: the system's CAs; 'insecure' skips checks")
     a = parser.parse_args()
     asyncio.run(main(a.url, pathlib.Path(a.password_file).expanduser().read_text().strip(), a.cafile or None))
