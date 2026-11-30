@@ -1,0 +1,23 @@
+[Unit]
+Description=Headless Hyprland on the GPU render node (patched aquamarine), for Heliostat testing
+After=pipewire.service
+Conflicts=gnome-headless.service
+
+[Service]
+Environment=XDG_CURRENT_DESKTOP=Hyprland
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_SESSION_DESKTOP=Hyprland
+Environment=AQ_HEADLESS_RENDER_NODE=/dev/dri/renderD128
+Environment=LD_LIBRARY_PATH=/opt/aq-rn/aqlib
+UnsetEnvironment=WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE
+ExecStart=/opt/aq-rn/bin/Hyprland -c %h/.config/hypr/hyprland-rn.conf
+ExecStartPost=%h/.local/bin/hyprland-add-headless-output HEADLESS-2
+ExecStartPost=-/usr/bin/systemctl --user reset-failed xdg-desktop-portal-hyprland.service
+ExecStartPost=-/usr/bin/systemctl --user restart xdg-desktop-portal.service
+Restart=on-failure
+RestartSec=2
+# A forked Hyprland child can hang in a futex after the main process exits; do not wait 90 s for it.
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target

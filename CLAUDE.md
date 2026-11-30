@@ -213,6 +213,13 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   - The unit needs `TimeoutStopSec=5`: a forked Hyprland child hangs on exit.
   - `pipewiresrc` needs `stream-properties="props,media.type=Video"` for WirePlumber 0.5.8 to find the target, and a
     `vapostproc` after it so the DMA-BUF format negotiates as linear.
+- Hyprland 0.55.2 can crash when a screen cast ends (signal 11 in `CScreenshareFrame::copyDmabuf`;
+  `docs/baseline.md`, Run 16). Afterwards the portal fails too: `xdg-desktop-portal-hyprland` cannot start without a
+  compositor and hits systemd's start limit, and `xdg-desktop-portal` times out its calls, so a new viewer gets no
+  picture for about a minute. `hyprland-headless.service` (copy in `trial/deploy/`) now has `Restart=on-failure`, and
+  after start it clears the portal backend's failed state and restarts `xdg-desktop-portal`. Tested by sending
+  Hyprland signal 11: the desktop came back at 120 Hz and viewers streamed right away. Anything open on the desktop
+  is still lost in a crash.
 - Upstream status (researched 29 Nov 2026): the nested-version fix was closed as not planned (aquamarine issue 398,
   PR 427), and nobody has asked upstream for render-node headless; several downstream projects carry patches like
   ours. hyprwm closes pull requests from contributors who are not on its vouch list, and its AI policy bans

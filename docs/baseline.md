@@ -91,6 +91,28 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 16: 16 Mbit/s at 120 Hz, and a Hyprland crash (tailnet, proxmini), 30 Nov 2026
+
+The tailnet service's top bitrate went from 8 to 16 Mbit/s (owner's choice), so a frame at 120 fps gets the data it
+had at 8 Mbit/s and 60 fps. Checked with `tools/browser-check.mjs` plus a motion phase (the mouse moved in a circle
+over the video for 8 seconds through the DevTools protocol), viewer's screen at 144 Hz:
+
+| Run | Move to presented, median | Frames shown in motion | Link in motion | Flow control target | Frames skipped |
+|---|---|---|---|---|---|
+| 1 | 13.9 ms | 116.8 fps | 15.6 Mbit/s | 16000 | 0 |
+| 2 | 12.9 ms | 117.6 fps | 15.7 Mbit/s | 16000 | 0 |
+| 3 (after the forced crash) | 15.7 ms | 117.8 fps | 15.7 Mbit/s | 16000 | 0 |
+| 4 (after the forced crash) | 13.2 ms | 116.8 fps | 15.6 Mbit/s | 16000 | 0 |
+
+Chrome shows nearly every one of the 120 frames on a 144 Hz screen, and the link carries the full 16 Mbit/s with no
+backlog on this LAN.
+
+When the first viewer disconnected, Hyprland crashed (signal 11 in `Screenshare::CScreenshareFrame::copyDmabuf`,
+reached from `getOrCreateRenderbuffer` freeing a `CGLRenderbuffer`). The desktop stayed down, because its unit had
+`Restart=no`, and the next sign-ins got no picture. It was the first crash since the container started about an
+hour earlier, through many viewer connections at 60 and 120 Hz, so it cannot be blamed on 120 Hz from one event.
+See `CLAUDE.md` for the recovery now in place.
+
 ## Run 15: unreliable connections, flow control off and on (tailnet, proxmini, Hyprland), 30 Nov 2026
 
 The sender now has flow control (`trial/flow_control.py`): the page acknowledges every frame, and the sender lowers
