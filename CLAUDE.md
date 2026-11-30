@@ -138,7 +138,9 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 `https://heliostat-gpu.example.ts.net:8082/` from any of the owner's tailnet devices, and nowhere else.
 
 - `heliostat` (a `systemctl --user` service of `dev`, enabled) runs `sender_ws.py --bind 127.0.0.1` with the tailnet
-  certificate. Listening on 127.0.0.1 keeps it off the LAN; Tailscale still reaches it.
+  certificate. Since 30 Nov 2026 (owner's choice after Run 13) it uses the GPU encoder (`--encoder va`), and
+  Hyprland's output and the portal's cap run at 120 Hz (`hyprland-rn.conf` monitor lines, `max_fps` in `xdph.conf`).
+  The 60 Hz and x264 versions are kept beside them as `.60hz` and `.x264`. Listening on 127.0.0.1 keeps it off the LAN; Tailscale still reaches it.
 - The certificate is Let's Encrypt via `tailscale cert`, in `~dev/.config/heliostat/tls/tailnet.{crt,key}`.
   `heliostat-cert.timer` renews it daily if needed and restarts the sender when it changes. `dev` is Tailscale's
   operator, which allows that without root.
