@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import json
 import pathlib
+import re
 import statistics
 import struct
 import threading
@@ -118,10 +119,14 @@ class Session:
         self.flow = FlowControl(args.bitrate, min_kbps=args.min_bitrate) if args.adapt else None
         self.adapt_timer = None
         # What should really be sent (flow control moves it), and the correction that makes a VA encoder send it
-        # (rate_trim.py): the encoder is given target times trim.scale.
+        # (rate_trim.py): the encoder is given target times trim.scale. The trim needs the frame rate in the
+        # encoder's caps, so it is made when the first frame comes out.
         self.target_kbps = args.bitrate
-        self.trim = RateTrim() if args.encoder == "va" and args.bitrate_correction else None
+        self.given_kbps = args.bitrate
+        self.trim_wanted = args.encoder == "va" and args.bitrate_correction
+        self.trim = None
         self.trim_timer = None
+        self.encoded_bytes = 0  # what the encoder handed out since the last report, sent or skipped
         # Sound (audio_stream.py): Opus packets, the last few kept so each datagram can carry an earlier one too.
         self.audio = None
         self.audio_recent = {}
@@ -159,7 +164,7 @@ class Session:
         self.stats_timer = GLib.timeout_add(1000, self.report)
         if self.flow:
             self.adapt_timer = GLib.timeout_add(int(TICK_SECONDS * 1000), self.adapt)
-        if self.trim:
+        if self.trim_wanted:
             self.trim_timer = GLib.timeout_add(int(WINDOW_SECONDS * 1000), self.trim_rate)
         if args.audio:
             if audio_stream is None:
@@ -278,9 +283,12 @@ class Session:
         buffer = sample.get_buffer()
         key = not buffer.has_flags(Gst.BufferFlags.DELTA_UNIT)
         self.record_stage(sink.get_static_pad("sink"), buffer, "sent")
-        if self.trim:
-            with self.lock:
-                self.trim.on_frame(buffer.get_size())
+        with self.lock:
+            self.encoded_bytes += buffer.get_size()
+            if self.trim_wanted and self.trim is None:
+                self.make_trim()
+            if self.trim:
+                self.trim.on_frame(buffer.get_size(), self.given_kbps)
 
         # TCP delivers everything in order, so a slow link builds a queue. When it does, skip frames until the
         # next key frame rather than let delay pile up. With --adapt the page's acknowledgements show the queue;
@@ -371,29 +379,50 @@ class Session:
         only the encoder sees the corrected number."""
         return int(round(kbps * (self.trim.scale if self.trim else 1.0)))
 
+    def make_trim(self):
+        """Called with the lock held, on the first encoded frame: read the encoder's frame rate and start the trim."""
+        caps = self.pipe.get_by_name("enc").get_static_pad("sink").get_current_caps() if self.pipe else None
+        # The capture's caps say framerate=0/1 (frames come when the screen changes) and max-framerate=120/1; the
+        # encoder budgets each frame for the maximum. This PyGObject's structures have no get_fraction, so read the
+        # caps string.
+        text = caps.to_string() if caps else ""
+        num, den = 0, 1
+        for name in ("framerate", "max-framerate"):
+            found = re.search(r"(?<![\w-])" + name + r"=\(fraction\)(\d+)/(\d+)", text)
+            if found and int(found.group(1)) > 0:
+                num, den = int(found.group(1)), int(found.group(2))
+                break
+        if num > 0 and den > 0:
+            self.trim = RateTrim(num / den)
+            print(f"bitrate: correcting for {num / den:g} fps in the encoder's caps", flush=True)
+        else:
+            self.trim_wanted = False
+            print(f"bitrate: the encoder's caps give no frame rate, no bitrate correction: {text}", flush=True)
+
+    def set_encoder_bitrate(self):
+        """Give the encoder the corrected figure for the current target. Called with the lock held."""
+        self.given_kbps = self.encoder_kbps(self.target_kbps)
+        if self.pipe:
+            self.pipe.get_by_name("enc").set_property("bitrate", self.given_kbps)
+
     def adapt(self):
         """Every quarter second: let flow control pick the bitrate."""
         with self.lock:
             new = self.flow.tick() if self.flow else None
             if new:
                 self.target_kbps = new
-                if self.trim:
-                    self.trim.restart()
-        if new and self.pipe:
-            self.pipe.get_by_name("enc").set_property("bitrate", self.encoder_kbps(new))
+                self.set_encoder_bitrate()
         return True
 
     def trim_rate(self):
         """Every two seconds: correct the figure the VA encoder is given so it sends what was asked."""
         with self.lock:
-            scale = self.trim.tick(self.target_kbps)
-            target = self.target_kbps
+            scale = self.trim.tick() if self.trim else None
             if scale:
-                self.trim.restart()
-        if scale and self.pipe:
-            self.pipe.get_by_name("enc").set_property("bitrate", self.encoder_kbps(target))
-            print(f"bitrate: encoder given {self.encoder_kbps(target)} kbit/s to send {target} (x{scale:.2f})",
-                  flush=True)
+                self.set_encoder_bitrate()
+                given, target = self.given_kbps, self.target_kbps
+        if scale and self.args.log_bitrate:
+            print(f"bitrate: encoder given {given} kbit/s to send {target} (x{scale:.2f})", flush=True)
         return True
 
     def on_sent(self, _future):
@@ -471,14 +500,17 @@ class Session:
             stages, self.stage_ms = self.stage_ms, {}
             frames, self.frames = self.frames, 0
             dropped, self.dropped = self.dropped, 0
+            encoded, self.encoded_bytes = self.encoded_bytes, 0
         with self.lock:
             probes, self.probe_results = self.probe_results, []
-        stats = {"type": "host", "capturedFps": frames, "droppedForQueue": dropped, "probes": probes}
+        stats = {"type": "host", "capturedFps": frames, "droppedForQueue": dropped, "probes": probes,
+                 "encodedKbps": round(encoded * 8 / 1000)}
         if self.flow:
             with self.lock:
                 stats["flow"] = self.flow.stats()
         if self.trim:
             stats["encoderScale"] = round(self.trim.scale, 2)
+            stats["encoderPace"] = round(self.trim.pace, 2)
         stats["transport"] = "datagram" if self.dt else "websocket"
         if self.dt:
             try:
@@ -561,6 +593,7 @@ def main():
     parser.add_argument("--min-bitrate", type=int, default=500, help="kbit/s; the least flow control will go to")
     parser.add_argument("--bitrate-correction", action=argparse.BooleanOptionalAction, default=True,
                         help="measure what a VA encoder really sends and correct the figure it is given (rate_trim.py)")
+    parser.add_argument("--log-bitrate", action="store_true", help="print every change of the encoder's figure")
     parser.add_argument("--datagrams", action=argparse.BooleanOptionalAction, default=True,
                         help="offer video over WebTransport datagrams with error correction (needs HTTPS and aioquic)")
     parser.add_argument("--quic-congestion", default="heliostat-steady",

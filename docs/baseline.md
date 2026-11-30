@@ -91,6 +91,53 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 24: YouTube on the remote desktop (tailnet, proxmini, Hyprland), 30 Nov 2026
+
+Real video through the whole path: Firefox ESR on 480's Hyprland desktop playing YouTube (Big Buck Bunny 60 fps
+and Tears of Steel, both Blender films), a test sender on port 8084 with the live settings (`--encoder va --codec
+hevc --bitrate 16000`), and a test Chrome on this PC connected through the tailnet reading the host's stats every
+second. The host stats now carry `encodedKbps`, what the encoder handed out in the last second.
+
+What the encoder really does: in constant bitrate it gives every frame the bitrate divided by the frame rate in its
+caps. The capture's caps say `framerate=0/1, max-framerate=120/1` (a frame comes only when the screen changes), and
+the encoder budgets for 120. So the output is 16 Mbit/s x (frames per second / 120), to within 1 percent in every
+second measured:
+
+| Picture | Frames/s | Sent at `--bitrate 16000` |
+|---|---|---|
+| Big Buck Bunny in the YouTube page (window) | 120 | 16.0 Mbit/s |
+| Big Buck Bunny full screen (Firefox cannot paint it at 120) | 75 to 117 | 9.6 to 15.5, average 11.9 |
+| Tears of Steel full screen | 98 to 118 | 12.5 to 15.7 |
+| The foot terminal's millisecond clock | 57 | 7.7 |
+
+This, not the picture, is what Run 23's first correction misread on the live desktop: what it took for a still
+desktop sending tiny frames was the terminal clock at 57 fps, given half the target by the per-frame budget.
+
+Changing the encoder's bitrate mid-stream costs about a second: on the live path the output falls to about 0.5 Mbit/s
+for the next second after every change, up or down (on GStreamer test patterns it did not). Flow control's own steps
+do the same: in Tears of Steel a loss made it cut the target to 11.2, then raise it back in three steps over 4 s, and
+the encoder sent 0.5 to 3.8 Mbit/s for those 4 s.
+
+The correction in `rate_trim.py` now works per frame. Each window it compares what the encoder spent with each frame's
+budget (the figure the encoder had at that frame / 120), and gives the encoder target x picture x pace:
+- pace = 120 / the highest frame rate of the last three 2-second windows, 1 to 2; below 20 fps it goes back to 1.
+- picture lowers the figure when a picture overshoots its budget, as before (0.5 to 1).
+- The encoder is only touched when the figure is more than 15 percent off, because each change starves a second.
+
+Big Buck Bunny full screen, 57 seconds each:
+
+| | Average | Median | 10th to 90th percentile | Highest | Changes |
+|---|---|---|---|---|---|
+| Before | 11.9 Mbit/s | 11.8 | 10.3 to 13.8 | 15.5 | |
+| Pace from the 3-window average | 15.5 | 16.1 | 11.9 to 18.7 | 21.3 | 5 |
+| Pace from the 3-window highest (deployed) | 15.4 | 15.4 | 14.3 to 16.6 | 18.4 | 1 |
+
+No frames were skipped or lost in any run. Deployed to the live service with no viewer connected.
+
+Also: Hyprland crashed once when a test viewer disconnected (the known `CScreenshareFrame::copyDmabuf` crash, Run 16),
+which also closed Firefox; three runs after it measured only the terminal clock until that was noticed. They are
+left out above except the clock row.
+
 ## Run 23: what the VA encoders really send (proxmini), 30 Nov 2026
 
 Run 22 found every VA encoder sending two-thirds of the bitrate asked. That was wrong: it is how the encoders start,
@@ -111,14 +158,15 @@ BGRx, the format the capture delivers, at 16 Mbit/s:
   does the same (colour bars: 21 Mbit/s for 16).
 - `cpb-size`, `min-qp` and `target-usage` change neither; VBR is not usable (66 kbit/s on the zone plate).
 
-So the live stream at `--bitrate 16000` was already sending about 16 on most pictures, and more on flat ones. The
-sender now corrects the overshoot itself (`trial/rate_trim.py`): it counts what the encoder hands out over 2-second
+So the live stream at `--bitrate 16000` was already sending about 16 on most pictures, and more on flat ones (true
+at 120 frames a second only; Run 24 found the frame rate matters more). The sender now corrects the overshoot itself (`trial/rate_trim.py`): it counts what the encoder hands out over 2-second
 windows and lowers the figure it gives the encoder until the two match, at most a fifth per window and never below
 half. It learns only while frames come at 20 fps or more and steadily (the frame rate within 15 percent of the window
 before), and starts over whenever flow control changes the target. It never raises the figure above the target: a
 first version that did, connected to the live desktop with nothing moving, went to 1.25 and then 1.56 times within
-8 s, because the still desktop arrives at 57 fps in frames that need few bits. Scaled up like that, the next motion
-would have gone out at up to twice the target. On the encoder with colour bars at 16 Mbit/s:
+8 s, because the still desktop arrives at 57 fps in frames that need few bits (wrong: Run 24 shows it was a terminal
+clock at 57 fps, which the encoder budgets for 120). Scaled up like that, the next motion would have gone out at up to
+twice the target. Run 24 replaces this correction. On the encoder with colour bars at 16 Mbit/s:
 21.4, 19.3, 17.5, then 16.0 from 8 s on (scale 0.83); the zone plate, already right, was left at 1.0.
 `--no-bitrate-correction` turns it off; the page's host stats show `encoderScale`.
 

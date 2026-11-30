@@ -50,7 +50,7 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/sender_ws.py` | Host program, WebCodecs version: capture, encode, frames over a WebSocket, host-side timing |
 | `trial/webcodecs.html` | Its Chrome page: WebCodecs decode, display through a track generator, timing meter |
 | `trial/flow_control.py` | Bitrate and frame skipping from the page's per-frame acknowledgements (`test_flow_control.py`) |
-| `trial/rate_trim.py` | Keeps a VA encoder's real output at its target by scaling the figure it is given (`test_rate_trim.py`) |
+| `trial/rate_trim.py` | Keeps a VA encoder's real output at its target: corrects for the real frame rate and for pictures that overshoot (`test_rate_trim.py`) |
 | `trial/datagram_transport.py` | Video over WebTransport datagrams: QUIC server, packets with XOR parity, the `heliostat-steady` window (`test_datagram_fec.py`) |
 | `trial/datagram.js` | The page's side: rebuilds frames from datagrams, hands them on in order, acknowledges or gives up each; sends input as datagrams |
 | `trial/audio_stream.py` | Desktop sound: capture through PipeWire's PulseAudio interface, Opus in 10 ms packets, the click player for the audio delay test (`test_audio_stream.py`) |
@@ -202,6 +202,18 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 - Starting a background process over `ssh ... bash -s <<EOF` hangs SSH even with output redirected; use
   `systemd-run --user` instead.
 
+### Real video on the desktop
+
+- 480 has `firefox-esr`, `grim` (screenshots), `wtype` and `wlrctl` (Debian packages, 30 Nov 2026). Start Firefox
+  through Hyprland: `hyprctl dispatch exec "firefox-esr --profile <dir> --kiosk <url>"`, with
+  `HYPRLAND_INSTANCE_SIGNATURE` set to the live instance (the one `hyprctl monitors` answers on; it changes when
+  Hyprland restarts). A `user.js` in the profile with `media.autoplay.default` 0 lets YouTube play by itself.
+- YouTube refuses an embed URL opened on its own (error 153). For full-screen video, serve a one-line page on
+  127.0.0.1 holding a 100vw x 100vh iframe of `youtube.com/embed/<id>?autoplay=1&mute=1`; in kiosk mode neither
+  `f` through `wtype` nor a double-click through `wlrctl` made the watch page's player go full screen.
+- Check the video is still playing before trusting a run (two `grim` shots a second apart differ, `pgrep firefox`):
+  a Hyprland crash takes Firefox with it and the desktop falls back to the foot terminal's clock (57 fps).
+
 ## Things learned the hard way
 
 - PipeWire's session manager links a client to a node by the node's serial number, not the id that GNOME or the
@@ -224,10 +236,13 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   on real hardware. Measure host changes on `heliostat-gpu`.
 - `vah264enc` accepts `key-int-max` up to 1024; a larger value is ignored with only a warning. On this AMD driver
   it offers only constant bitrate.
-- On the 780M the VA encoders send about half their bitrate for the first 2 seconds, then hold it; pictures with
-  large flat areas overshoot by 20 to 30 percent. Measure a bitrate over 10 s or more, never a 3 s clip (Run 22 did
-  and read two-thirds as a driver fault; Run 23). The sender lowers the figure it gives the encoder to correct the overshoot (`rate_trim.py`); it
-  must never raise it, since a still desktop still arrives at the display's frame rate in tiny frames.
+- On the 780M a VA encoder in constant bitrate gives each frame bitrate / the caps' frame rate. The capture's caps
+  say `framerate=0/1, max-framerate=120/1`, so it budgets for 120 and sends bitrate x (real fps / 120): full-screen
+  video that Firefox paints at 80 fps went out at two-thirds (Run 24). It also sends about half for its first
+  2 seconds, and pictures with large flat areas overshoot by 20 to 30 percent. Measure a bitrate over 10 s or more,
+  never a 3 s clip (Run 22 did; Run 23). `rate_trim.py` corrects for all three.
+- Every change of the VA encoder's bitrate on the live path starves the picture for about a second (0.5 Mbit/s),
+  flow control's steps included (Run 24). Change it as rarely as possible.
 - `vaav1enc` on the 780M encodes 1920x1080 as 1920x1082 and Chrome shows the two extra lines; `vaav1dec` refuses
   caps that pin the height to 1080.
 - The VA encoders shift timestamps by 1000 hours, like `x264enc`.

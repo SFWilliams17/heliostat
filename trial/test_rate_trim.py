@@ -2,85 +2,112 @@
 """Unit tests for rate_trim.py, with a simulated encoder. Run: python3 test_rate_trim.py"""
 import unittest
 
-from rate_trim import LIMITS, WINDOW_SECONDS, RateTrim
+from rate_trim import DEADBAND, PACE_LIMIT, PICTURE_LIMITS, WINDOW_SECONDS, RateTrim
+
+NOMINAL = 120
 
 
 class Encoder:
-    """Sends `factor` times the bitrate it is given, as the 780M's VA encoders do on a given picture."""
+    """Spends `overshoot` times its per-frame budget (given bitrate / NOMINAL fps), as the 780M's VA encoders do."""
 
-    def __init__(self, factor):
-        self.factor = factor
-        self.kbps = 0
+    def __init__(self, overshoot=1.0):
+        self.overshoot = overshoot
+        self.kbps = 16000
 
-    def window(self, trim, fps):
+    def window(self, trim, fps, start=False):
+        """One window of frames at fps; returns kbit/s really sent."""
         frames = int(fps * WINDOW_SECONDS)
-        size = self.kbps * self.factor * 1000 / 8 * WINDOW_SECONDS / frames if frames else 0
+        spend = 0.5 if start else self.overshoot
+        size = self.kbps * 125 / NOMINAL * spend
         for _ in range(frames):
-            trim.on_frame(size)
+            trim.on_frame(size, self.kbps)
+        return size * frames * 8 / 1000 / WINDOW_SECONDS
 
 
-def run(factor, target, windows=12, fps=60):
-    """Drive the trim the way sender_ws.py does; return the kbit/s really sent in the last window."""
-    trim, enc = RateTrim(), Encoder(factor)
-    enc.kbps = target
-    for _ in range(windows):
-        enc.window(trim, fps)
-        if trim.tick(target) is not None:
+def run(trim, enc, target, fps_list):
+    """Drive the trim the way sender_ws.py does; return what was sent in each window."""
+    sent = []
+    for i, fps in enumerate(fps_list):
+        sent.append(enc.window(trim, fps, start=i == 0 and trim.windows == 0))
+        if trim.tick() is not None:
             enc.kbps = target * trim.scale
-            trim.restart()
-    return enc.kbps * factor, trim
+    return sent
 
 
 class RateTrimTest(unittest.TestCase):
-    def test_never_raises_for_a_picture_that_needs_fewer_bits(self):
-        _, trim = run(0.2, 16000)
+    def test_slow_frames_get_the_full_target(self):
+        trim, enc = RateTrim(NOMINAL), Encoder()
+        sent = run(trim, enc, 16000, [80] * 6)
+        self.assertAlmostEqual(sent[-1], 16000, delta=16000 * 0.04)
+        self.assertAlmostEqual(trim.pace, 1.5)
+
+    def test_frames_at_the_nominal_rate_are_left_alone(self):
+        trim, enc = RateTrim(NOMINAL), Encoder()
+        run(trim, enc, 16000, [120] * 6)
         self.assertEqual(trim.scale, 1.0)
 
-    def test_comes_back_up_when_a_flat_picture_gives_way(self):
-        trim, enc = RateTrim(), Encoder(1.3)
-        enc.kbps = 16000
-        for factor in (1.3,) * 12 + (0.2,) * 12:
-            enc.factor = factor
-            enc.window(trim, 60)
-            if trim.tick(16000) is not None:
-                enc.kbps = 16000 * trim.scale
-                trim.restart()
+    def test_a_flat_picture_is_brought_down(self):
+        trim, enc = RateTrim(NOMINAL), Encoder(1.3)
+        sent = run(trim, enc, 16000, [120] * 8)
+        self.assertLess(sent[-1], 16000 * (1 + DEADBAND))  # within the deadband of the target
+        self.assertGreater(sent[-1], 16000 * 0.96)
+
+    def test_comes_back_up_when_the_flat_picture_gives_way(self):
+        trim, enc = RateTrim(NOMINAL), Encoder(1.3)
+        run(trim, enc, 16000, [120] * 8)
+        enc.overshoot = 1.0
+        sent = run(trim, enc, 16000, [120] * 6)
+        self.assertEqual(trim.picture, 1.0)
+        self.assertAlmostEqual(sent[-1], 16000, delta=16000 * 0.04)
+
+    def test_never_raises_for_a_picture_that_spends_less(self):
+        trim, enc = RateTrim(NOMINAL), Encoder(0.5)
+        run(trim, enc, 16000, [120] * 8)
+        self.assertEqual(trim.picture, 1.0)
+
+    def test_a_still_screen_does_not_raise_the_figure(self):
+        trim, enc = RateTrim(NOMINAL), Encoder()
+        run(trim, enc, 16000, [2] * 6)
         self.assertEqual(trim.scale, 1.0)
 
-    def test_reaches_target_when_encoder_overshoots(self):
-        sent, _ = run(1.3, 16000)
-        self.assertAlmostEqual(sent, 16000, delta=16000 * 0.04)
+    def test_motion_after_a_still_screen_starts_at_the_target(self):
+        trim, enc = RateTrim(NOMINAL), Encoder()
+        sent = run(trim, enc, 16000, [60] * 4 + [2] * 2 + [120])
+        self.assertLessEqual(sent[-1], 16000 * 1.01)
 
-    def test_leaves_an_accurate_encoder_alone(self):
-        _, trim = run(1.0, 16000)
-        self.assertEqual(trim.scale, 1.0)
+    def test_small_frame_rate_wobble_leaves_the_encoder_alone(self):
+        trim, enc = RateTrim(NOMINAL), Encoder()
+        run(trim, enc, 16000, [60] * 4)
+        changes = 0
+        for fps in (58, 62, 57, 66, 60, 55):
+            enc.window(trim, fps)
+            changes += trim.tick() is not None
+        self.assertEqual(changes, 0)
 
-    def test_learns_nothing_from_few_frames(self):
-        _, trim = run(1.3, 16000, fps=5)
-        self.assertEqual(trim.scale, 1.0)
+    def test_pace_is_capped(self):
+        trim, enc = RateTrim(NOMINAL), Encoder()
+        run(trim, enc, 16000, [25] * 4)
+        self.assertEqual(trim.pace, PACE_LIMIT)
 
-    def test_ignores_a_window_whose_frame_rate_jumped(self):
-        trim = RateTrim()
-        enc = Encoder(1.3)
-        enc.kbps = 16000
-        enc.window(trim, 30)
-        self.assertIsNone(trim.tick(16000))
-        enc.window(trim, 60)
-        self.assertIsNone(trim.tick(16000))
+    def test_the_start_teaches_nothing(self):
+        trim = RateTrim(NOMINAL)
+        Encoder().window(trim, 120, start=True)
+        trim.tick()
+        self.assertEqual(trim.picture, 1.0)
 
-    def test_one_window_moves_the_scale_at_most_a_quarter(self):
-        trim = RateTrim()
-        enc = Encoder(10)
-        enc.kbps = 16000
-        enc.window(trim, 60)
-        trim.tick(16000)
-        enc.window(trim, 60)
-        self.assertEqual(trim.tick(16000), 0.8)
+    def test_a_target_change_inside_a_window_is_measured_right(self):
+        trim, enc = RateTrim(NOMINAL), Encoder()
+        run(trim, enc, 16000, [120] * 2)
+        for kbps in (16000, 11200):  # flow control cuts the target halfway through the window
+            for _ in range(120):
+                trim.on_frame(kbps * 125 / NOMINAL, kbps)
+        trim.tick()
+        self.assertEqual(trim.picture, 1.0)
 
-    def test_scale_stays_within_limits(self):
-        _, trim = run(8.0, 16000, windows=40)
-        self.assertGreaterEqual(trim.scale, LIMITS[0])
-        self.assertLess(trim.scale, LIMITS[0] * 1.05)
+    def test_picture_stays_within_limits(self):
+        trim, enc = RateTrim(NOMINAL), Encoder(8.0)
+        run(trim, enc, 16000, [120] * 30)
+        self.assertEqual(trim.picture, PICTURE_LIMITS[0])
 
 
 if __name__ == "__main__":
