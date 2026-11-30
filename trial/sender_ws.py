@@ -31,6 +31,7 @@ from gi.repository import GLib, Gst, GstVideo  # noqa: E402
 
 from mutter_capture import MutterCapture, node_serial  # noqa: E402
 from portal_capture import STREAM_PROPERTIES, PortalCapture  # noqa: E402
+import web_auth  # noqa: E402
 
 try:
     from wayland_input import WaylandInput
@@ -330,6 +331,14 @@ async def input_script(_request):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8082)
+    parser.add_argument("--set-password", action="store_true",
+                        help="set the sign-in password (asks twice, or reads one line from stdin) and exit")
+    parser.add_argument("--config-dir", default=str(web_auth.default_config_dir()),
+                        help="where the password hash and the self-signed certificate are kept")
+    parser.add_argument("--cert", default="", help="TLS certificate (PEM); default: a self-signed one")
+    parser.add_argument("--key", default="", help="TLS private key (PEM) for --cert")
+    parser.add_argument("--insecure-http", action="store_true",
+                        help="plain HTTP, no TLS; only for testing through an SSH forward to localhost")
     parser.add_argument("--bitrate", type=int, default=8000, help="kbit/s")
     parser.add_argument("--capture", choices=["portal", "mutter"], default="portal",
                         help="portal: the desktop portal (Hyprland, GNOME, KDE); mutter: GNOME's own interface")
@@ -348,13 +357,25 @@ def main():
     parser.add_argument("--profile", default="constrained-baseline", help="H.264 profile to ask the encoder for")
     parser.add_argument("--x264", default="", help="extra encoder properties, for example 'threads=4'")
     args = parser.parse_args()
+    config_dir = pathlib.Path(args.config_dir)
+    if args.set_password:
+        web_auth.set_password(config_dir)
+        return
+    auth = web_auth.Auth(config_dir)
+    ssl_context = None
+    if not args.insecure_http:
+        ssl_context, cert, fingerprint = web_auth.tls_context(config_dir, args.cert or None, args.key or None)
+        print(f"HTTPS with {cert} ({fingerprint})", flush=True)
 
     Gst.init(None)
     threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
     app = web.Application()
     app["args"] = args
+    web_auth.install(app, auth, tls=ssl_context is not None)
     app.add_routes([web.get("/", index), web.get("/input.js", input_script), web.get("/ws", websocket)])
-    web.run_app(app, port=args.port, print=lambda *_: print(f"listening on :{args.port}", flush=True))
+    scheme = "https" if ssl_context else "http"
+    web.run_app(app, port=args.port, ssl_context=ssl_context,
+                print=lambda *_: print(f"listening on {scheme}://0.0.0.0:{args.port}", flush=True))
 
 
 if __name__ == "__main__":
