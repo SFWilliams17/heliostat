@@ -11,12 +11,12 @@ import asyncio
 import json
 import statistics
 
-import websockets
+import signed_in
 
 
-async def run(url, seconds, warmup):
+async def run(url, password_file, seconds, warmup):
     reports, frames, bytes_in = [], 0, 0
-    async with websockets.connect(url, max_size=None) as ws:
+    async with await signed_in.connect(url, password_file) as ws:
         loop = asyncio.get_running_loop()
         end = loop.time() + warmup + seconds
         start_counting = loop.time() + warmup
@@ -40,12 +40,14 @@ async def run(url, seconds, warmup):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="ws://localhost:8082/ws")
+    parser.add_argument("--password-file", default="",
+                        help="sign in with the password in this file (sender started with --insecure-http)")
     parser.add_argument("--seconds", type=float, default=20)
     parser.add_argument("--warmup", type=float, default=3)
     parser.add_argument("--label", default="")
     args = parser.parse_args()
 
-    reports, frames, bytes_in = asyncio.run(run(args.url, args.seconds, args.warmup))
+    reports, frames, bytes_in = asyncio.run(run(args.url, args.password_file, args.seconds, args.warmup))
     if not reports:
         raise SystemExit("no host reports received")
 

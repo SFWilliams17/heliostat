@@ -45,6 +45,8 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/input.js` | The page's input (mouse, wheel, keys, Pointer Lock, Keyboard Lock) and the input-to-display test |
 | `trial/protocols/` | Wayland protocol files for the injector; bindings are generated into `trial/wlproto/` on first use |
 | `patches/` | Patches we carry for other projects (aquamarine, so Hyprland runs headless on a render device) |
+| `trial/motion_bench.py` | Host cost and frame rate while the pointer moves all the time (`host_bench.py` measures a still screen) |
+| `trial/signed_in.py` | Signs the host test tools in (`--password-file`) |
 | `trial/sender_ws.py` | Host program, WebCodecs version: capture, encode, frames over a WebSocket, host-side timing |
 | `trial/webcodecs.html` | Its Chrome page: WebCodecs decode, display through a track generator, timing meter |
 | `trial/sender.py` | Host program, WebRTC version, kept for comparison |
@@ -61,7 +63,9 @@ Sign-in: `sender_ws.py` serves HTTPS and needs a password. Set it once on the ho
 Without `--cert`/`--key` it makes a self-signed certificate in `~/.config/heliostat/tls/` on first start, which
 browsers warn about. `--insecure-http` turns TLS off, only for testing through an SSH forward to `localhost`. The
 GPU container has a generated test password in `~dev/.config/heliostat/test-password`; never print it.
-`tools/browser-check.mjs` signs in and streams in a separate test Chrome.
+`tools/browser-check.mjs` signs in and streams in a separate test Chrome. The host test tools (`host_bench.py`, `host_probe.py`,
+`motion_bench.py`) sign in with `--password-file`; run a second sender for them with `--insecure-http --bind 127.0.0.1
+--port 8083` after `systemctl --user stop heliostat`, and start the service again afterwards.
 
 There are two senders with the same capture and encoder. The WebCodecs one is the current direction; the WebRTC one is
 kept for comparison.

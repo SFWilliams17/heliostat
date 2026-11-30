@@ -22,6 +22,8 @@ Mostly answered by Run 6: on real hardware the pipeline is level with Selkies, a
 with either the CPU or the GPU encoder. The gap measured in the VM came from the VM. Left to do: stop the GPU
 encoder filling its bitrate on a still screen (it sent 7.5 Mbit/s where x264 sent 2.7), and choose between the CPU
 encoder (about 3 ms quicker on the host) and the GPU encoder (a tenth of the CPU, steadier frame rate) per host.
+Run 13 adds: with the GPU encoder a 120 Hz output costs little (8% of a core for the sender) and cuts the host's part
+of a pointer move from about 17 ms to about 8 ms; x264 cannot keep up at 120 Hz.
 
 Notes from the VM runs, kept for the CPU fallback: Tuning GStreamer's stock elements on the CPU did not help (Run 5): the
 time is 3.5 to 3.8 ms converting colour and 6 to 7 ms encoding, and no converter or x264 setting moved it beyond the

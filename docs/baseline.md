@@ -91,6 +91,44 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 13: 120 Hz output with the GPU encoder (proxmini, Hyprland), 30 Nov 2026
+
+Run 9 left 240 Hz off because x264 doubled the CPU. This run tries 120 Hz, and the GPU encoder (`vah264enc`), where
+extra frames should be cheap. Hyprland's headless output and the portal's frame cap (`max_fps` in `xdph.conf`) were
+set to 60 or 120 together, alternated twice. Host-only tools, signed in to a sender on 127.0.0.1 with
+`--insecure-http`: `motion_bench.py` (new: moves the pointer in a circle 250 times a second over the stream's own
+connection and reads CPU from `/proc`, GPU from `gpu_busy_percent`) and `host_probe.py` (inject a move to the first
+captured frame that shows it; x264 only, since GPU frames cannot be read in system memory).
+
+Wait for the compositor's next frame, inject to captured (2 x 50 moves each):
+
+| Output | Median | Average | 95th percentile | Within 5 ms |
+|---|---|---|---|---|
+| 60 Hz | 7.2 to 10.4 ms | 8.3 to 9.3 ms | 16.2 to 16.5 ms | 11 to 16 of 50 |
+| 120 Hz | 2.7 to 2.9 ms | 3.7 to 4.4 ms | 7.9 to 8.0 ms | 31 to 41 of 50 |
+
+Pointer moving all the time, 15 seconds per run:
+
+| Output, encoder | Frames sent | Capture to sent, average | Hyprland CPU | Sender CPU | GPU busy |
+|---|---|---|---|---|---|
+| 60 Hz, GPU | 60 fps | 7.5 ms | 3 to 4% | 5% | 6% |
+| 120 Hz, GPU | 120 fps | 3.8 to 3.9 ms | 5% | 8% | 10% |
+| 60 Hz, x264 | 60 fps | 3.7 to 3.9 ms | 9% | 75 to 81% | 4% |
+| 120 Hz, x264 | 84 to 85 fps | 3.8 to 4.0 ms | 14 to 15% | 107 to 114% | 7% |
+
+CPU is a share of one core. Findings:
+
+- At 120 Hz the wait for the next frame halves, and the slowest 5% drop from 16.5 ms to 8 ms. The 17 ms tail Run 9
+  saw at 240 Hz does not appear at 120 Hz.
+- The GPU encoder sends all 120 frames for 3 more points of one core. x264 cannot keep up at 120 Hz (about 85 fps,
+  more than a whole core).
+- The GPU encoder's capture to sent is 7.5 ms at 60 Hz and 3.9 ms at 120 Hz, the same both rounds. Not
+  investigated; my guess is that the GPU clocks down when lightly loaded.
+- Together, the host's part of a pointer move with the GPU encoder goes from about 17 ms on average (9 waiting plus
+  7.5 encoding) to about 8 ms (4 plus 3.9).
+- Not measured here: in Chrome. This PC's monitor runs at 60 Hz, so it still shows at most 60 frames a second;
+  the gain there is that each frame it shows is newer. Viewers on a 120 Hz or faster screen also see every frame.
+
 ## Run 12: over the tailnet (proxmini, Hyprland), 30 Nov 2026
 
 The sender served on `https://heliostat-gpu.example.ts.net:8082/` with a Let's Encrypt certificate from

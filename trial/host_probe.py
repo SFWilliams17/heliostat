@@ -13,14 +13,14 @@ import json
 import random
 import statistics
 
-import websockets
+import signed_in
 
 A, B = (500, 700), (1400, 700)
 
 
-async def run(url, moves):
+async def run(url, password_file, moves):
     results = []
-    async with websockets.connect(url, max_size=None) as ws:
+    async with await signed_in.connect(url, password_file) as ws:
         async def collect():
             async for message in ws:
                 if isinstance(message, str):
@@ -42,10 +42,12 @@ async def run(url, moves):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="ws://localhost:8082/ws")
+    parser.add_argument("--password-file", default="",
+                        help="sign in with the password in this file (sender started with --insecure-http)")
     parser.add_argument("--moves", type=int, default=60)
     parser.add_argument("--label", default="")
     args = parser.parse_args()
-    results = asyncio.run(run(args.url, args.moves))
+    results = asyncio.run(run(args.url, args.password_file, args.moves))
     values = sorted(r["injectToCaptureMs"] for r in results)
     if not values:
         raise SystemExit("no probe results (x264 path and input needed)")
