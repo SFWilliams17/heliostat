@@ -91,6 +91,45 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 9: where the host time goes, and a faster Hyprland output (proxmini), 30 Nov 2026
+
+New measurement on the host: `sender_ws.py` now times each probe move itself, from injecting it to the first
+captured frame that shows the cursor at the target (x264 path only, where frames are readable in system memory).
+`trial/host_probe.py` runs that test without a browser. The page also gained a round-trip test over the stream's
+own socket (`window.heliostat.measureRoundTrip()`).
+
+Findings, all with x264 on the CPU:
+
+- Handling an input message on the host takes 0.04 ms. A small message's round trip over the stream socket is
+  1.3 ms through the SSH forward and 1.5 ms through a plain TCP relay, so the forward is not adding delay.
+- From injecting a move to a captured frame showing it, at 60 Hz: median 9.9 to 10.0 ms, average 8.8 to 9.9 ms,
+  95th percentile 16.2 to 16.5 ms (host-only, two rounds of 50). That is the wait for Hyprland's next frame. Capture
+  to sent adds about 3.5 ms, so the host's share of a move is about 13 to 14 ms on average.
+- That corrects Run 8: its "about 35 ms on the host" was worked out by subtraction and was wrong. After a container
+  restart the browser test gave a median of 18 to 22 ms from move to frame presented, and 41 to 47 ms to on screen,
+  over six runs, both through the SSH forward and through the relay. The earlier 36 to 41 ms runs did not repeat;
+  the cause was not found.
+
+Hyprland's output at 240 Hz with the portal capped at 240 fps, against the 60 Hz default (host-only, alternated):
+
+| Setting | Runs | Median | Average | 95th percentile | Within 5 ms |
+|---|---|---|---|---|---|
+| 60 Hz, cap 60 (default) | 2 x 50 | 9.9 to 10.0 ms | 8.8 to 9.9 ms | 16.2 to 16.5 ms | 9 to 14 of 50 |
+| 240 Hz, cap 240 | 2 x 50 | 2.7 to 2.8 ms | 6.4 to 7.1 ms | 17.1 to 17.2 ms | 33 to 35 of 50 |
+| 240 Hz, no cap | 2 x 50 | 8.5 to 9.5 ms | 8.1 to 8.4 ms | 13.0 ms | 14 to 16 of 50 |
+
+Later 240 Hz sessions were less good (medians 3.3 to 7.2 ms, and 12.3 to 12.6 ms in two browser runs), and the
+slowest 5% stay at about 17 ms at any setting, which points to a 60 Hz rhythm left somewhere in the capture. In
+Chrome at 240 Hz, one clean run gave a median of 18.1 ms to presented and 42.0 ms to on screen, within the range of
+the 60 Hz runs above.
+
+Cost, pointer moving continuously: 240 Hz captures about 111 frames a second instead of 60, and CPU doubles
+(Hyprland 10% to 20% of a core, sender with x264 72% to 144%). An idle screen costs the same either way.
+
+Decision: keep 60 Hz as the default for now. 240 Hz saves about 2 ms on average and sometimes 7 ms at the median,
+not reliably, for twice the CPU while the pointer moves. Worth revisiting with the GPU encoder, where extra frames
+cost little CPU, and once the remaining 60 Hz rhythm is found.
+
 ## Run 8: input-to-display delay (proxmini, Hyprland), 30 Nov 2026
 
 First measurement of the whole loop: from the page sending a mouse move to the moved cursor reaching the screen.
