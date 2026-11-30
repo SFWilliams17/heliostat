@@ -35,6 +35,11 @@ import web_auth  # noqa: E402
 from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
 
 try:
+    from datagram_transport import DatagramServer  # needs aioquic
+except ImportError:
+    DatagramServer = None
+
+try:
     from wayland_input import WaylandInput
 except ImportError:  # pywayland or xkbcommon missing: video only
     WaylandInput = None
@@ -67,8 +72,14 @@ CAPS = {"va": "video/x-raw(memory:VAMemory),format=NV12"}
 class Session:
     """One viewer: a capture, a pipeline and a WebSocket."""
 
-    def __init__(self, ws, loop, args):
+    def __init__(self, ws, loop, args, datagrams=None):
         self.ws = ws
+        # Datagram path (datagram_transport.py): when the page opens a WebTransport session with the token this
+        # session gives it, frames go out as datagrams with error correction instead of over the WebSocket.
+        self.datagram_server = datagrams
+        self.dt = None
+        self.last_key_request = 0.0
+        self.lost_frames = 0
         self.loop = loop
         self.args = args
         self.capture = PortalCapture() if args.capture == "portal" else MutterCapture()
@@ -227,16 +238,54 @@ class Session:
         if not ok:
             return Gst.FlowReturn.OK
         try:
-            header = HEADER.pack(1, FLAG_KEY if key else 0, 0, frame_id, buffer.pts / 1000.0)
-            payload = header + bytes(info.data)
+            frame = bytes(info.data)
         finally:
             buffer.unmap(info)
+        dt = self.dt
+        if dt is not None:
+            with self.lock:
+                self.pending -= 1  # no send completion to wait for on this path
+                if self.flow:
+                    self.flow.on_send(frame_id, len(frame))
+            self.loop.call_soon_threadsafe(dt.send_frame, frame_id, frame, key, buffer.pts / 1000.0)
+            return Gst.FlowReturn.OK
+        payload = HEADER.pack(1, FLAG_KEY if key else 0, 0, frame_id, buffer.pts / 1000.0) + frame
         if self.flow:
             with self.lock:
                 self.flow.on_send(frame_id, len(payload))
         future = asyncio.run_coroutine_threadsafe(self.ws.send_bytes(payload), self.loop)
         future.add_done_callback(self.on_sent)
         return Gst.FlowReturn.OK
+
+    # Datagram session events (called on the event loop thread)
+
+    def attach_datagrams(self, session):
+        self.dt = session
+        print("datagrams: WebTransport session open, video now goes as datagrams", flush=True)
+        GLib.idle_add(self.request_key_frame)
+
+    def detach_datagrams(self, session):
+        if self.dt is session:
+            self.dt = None
+            print("datagrams: session closed, video back on the WebSocket", flush=True)
+            GLib.idle_add(self.request_key_frame)
+
+    def on_datagram_ack(self, frame_id):
+        if self.flow:
+            with self.lock:
+                self.flow.on_ack(frame_id)
+
+    def on_datagram_lost(self, frame_id):
+        """The page gave up on a frame it could not rebuild: it needs a key frame to carry on."""
+        with self.lock:
+            self.lost_frames += 1
+            if self.flow:
+                self.flow.on_ack(frame_id)
+                self.flow.note_loss()
+        now = time.monotonic()
+        if now - self.last_key_request > 0.1:
+            self.last_key_request = now
+            GLib.idle_add(self.request_key_frame)
 
     def adapt(self):
         """Every quarter second: let flow control pick the bitrate."""
@@ -327,6 +376,8 @@ class Session:
         if self.flow:
             with self.lock:
                 stats["flow"] = self.flow.stats()
+        stats["transport"] = "datagram" if self.dt else "websocket"
+        stats["lostFrames"] = self.lost_frames
         for stage, samples in stages.items():
             samples.sort()
             stats[stage] = {
@@ -348,9 +399,12 @@ async def websocket(request):
     if sock is not None:
         import socket
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    session = Session(ws, asyncio.get_running_loop(), request.app["args"])
+    datagrams = request.app.get("datagrams")
+    session = Session(ws, asyncio.get_running_loop(), request.app["args"], datagrams)
     try:
         session.start()
+        if datagrams is not None:
+            await ws.send_str(json.dumps({"type": "datagrams", "token": datagrams.issue_token(session)}))
         async for message in ws:
             if message.type == web.WSMsgType.TEXT:
                 session.handle(json.loads(message.data))
@@ -361,6 +415,10 @@ async def websocket(request):
 
 async def index(_request):
     return web.FileResponse(HERE / "webcodecs.html")
+
+
+async def datagram_script(_request):
+    return web.FileResponse(HERE / "datagram.js", headers={"Content-Type": "text/javascript"})
 
 
 async def input_script(_request):
@@ -382,6 +440,8 @@ def main():
                         help="plain HTTP, no TLS; only for testing through an SSH forward to localhost")
     parser.add_argument("--bitrate", type=int, default=8000, help="kbit/s; the most flow control will use")
     parser.add_argument("--min-bitrate", type=int, default=500, help="kbit/s; the least flow control will go to")
+    parser.add_argument("--datagrams", action=argparse.BooleanOptionalAction, default=True,
+                        help="offer video over WebTransport datagrams with error correction (needs HTTPS and aioquic)")
     parser.add_argument("--adapt", action=argparse.BooleanOptionalAction, default=True,
                         help="adjust bitrate and skip frames from the page's acknowledgements (--no-adapt: fixed)")
     parser.add_argument("--capture", choices=["portal", "mutter"], default="portal",
@@ -410,13 +470,25 @@ def main():
     if not args.insecure_http:
         ssl_context, cert, fingerprint = web_auth.tls_context(config_dir, args.cert or None, args.key or None)
         print(f"HTTPS with {cert} ({fingerprint})", flush=True)
+        key_file = args.key or str(cert).replace(".crt", ".key")
 
     Gst.init(None)
     threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
     app = web.Application()
     app["args"] = args
     web_auth.install(app, auth, tls=ssl_context is not None)
-    app.add_routes([web.get("/", index), web.get("/input.js", input_script), web.get("/ws", websocket)])
+    if ssl_context is not None and args.datagrams:
+        if DatagramServer is None:
+            print("datagrams: aioquic not installed, video stays on the WebSocket", flush=True)
+        else:
+            # Same port number as the web server, on UDP: the page's own origin, so its security policy allows it.
+            app["datagrams"] = DatagramServer(args.bind, args.port, str(cert), key_file)
+
+            async def start_datagrams(_app):
+                await _app["datagrams"].start()
+                print(f"datagrams: WebTransport on udp {args.bind}:{args.port}", flush=True)
+            app.on_startup.append(start_datagrams)
+    app.add_routes([web.get("/", index), web.get("/input.js", input_script), web.get("/datagram.js", datagram_script), web.get("/ws", websocket)])
     scheme = "https" if ssl_context else "http"
     web.run_app(app, host=args.bind, port=args.port, ssl_context=ssl_context,
                 print=lambda *_: print(f"listening on {scheme}://{args.bind}:{args.port}", flush=True))

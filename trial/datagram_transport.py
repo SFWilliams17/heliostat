@@ -1,0 +1,232 @@
+"""Video over unreliable datagrams: WebTransport (HTTP/3 over QUIC) with forward error correction.
+
+Why: over TCP (the WebSocket), one lost packet holds up every frame behind it until it is sent again. Datagrams are
+never resent: a lost one is either rebuilt from the error-correction packets that travel with its frame, or the frame
+is given up and the viewer moves on to the next key frame. Nothing waits behind a loss.
+
+Pieces:
+- `DatagramServer`: a QUIC server on the same port number as the web server, but UDP, accepting WebTransport
+  sessions at `/wt?token=...`. The token is handed to an already signed-in page over its WebSocket, so the cookie
+  sign-in still guards the stream (WebTransport does not send cookies).
+- `packetize()`: splits one encoded frame into datagrams and adds XOR parity packets. Packets are spread over
+  interleaved groups (packet i is in group i % groups), so a burst of consecutive losses lands in different groups;
+  each group's parity rebuilds one missing packet of that group.
+
+Datagram layout (little-endian), every packet:
+    u8  kind         2 = frame data, 3 = parity
+    u8  flags        bit 0 = key frame
+    u32 frame id
+    u16 index        data: 0..data_count-1; parity: group number
+    u16 data count   data packets in this frame
+    u16 groups       parity packets in this frame (one per group)
+    u32 frame length bytes in the whole frame
+    f64 timestamp    microseconds, as on the WebSocket
+    ... payload      up to PAYLOAD bytes (data), or the XOR of its group's payloads padded to PAYLOAD (parity)
+Datagrams from the page: u8 kind 4 = acknowledgement (u32 frame id), 5 = frame given up (u32 frame id).
+"""
+import asyncio
+import secrets
+import struct
+import time
+
+from aioquic.asyncio import QuicConnectionProtocol, serve
+from aioquic.h3.connection import H3_ALPN, H3Connection
+from aioquic.h3.events import DatagramReceived, HeadersReceived
+from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.events import ProtocolNegotiated, QuicEvent
+
+HEADER = struct.Struct("<BBIHHHId")
+PAYLOAD = 1000          # bytes of frame per datagram; with headers this stays under Chrome's datagram size limit
+GROUP_SIZE = 5          # data packets per parity packet (20% overhead)
+KIND_DATA, KIND_PARITY, KIND_ACK, KIND_LOST = 2, 3, 4, 5
+TOKEN_SECONDS = 30
+
+
+def packetize(frame_id, frame, key, timestamp_us, group_size=GROUP_SIZE):
+    """Split one encoded frame into data datagrams plus interleaved XOR parity datagrams."""
+    data_count = max(1, -(-len(frame) // PAYLOAD))
+    groups = max(1, -(-data_count // group_size))
+    flags = 1 if key else 0
+    chunks = [frame[i * PAYLOAD:(i + 1) * PAYLOAD] for i in range(data_count)]
+    packets = []
+    for i, chunk in enumerate(chunks):
+        packets.append(HEADER.pack(KIND_DATA, flags, frame_id, i, data_count, groups, len(frame), timestamp_us) + chunk)
+    for g in range(groups):
+        parity = bytearray(PAYLOAD)
+        for i in range(g, data_count, groups):
+            chunk = chunks[i]
+            for j in range(len(chunk)):
+                parity[j] ^= chunk[j]
+        packets.append(HEADER.pack(KIND_PARITY, flags, frame_id, g, data_count, groups, len(frame), timestamp_us)
+                       + bytes(parity))
+    return packets
+
+
+def reassemble(packets):
+    """Rebuild a frame from whatever packets arrived (for tests; the page does this in JavaScript).
+    Returns the frame bytes, or None if too much was lost."""
+    data, parity, meta = {}, {}, None
+    for p in packets:
+        kind, flags, frame_id, index, data_count, groups, length, ts = HEADER.unpack_from(p)
+        meta = (data_count, groups, length)
+        (data if kind == KIND_DATA else parity)[index] = p[HEADER.size:]
+    data_count, groups, length = meta
+    for g in range(groups):
+        members = list(range(g, data_count, groups))
+        missing = [i for i in members if i not in data]
+        if not missing:
+            continue
+        if len(missing) > 1 or g not in parity:
+            return None
+        rebuilt = bytearray(parity[g])
+        for i in members:
+            if i in data:
+                for j, b in enumerate(data[i]):
+                    rebuilt[j] ^= b
+        size = PAYLOAD if missing[0] < data_count - 1 else length - (data_count - 1) * PAYLOAD
+        data[missing[0]] = bytes(rebuilt[:size])
+    return b"".join(data[i] for i in range(data_count))
+
+
+class DatagramSession:
+    """One WebTransport session, tied to the viewer's WebSocket session that issued its token."""
+
+    def __init__(self, protocol, stream_id, owner):
+        self.protocol = protocol
+        self.stream_id = stream_id
+        self.owner = owner          # the sender's Session: gets on_datagram_ack / on_datagram_lost
+        self.closed = False
+        self.sent_packets = 0
+
+    def send_frame(self, frame_id, frame, key, timestamp_us):
+        """Call on the event loop thread."""
+        if self.closed:
+            return
+        try:
+            for packet in packetize(frame_id, frame, key, timestamp_us):
+                self.protocol.h3.send_datagram(self.stream_id, packet)
+                self.sent_packets += 1
+            self.protocol.transmit()
+        except Exception as error:  # connection gone between the check and the send
+            print(f"datagrams: send failed: {error}", flush=True)
+            self.closed = True
+            self.owner.detach_datagrams(self)
+
+    def on_datagram(self, data):
+        if len(data) < 5:
+            return
+        kind = data[0]
+        (frame_id,) = struct.unpack_from("<I", data, 1)
+        if kind == KIND_ACK:
+            self.owner.on_datagram_ack(frame_id)
+        elif kind == KIND_LOST:
+            self.owner.on_datagram_lost(frame_id)
+
+
+class _Protocol(QuicConnectionProtocol):
+    def __init__(self, *args, server=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.server = server
+        self.h3 = None
+        self.sessions = {}
+
+    def quic_event_received(self, event: QuicEvent):
+        if isinstance(event, ProtocolNegotiated) and event.alpn_protocol in H3_ALPN:
+            self.h3 = H3Connection(self._quic, enable_webtransport=True)
+        if self.h3 is None:
+            return
+        for h3_event in self.h3.handle_event(event):
+            self._h3_event(h3_event)
+
+    def _h3_event(self, event):
+        if isinstance(event, HeadersReceived):
+            headers = {k.decode(): v.decode() for k, v in event.headers}
+            path = headers.get(":path", "")
+            ok = (headers.get(":method") == "CONNECT" and headers.get(":protocol") == "webtransport"
+                  and path.startswith("/wt?token="))
+            owner = self.server.redeem(path.split("token=", 1)[1]) if ok else None
+            if owner is None:
+                self.h3.send_headers(event.stream_id, [(b":status", b"403")], end_stream=True)
+            else:
+                self.h3.send_headers(event.stream_id, [(b":status", b"200"),
+                                                       (b"sec-webtransport-http3-draft", b"draft02")])
+                session = DatagramSession(self, event.stream_id, owner)
+                self.sessions[event.stream_id] = session
+                owner.attach_datagrams(session)
+            self.transmit()
+        elif isinstance(event, DatagramReceived):
+            session = self.sessions.get(event.stream_id)
+            if session:
+                session.on_datagram(event.data)
+
+    def connection_lost(self, exc):
+        for session in self.sessions.values():
+            session.closed = True
+            session.owner.detach_datagrams(session)
+        super().connection_lost(exc)
+
+
+class DatagramServer:
+    def __init__(self, host, port, cert, key):
+        self.host, self.port = host, port
+        self.config = QuicConfiguration(alpn_protocols=H3_ALPN, is_client=False, max_datagram_frame_size=65536,
+                                        idle_timeout=15)
+        self.config.load_cert_chain(cert, key)
+        self.tokens = {}            # token -> (owner, expiry)
+
+    async def start(self):
+        await serve(self.host, self.port, configuration=self.config,
+                    create_protocol=lambda *a, **k: _Protocol(*a, server=self, **k))
+
+    def issue_token(self, owner):
+        now = time.monotonic()
+        self.tokens = {t: v for t, v in self.tokens.items() if v[1] > now}
+        token = secrets.token_urlsafe(24)
+        self.tokens[token] = (owner, now + TOKEN_SECONDS)
+        return token
+
+    def redeem(self, token):
+        entry = self.tokens.pop(token, None)
+        if entry is None or entry[1] < time.monotonic():
+            return None
+        return entry[0]
+
+
+if __name__ == "__main__":
+    # Handshake test: accept any session and echo its datagrams back.
+    import argparse
+
+    class Echo:
+        def attach_datagrams(self, session):
+            print("session open", flush=True)
+            self.session = session
+
+        def detach_datagrams(self, session):
+            print("session closed", flush=True)
+
+        def on_datagram_ack(self, frame_id):
+            pass
+
+        def on_datagram_lost(self, frame_id):
+            pass
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8443)
+    parser.add_argument("--cert", required=True)
+    parser.add_argument("--key", required=True)
+    a = parser.parse_args()
+    server = DatagramServer("127.0.0.1", a.port, a.cert, a.key)
+    echo = Echo()
+    server.redeem = lambda token: echo
+    original = DatagramSession.on_datagram
+
+    def echo_back(self, data):
+        self.protocol.h3.send_datagram(self.stream_id, data)
+        self.protocol.transmit()
+    DatagramSession.on_datagram = echo_back
+
+    async def main():
+        await server.start()
+        print(f"WebTransport echo on udp 127.0.0.1:{a.port}", flush=True)
+        await asyncio.Event().wait()
+    asyncio.run(main())

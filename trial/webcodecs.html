@@ -19,6 +19,7 @@
 <div id="controls"></div>
 <script type="module">
 import { setupInput, setupLatencyTest } from './input.js';
+import { openDatagrams } from './datagram.js';
 // Frames arrive over a WebSocket, are decoded here with WebCodecs and handed straight to a <video> element through
 // a track generator. There is no jitter buffer in this path.
 const video = document.getElementById('video');
@@ -48,6 +49,7 @@ const net = { drops: 0, reconnects: 0, gaps: [], lastArrival: 0, bytes: [], conn
   outages: [], frozenSince: 0 };
 window.heliostat.net = net;
 let ws = null;
+let dt = null;   // the WebTransport datagram session, when the host offers one (datagram.js)
 const send = (message) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(message)); };
 const hooks = { onDecoded: null, onPresented: null };
 // Round trip of a small message over the stream's own socket: window.heliostat.measureRoundTrip(50).
@@ -118,6 +120,7 @@ function connect() {
 }
 function dropped() {
   if (reconnectTimer) return;
+  if (dt) { dt.close(); dt = null; }
   if (retry === 0 && net.connectedAt) { net.drops++; net.frozenSince = net.lastArrival || performance.now(); }
   else net.failedTries++;
   ws = null;
@@ -150,27 +153,42 @@ function onMessage(event) {
   if (typeof event.data === 'string') {
     const data = JSON.parse(event.data);
     if (data.type === 'pong') { (window.heliostat.pongs ||= []).push(performance.now() - data.t); return; }
+    if (data.type === 'datagrams' && params.get('transport') !== 'websocket') {
+      // The host offers video as datagrams. ?transport=websocket keeps it on the WebSocket, for comparison.
+      openDatagrams({
+        url: `https://${location.host}/wt?token=${encodeURIComponent(data.token)}`,
+        onFrame: (id, key, timestamp, bytes) => handleFrame(key, timestamp, bytes),
+        onLost: () => { needKey = true; },
+      }).then((session) => { dt = session; window.heliostat.datagram = session.stats; })
+        .catch((e) => { window.heliostat.datagramError = String(e); });
+      return;
+    }
     if (data.type === 'host') {
       window.heliostat.host = data;
       if (data.probes && data.probes.length && window.heliostat.hostProbes) window.heliostat.hostProbes.push(...data.probes);
     }
     return;
   }
-  const now = performance.now();
   const view = new DataView(event.data);
   const key = (view.getUint8(1) & 1) === 1;
-  const timestamp = Math.round(view.getFloat64(8, true));
   // Acknowledge at once: the host uses these to see how far behind the link is (flow_control.py).
   send({ type: 'ack', id: view.getUint32(4, true) });
+  handleFrame(key, view.getFloat64(8, true), new Uint8Array(event.data, 16));
+}
+
+// One encoded frame, from either the WebSocket or the datagram session.
+function handleFrame(key, rawTimestamp, bytes) {
+  const now = performance.now();
+  const timestamp = Math.round(rawTimestamp);
   if (net.lastArrival) net.gaps.push([now, now - net.lastArrival]);
   // First frame after a reconnect: how long the picture was frozen, from the last frame before the drop.
   if (net.frozenSince) { net.outages.push(+(now - net.frozenSince).toFixed(0)); net.frozenSince = 0; }
   net.lastArrival = now;
-  net.bytes.push([now, event.data.byteLength]);
+  net.bytes.push([now, bytes.byteLength]);
   if (needKey && !key) return;
   needKey = false;
   if (key) {
-    const found = codecFromKeyFrame(new Uint8Array(event.data, 16, Math.min(256, event.data.byteLength - 16)));
+    const found = codecFromKeyFrame(bytes.subarray(0, Math.min(256, bytes.byteLength)));
     if (found && found !== codec) { codec = found; window.heliostat.codec = codec; configure(); }
   }
   if (!codec) { askForKeyFrame(); return; }
@@ -179,7 +197,7 @@ function onMessage(event) {
   arrivedAt.set(timestamp, now);
   if (arrivedAt.size > 300) arrivedAt.delete(arrivedAt.keys().next().value);
   if (decodedAt.size > 300) decodedAt.delete(decodedAt.keys().next().value);
-  decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data: new Uint8Array(event.data, 16) }));
+  decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data: bytes }));
 }
 
 // When a frame is handed to the compositor, and when it is expected on screen. The track generator carries the
@@ -253,6 +271,8 @@ setInterval(() => {
     line('receive → present', f.receiveToPresent),
     line('receive → display', f.receiveToDisplay),
     sent ? `host capture → sent avg ${sent.avg}  p95 ${sent.p95}  max ${sent.max} ms  (${h.host.capturedFps} fps captured)` : 'host –',
+    `${h.host ? h.host.transport : '–'}` + (h.datagram ? ` (packets ${h.datagram.packets}, rebuilt ${h.datagram.recovered}, frames lost ${h.datagram.lost})` : '') +
+      (h.datagramError ? `  datagrams unavailable: ${h.datagramError}` : ''),
     `link ${net.window.kbps} kbit/s  longest gap ${net.window.longestGapMs ?? '–'} ms  drops ${net.drops}` +
       (h.host && h.host.flow ? `  ack ${h.host.flow.ackMs} ms (floor ${h.host.flow.ackFloorMs})  queue ${h.host.flow.queueMs} ms  target ${h.host.flow.targetKbps} kbit/s  skipped ${h.host.droppedForQueue}` : ''),
   ].join('\n');

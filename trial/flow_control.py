@@ -35,6 +35,7 @@ class FlowControl:
         self.last_increase = 0.0
         self.skipping = False
         self.asked_since_clear = False
+        self.losses = 0                                # frames the viewer could not rebuild, since the last tick
         self.bytes_acked = 0
         self.decreases = 0
 
@@ -103,13 +104,20 @@ class FlowControl:
             self.skipping = False
         return False, False
 
+    def note_loss(self):
+        """A frame was lost for good on the datagram path (more loss than its error correction could repair)."""
+        self.losses += 1
+
     def tick(self, now=None):
         """Called every TICK_SECONDS. Returns a new bitrate in kbit/s, or None to keep the current one."""
         now = _clock(now)
         queue = self.queue_ms()
         backlog = self.backlog_ms(now)
         old = self.target_kbps
-        if (queue > 40 or backlog > self.skip_limit_ms()) and now - self.last_decrease > 0.5:
+        # Two or more unrepairable frames in a quarter second: smaller frames lose fewer packets each.
+        lossy = self.losses >= 2
+        self.losses = 0
+        if (queue > 40 or backlog > self.skip_limit_ms() or lossy) and now - self.last_decrease > 0.5:
             self.target_kbps = max(self.min_kbps, int(self.target_kbps * 0.7))
             self.last_decrease = now
             self.decreases += 1

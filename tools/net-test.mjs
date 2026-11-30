@@ -51,15 +51,19 @@ try {
       const recent = n.gaps.filter((g) => g[0] > performance.now() - 1000).map((g) => g[1]);
       return { state: h.state, fps: h.frames && h.frames.shownFps, kbps: n.window && n.window.kbps, recent,
         flow: h.host && h.host.flow, skipped: h.host && h.host.droppedForQueue,
-        r2p: h.frames && h.frames.receiveToPresent && h.frames.receiveToPresent.avg }; })())`));
+        r2p: h.frames && h.frames.receiveToPresent && h.frames.receiveToPresent.avg,
+        transport: h.host && h.host.transport, dg: h.datagram, dgErr: h.datagramError }; })())`));
     samples.push(s);
     gaps.push(...s.recent);
   }
   const end = JSON.parse(await evaluate('JSON.stringify({ drops: window.heliostat.net.drops - window.__d0, outages: window.heliostat.net.outages })'));
   const delay = JSON.parse(await evaluate('window.heliostat.measureInputDelay(20).then((x) => JSON.stringify(x.summary))', true));
   const flows = samples.map((s) => s.flow).filter(Boolean);
+  const last = samples[samples.length - 1] || {};
   console.log(JSON.stringify({
     label,
+    transport: last.transport, datagramError: last.dgErr,
+    rebuilt: last.dg && last.dg.recovered, framesLost: last.dg && last.dg.lost, packets: last.dg && last.dg.packets,
     fps: avg(samples.map((s) => s.fps)),
     kbps: avg(samples.map((s) => s.kbps)),
     gapP95: pct(gaps, 0.95), gapMax: gaps.length ? +Math.max(...gaps).toFixed(0) : null,
