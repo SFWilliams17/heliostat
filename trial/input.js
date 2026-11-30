@@ -129,32 +129,36 @@ export function setupLatencyTest({ video, send, controls, hooks }) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   async function run(count = 30) {
     results.length = 0;
+    window.heliostat.hostProbes = [];
     window.heliostat.latency = { running: true, results };
     for (let i = 0; i < count; i++) {
       send({ type: 'pointer', x: A.x, y: A.y });
       await sleep(300 + Math.random() * 100); // random phase against the 60 Hz frame clock
       trial = { sentAt: performance.now(), found: false };
-      send({ type: 'pointer', x: B.x, y: B.y });
+      send({ type: 'pointer', x: B.x, y: B.y, probe: true });
       const started = performance.now();
       while (!trial.found && performance.now() - started < 1000) await sleep(5);
       const t = trial;
       trial = null;
       results.push(t.found ? { presentedMs: +t.presentedMs.toFixed(2), displayMs: +t.displayMs.toFixed(2) } : { missed: true });
     }
+    await sleep(1500); // the host reports its side once a second
     window.heliostat.latency = { running: false, results, summary: summarize(results) };
     return window.heliostat.latency;
   }
 
   function summarize(rows) {
-    const pick = (key) => {
-      const v = rows.map((r) => r[key]).filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
+    const pick = (key, from = rows) => {
+      const v = from.map((r) => r[key]).filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
       if (!v.length) return null;
       const q = (p) => v[Math.min(v.length - 1, Math.floor(v.length * p))];
       return { n: v.length, min: v[0], p50: q(0.5), p95: q(0.95), max: v[v.length - 1],
         avg: +(v.reduce((a, b) => a + b, 0) / v.length).toFixed(2) };
     };
+    const host = window.heliostat.hostProbes || [];
     return { trials: rows.length, missed: rows.filter((r) => r.missed).length,
-      inputToPresented: pick('presentedMs'), inputToDisplay: pick('displayMs') };
+      inputToPresented: pick('presentedMs'), inputToDisplay: pick('displayMs'),
+      hostInjectToCapture: pick.call(null, 'injectToCaptureMs', host), hostHandle: pick.call(null, 'handleMs', host) };
   }
 
   const button = document.createElement('button');

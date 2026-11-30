@@ -20,6 +20,7 @@ import pathlib
 import statistics
 import struct
 import threading
+import time
 
 import gi
 
@@ -81,6 +82,10 @@ class Session:
         self.lock = threading.Lock()
         self.stats_timer = None
         self.input = None
+        # Host side of the input-to-display test: a pointer move marked as a probe, and how long until a captured
+        # frame shows the cursor at its target.
+        self.probe = None
+        self.probe_results = []
 
     def start(self):
         args = self.args
@@ -142,10 +147,18 @@ class Session:
         if kind == "keyframe":
             self.request_key_frame()
             return
+        if kind == "ping":  # round trip over the same socket as video and input
+            asyncio.ensure_future(self.ws.send_str(json.dumps({"type": "pong", "t": message.get("t")})))
+            return
         if not self.input:
             return
         if kind == "pointer":
+            received = time.monotonic_ns()
             self.input.move_to(message["x"], message["y"])
+            if message.get("probe"):
+                with self.lock:
+                    self.probe = {"x": int(message["x"]), "y": int(message["y"]), "received": received,
+                                  "injected": time.monotonic_ns()}
         elif kind == "move":
             self.input.move_by(message["dx"], message["dy"])
         elif kind == "button":
@@ -204,10 +217,44 @@ class Session:
 
     # Host-side timing: how long after capture a frame reaches each stage.
 
-    def on_captured(self, _pad, _info):
+    def on_captured(self, pad, info):
         with self.lock:
             self.frames += 1
+            probe = self.probe
+        if probe is not None and info.type & Gst.PadProbeType.BUFFER:
+            self.check_probe(pad, info.get_buffer(), probe)
         return Gst.PadProbeReturn.OK
+
+    def check_probe(self, pad, buffer, probe):
+        """Look for the cursor at the probe's target in a captured frame (system-memory BGRx/BGRA frames only)."""
+        arrived = time.monotonic_ns()
+        caps = pad.get_current_caps()
+        if caps is None or caps.get_features(0).contains("memory:DMABuf"):
+            return
+        video_info = GstVideo.VideoInfo.new_from_caps(caps)
+        if video_info is None or video_info.finfo.n_planes != 1:
+            return
+        stride, box = video_info.stride[0], 12
+        ok, mapped = buffer.map(Gst.MapFlags.READ)
+        if not ok:
+            return
+        try:
+            data = mapped.data
+            peak = 0
+            for y in range(max(0, probe["y"] - box), min(video_info.height, probe["y"] + box)):
+                row = y * stride
+                start = row + max(0, probe["x"] - box) * 4
+                end = row + min(video_info.width, probe["x"] + box) * 4
+                peak = max(peak, max(data[start:end]))
+        finally:
+            buffer.unmap(mapped)
+        if peak > 150:
+            with self.lock:
+                if self.probe is probe:
+                    self.probe = None
+                    self.probe_results.append({
+                        "handleMs": round((probe["injected"] - probe["received"]) / 1e6, 2),
+                        "injectToCaptureMs": round((arrived - probe["injected"]) / 1e6, 2)})
 
     def stage_probe(self, pad, info, stage):
         if info.type & Gst.PadProbeType.BUFFER_LIST:
@@ -239,7 +286,9 @@ class Session:
             stages, self.stage_ms = self.stage_ms, {}
             frames, self.frames = self.frames, 0
             dropped, self.dropped = self.dropped, 0
-        stats = {"type": "host", "capturedFps": frames, "droppedForQueue": dropped}
+        with self.lock:
+            probes, self.probe_results = self.probe_results, []
+        stats = {"type": "host", "capturedFps": frames, "droppedForQueue": dropped, "probes": probes}
         for stage, samples in stages.items():
             samples.sort()
             stats[stage] = {

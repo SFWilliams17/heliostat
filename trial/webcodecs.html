@@ -47,6 +47,14 @@ const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${l
 ws.binaryType = 'arraybuffer';
 const send = (message) => { if (ws.readyState === 1) ws.send(JSON.stringify(message)); };
 const hooks = { onDecoded: null, onPresented: null };
+// Round trip of a small message over the stream's own socket: window.heliostat.measureRoundTrip(50).
+window.heliostat.measureRoundTrip = async (count = 50) => {
+  window.heliostat.pongs = [];
+  for (let i = 0; i < count; i++) { send({ type: 'ping', t: performance.now() }); await new Promise((r) => setTimeout(r, 50)); }
+  await new Promise((r) => setTimeout(r, 300));
+  const v = [...window.heliostat.pongs].sort((a, b) => a - b);
+  return { n: v.length, min: +v[0].toFixed(2), p50: +v[Math.floor(v.length / 2)].toFixed(2), p95: +v[Math.floor(v.length * 0.95)].toFixed(2), max: +v[v.length - 1].toFixed(2) };
+};
 const askForKeyFrame = () => { needKey = true; if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'keyframe' })); };
 
 const decoder = new VideoDecoder({
@@ -87,7 +95,11 @@ ws.onclose = () => { window.heliostat.state = 'closed'; };
 ws.onmessage = (event) => {
   if (typeof event.data === 'string') {
     const data = JSON.parse(event.data);
-    if (data.type === 'host') window.heliostat.host = data;
+    if (data.type === 'pong') { (window.heliostat.pongs ||= []).push(performance.now() - data.t); return; }
+    if (data.type === 'host') {
+      window.heliostat.host = data;
+      if (data.probes && data.probes.length && window.heliostat.hostProbes) window.heliostat.hostProbes.push(...data.probes);
+    }
     return;
   }
   const now = performance.now();
