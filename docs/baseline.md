@@ -91,6 +91,84 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 22: H.264, HEVC and AV1 on the GPU encoder (proxmini) and in Chrome (this PC), 30 Nov 2026
+
+The trial has used H.264 constrained baseline since the first run without the choice being measured. This run
+compares the Radeon 780M's three encoders on the same input, then times Chrome decoding the results.
+
+- Host: `trial/codec_bench.py` in container 480. It draws three 3-second clips at 1920x1080, 120 fps, identically
+  for every encoder, and pushes them at 120 fps: `scroll` (a web page scrolled 720 px/s, every pixel moves),
+  `typing` (a screen of code, one line typed at 30 characters/s) and `drag` (an editor window dragged across a page).
+  The live desktop and stream were not touched (no viewer was connected).
+- Encoder settings as the live `vah264enc`: constant bitrate, no B-frames, one reference frame, `target-usage=7`,
+  key frame interval 1024. AV1 also `gf-group-size=1 hierarchical-level=1`. Four variants: H.264 constrained
+  baseline (what the live stream uses), H.264 High, HEVC Main, AV1 Main.
+- Encode time: from a frame entering the encoder to its encoded frame leaving it. Quality: decoded on the GPU and
+  compared with the input, PSNR over Y, U and V weighted 6:1:1, every second frame. Two full passes gave the same
+  sizes and quality to the byte and encode times within 0.1 ms.
+- Chrome: `tools/codec-decode.mjs` feeds the same streams to WebCodecs at 120 fps in a test Chrome on this PC
+  (Radeon RDNA 1) and times decode() to the decoded frame.
+
+Bitrates: asked for 4, 8 and 16 Mbit/s, every encoder delivered two-thirds of that: 2.67, 5.33 and 10.67 Mbit/s.
+GStreamer passes the right figure to the driver (debug log: "target bitrate: 8000 kbps") and `target-percentage=100`
+changes nothing; asking for 12 Mbit/s gives 8.0. So the live stream at `--bitrate 16000` sends at most about
+10.7 Mbit/s. All codecs got the same real bitrate, so the comparison below is fair.
+
+Encode time per frame on the host (all clips and bitrates; it hardly varies):
+
+| | Average | 95th percentile |
+|---|---|---|
+| H.264 (either profile) | 3.55 ms | 3.8 ms |
+| HEVC | 2.75 ms | 3.0 ms |
+| AV1 | 10.0 ms | 10.8 ms |
+
+AV1's 10 ms is the same at 60 and 120 fps, so it is encoding time rather than a held frame; at 120 fps it is longer
+than the 8.3 ms between frames.
+
+Quality, PSNR average in dB (higher is better; about 1 dB is visible on text, 3 dB is a clear step):
+
+| Clip, real bitrate | H.264 baseline | H.264 High | HEVC | AV1 |
+|---|---|---|---|---|
+| scroll, 2.67 Mbit/s | 33.6 (3.49 Mbit/s) | 38.2 | 42.0 | 41.4 |
+| scroll, 5.33 Mbit/s | 40.5 | 41.9 | 43.9 | 43.5 |
+| scroll, 10.67 Mbit/s | 42.9 | 43.8 | 45.1 | 45.7 |
+| typing, 2.67 Mbit/s | 38.6 | 39.6 | 42.4 | 43.5 |
+| typing, 5.33 Mbit/s | 41.3 | 42.2 | 43.6 | 44.8 |
+| typing, 10.67 Mbit/s | 43.5 | 44.1 | 44.2 | 46.4 |
+| drag, 2.67 Mbit/s | 35.9 | 37.8 | 40.5 | 40.3 |
+| drag, 5.33 Mbit/s | 40.3 | 41.3 | 43.3 | 43.5 |
+| drag, 10.67 Mbit/s | 42.7 | 43.3 | 44.3 | 46.2 |
+
+(H.264 baseline overshot on the low scroll run.) HEVC at 2.67 Mbit/s matches H.264 baseline at 5.33 on `drag` and
+at 10.67 on `scroll`. The first frame (a key frame, the largest) was 49 to 66 kB for H.264 baseline, 26 to 60 kB
+for HEVC and 22 to 53 kB for AV1.
+
+Decode in Chrome on this PC, average (95th percentile), all clips and bitrates:
+
+| | Hardware | Decode |
+|---|---|---|
+| H.264 (either profile) | yes | 0.3 to 0.45 ms (up to 0.9) |
+| HEVC (`hvc1.1.6.L150.B0`, Annex B) | yes | 0.27 to 0.45 ms (up to 0.8) |
+| AV1 | no (RDNA 1 has no AV1 decoder) | 2.1 to 3.1 ms in software (up to 4.8) |
+
+Every stream decoded all 360 frames without error. The AV1 streams are 1920x1082: the encoder pads the height and
+does not mark the extra two lines as hidden, so Chrome shows them (`displayHeight` 1082). H.264 and HEVC pad to
+1088 but show 1080.
+
+What it means:
+
+- HEVC is better than H.264 on every count measured here: 0.8 ms faster to encode, the same decode time, and as good
+  as H.264 baseline at half the bitrate or less. The risk is the client: Chrome decodes HEVC only where the computer
+  has a hardware HEVC decoder (most GPUs since about 2016) and has no software fallback, so the page would need to
+  fall back to H.264 when `isConfigSupported` says no.
+- AV1 has the best quality at the top bitrate, but 10 ms to encode at 120 fps, software decode on this PC and the
+  two extra lines rule it out on this hardware for now.
+- If the stream stays on H.264, High profile is free: same encode and decode time, 0.6 to 4.6 dB better.
+- Separately, the bitrate setting is off by a third on this driver. Asking for 1.5 times the wanted rate gets it.
+
+Not covered: natural video (film, games), other GPUs and drivers, and how the codecs behave under the flow
+control's bitrate changes.
+
 ## Run 21: desktop sound (tailnet, proxmini, Hyprland), 30 Nov 2026
 
 The sender now sends the desktop's sound (`trial/audio_stream.py`): the monitor of the default output through

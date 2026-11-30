@@ -59,6 +59,8 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/sender.py` | Host program, WebRTC version, kept for comparison |
 | `trial/index.html` | Its Chrome page |
 | `trial/mutter_capture.py` | Screen capture on GNOME through Mutter's own interface, no permission dialog (`--capture mutter`; the WebRTC sender always uses it) |
+| `trial/codec_bench.py` | GPU encoders compared on the same drawn clips: encode time, frame sizes, PSNR and SSIM; writes the streams for `tools/codec-decode.mjs` (Run 22) |
+| `tools/codec-decode.mjs` | Times WebCodecs decoding of those streams in a test Chrome on this PC |
 | `docs/ROADMAP.md` | Features ranked by payoff against effort |
 | `docs/baseline.md` | Measurements. Every optimization adds a before and after number here. |
 | `tools/reference/` | Script for the Sunshine-to-Moonlight reference measurement |
@@ -216,6 +218,11 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   on real hardware. Measure host changes on `heliostat-gpu`.
 - `vah264enc` accepts `key-int-max` up to 1024; a larger value is ignored with only a warning. On this AMD driver
   it offers only constant bitrate.
+- On the 780M the VA encoders (H.264, HEVC and AV1) deliver two-thirds of the bitrate they are given: 8000 gives
+  5.3 Mbit/s, 12000 gives 8.0. GStreamer passes the right figure; `target-percentage` makes no difference (Run 22).
+- `vaav1enc` on the 780M encodes 1920x1080 as 1920x1082 and Chrome shows the two extra lines; `vaav1dec` refuses
+  caps that pin the height to 1080.
+- The VA encoders shift timestamps by 1000 hours, like `x264enc`.
 - In a bash script, `wait` with no arguments also waits for a background server it started. Wait on a PID.
 - Unpatched Hyprland cannot run with only a GPU render device. Its backend library (aquamarine, 0.11.0 to 0.16.0
   and main) builds its buffer allocator from a display device (`/dev/dri/card*`) or a parent compositor; its headless
