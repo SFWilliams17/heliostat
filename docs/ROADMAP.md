@@ -50,8 +50,9 @@ noise. What is left needs more than settings:
 
 ## 0. Turn the trial into the real sender (prerequisite)
 
-The trial proves the path works. Before features pile on, it needs a decided language and structure, audio, and a
-capture path that works on a real user's desktop.
+The trial proves the path works. Before features pile on, it needs a decided language and structure, and a capture
+path that works on a real user's desktop. (Desktop sound is in the trial since 30 Nov 2026, Run 21; sending the
+viewer's microphone to the host is not.)
 
 - Open decision, hard to undo: the language of the host program. Python (what the trial uses: quick to change, the
   heavy work stays inside GStreamer), or Rust (what GStreamer's newer WebRTC parts are written in: more work, more

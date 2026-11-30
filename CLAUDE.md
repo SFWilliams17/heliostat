@@ -52,6 +52,9 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/flow_control.py` | Bitrate and frame skipping from the page's per-frame acknowledgements (`test_flow_control.py`) |
 | `trial/datagram_transport.py` | Video over WebTransport datagrams: QUIC server, packets with XOR parity, the `heliostat-steady` window (`test_datagram_fec.py`) |
 | `trial/datagram.js` | The page's side: rebuilds frames from datagrams, hands them on in order, acknowledges or gives up each; sends input as datagrams |
+| `trial/audio_stream.py` | Desktop sound: capture through PipeWire's PulseAudio interface, Opus in 10 ms packets, the click player for the audio delay test (`test_audio_stream.py`) |
+| `trial/audio.js`, `trial/audio-worklet.js` | The page's sound: packets in order, WebCodecs decode, playback from an adaptive buffer on the audio thread, the audio delay test |
+| `trial/audio_host_probe.py` | The host's own sound delay: a click played into the output until the capture sees it |
 | `trial/input_datagrams.py` | Applies input that arrives as datagrams in order and once each (`test_input_datagrams.py`) |
 | `trial/sender.py` | Host program, WebRTC version, kept for comparison |
 | `trial/index.html` | Its Chrome page |
@@ -108,9 +111,18 @@ window for QUIC's usual algorithm, which throttles on random loss (Run 17). Inpu
 session is open: each carries the pointer's latest state and every unacknowledged key, button and wheel event, resent
 every 20 ms until the host acknowledges. `?input=websocket` keeps input on the WebSocket.
 
+Sound: on by default (`--no-audio` turns it off). The sender records the monitor of the desktop's default output
+(`--audio-device`), so whatever an app plays is what the viewer hears; a host with no sound card has PipeWire's
+"Dummy Output", which works. Opus at `--audio-bitrate` (96 kbit/s), 10 ms packets, sent as datagrams with a copy of
+the packet two before in each, or over the WebSocket. Chrome plays sound only after a click or key press on the page
+(the meter says so); test Chromes get `--autoplay-policy=no-user-gesture-required` and `--mute-audio`, so tests
+make no sound on the PC (the owner asked). `?audio=0` on the page turns it
+off. `window.heliostat.measureAudioDelay()` runs the audio delay test (Run 21).
+
 Packages it needs on Debian 13: `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice gstreamer1.0-pipewire python3-gi
-python3-gst-1.0 gir1.2-gst-plugins-bad-1.0 python3-aiohttp python3-aioquic`.
+python3-gst-1.0 gir1.2-gst-plugins-bad-1.0 python3-aiohttp python3-aioquic pipewire-pulse` (sound is captured through
+PipeWire's PulseAudio interface).
 
 ## Dev VM
 

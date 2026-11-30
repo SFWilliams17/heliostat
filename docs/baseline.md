@@ -91,6 +91,58 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 21: desktop sound (tailnet, proxmini, Hyprland), 30 Nov 2026
+
+The sender now sends the desktop's sound (`trial/audio_stream.py`): the monitor of the default output through
+PipeWire's PulseAudio interface (the container has no sound card; PipeWire's Dummy Output works), Opus at 96 kbit/s
+in 10 ms packets, CELT only. As datagrams, each one carries a copy of the packet two before it; over the WebSocket,
+plain. The page (`trial/audio.js`, `trial/audio-worklet.js`) puts packets in order, waits up to 25 ms for a missing
+one's copy, decodes with WebCodecs and plays from a buffer on the audio thread that starts at 20 ms, grows 10 ms on
+each underrun and shrinks 5 ms after 10 s without one.
+
+The audio delay test: the page asks the host (over the WebSocket) to play a quiet click into the desktop's output, an
+ordinary sound stream like any app's, and times when the click is played out from the audio clock. "To the device"
+is when Chrome hands it to Windows; "heard" adds the device latency Chrome reports (40 ms on this PC). 10 clicks a
+run. On the host alone (`trial/audio_host_probe.py`), click played to capture seeing it takes 19 ms with a 20 ms
+capture buffer and 13 ms with 10 ms.
+
+Buffers, before and after (lan, no shaping; capture buffer 20 to 10 ms, page buffer start 30 to 20 ms, trimming
+when 40 to 20 ms over target):
+
+| | Click to the device, median per run |
+|---|---|
+| before | 71, 61, 70 ms |
+| after | 62, 50, 50, 60, 54 ms |
+
+The runs fall on 10 ms steps (one packet), so single runs move by a step either way.
+
+Lossy profiles (outgoing shaping as in Run 15, one run per row; sound and video share the transport):
+
+| Profile | Transport | Click heard, median (p95) | Underruns in 20 s | Packets skipped | Rebuilt from copies | Buffer, average |
+|---|---|---|---|---|---|---|
+| wifi | WebSocket | 172 ms (174) | 3 | 0 | | 62 ms |
+| wifi | datagrams | 100 ms (103) | 2 | 0 | 27 | 27 ms |
+| mobile | WebSocket | 238 ms (323) | 8 | 0 | | 102 ms |
+| mobile | datagrams | 172 ms (175) | 5 | 30 | 244 | 55 ms |
+| bad | WebSocket | 317 ms (615) | 41 | 0 | | 18 ms |
+| bad | datagrams | 214 ms (270) | 14 | 173 | 497 | 54 ms |
+| burst | WebSocket | 227 ms (228) | 7 | 0 | | 86 ms |
+| burst | datagrams | 139 ms (141) | 3 | 5 | 41 | 41 ms |
+
+What it shows:
+
+- On a clean link a sound is heard about 95 to 100 ms after it is asked for: 13 to 19 ms on the host, 12.5 ms of
+  Opus, a few ms of network, 20 to 30 ms of page buffer, and Windows' 40 ms. The device's share is outside our reach
+  from the page.
+- Over the WebSocket, each TCP resend stalls sound, the buffer grows to cover it (target up to 150 ms) and sound
+  runs late: 238 to 317 ms on mobile and bad. As datagrams it stays 70 to 100 ms sooner, with fewer underruns. The
+  copies rebuilt 27 to 497 packets a run.
+- On mobile and bad, netem's jitter (12 and 25 ms, reordering packets) still pushes the buffer target up to 140 to
+  150 ms, and bad skips 173 packets (1.7 s of 20 s in 10 ms pieces). Better concealment of skipped packets and a
+  smarter target are the next steps for sound on bad links.
+- The test click was loud on the PC running the tests. It is now a quiet 600 Hz tone, and every test Chrome starts
+  with `--mute-audio` (the measurement reads the audio clock, so it still works muted).
+
 ## Run 20: input as datagrams, with loss on the input path only (tailnet, proxmini, Hyprland), 30 Nov 2026
 
 To see the input transport on its own, only traffic arriving in the container was shaped (`IN=only trial/netem.sh`),
