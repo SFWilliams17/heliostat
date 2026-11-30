@@ -21,6 +21,9 @@ Set by the owner on 29 Nov 2026, "for now":
   virtual keyboard and pointer protocols. Hyprland packages: Arch 0.57.2, Debian 13 backports 0.55.2, Ubuntu 26.04
   0.53.3.
 - Current Debian, Ubuntu and Arch.
+- Gaming should be possible, but only once Heliostat outperforms Wolf (Games on Whales, streaming to Moonlight) on
+  the same host and link (owner, 30 Nov 2026). What "outperforms" means is in `README.md`; no Wolf measurement exists
+  yet.
 - Any GPU. A feature may not depend on one vendor. GStreamer has an encoder part for each (VA-API for AMD and Intel,
   NVENC for NVIDIA, Vulkan Video) and x264 on the CPU as the fallback.
 
@@ -63,6 +66,7 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/mutter_capture.py` | Screen capture on GNOME through Mutter's own interface, no permission dialog (`--capture mutter`; the WebRTC sender always uses it) |
 | `trial/codec_bench.py` | GPU encoders compared on the same drawn clips: encode time, frame sizes, PSNR and SSIM; writes the streams for `tools/codec-decode.mjs` (Run 22) |
 | `tools/codec-decode.mjs` | Times WebCodecs decoding of those streams in a test Chrome on this PC |
+| `README.md` | What Heliostat is, what is in and out of scope, the gaming bar (beat Wolf), open questions |
 | `docs/ROADMAP.md` | Features ranked by payoff against effort |
 | `docs/baseline.md` | Measurements. Every optimization adds a before and after number here. |
 | `tools/reference/` | Script for the Sunshine-to-Moonlight reference measurement |
