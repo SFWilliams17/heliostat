@@ -58,14 +58,14 @@ Set by the owner on 29 Nov 2026, "for now":
 
 ## Run the trial
 
-Sign-in: `sender_ws.py` serves HTTPS and needs a password. Set it once on the host with
-`python3 sender_ws.py --set-password` (it asks twice; only a scrypt hash is kept, in `~/.config/heliostat/auth.json`).
-Without `--cert`/`--key` it makes a self-signed certificate in `~/.config/heliostat/tls/` on first start, which
-browsers warn about. `--insecure-http` turns TLS off, only for testing through an SSH forward to `localhost`. The
-GPU container has a generated test password in `~dev/.config/heliostat/test-password`; never print it.
-`tools/browser-check.mjs` signs in and streams in a separate test Chrome. The host test tools (`host_bench.py`, `host_probe.py`,
-`motion_bench.py`) sign in with `--password-file`; run a second sender for them with `--insecure-http --bind 127.0.0.1
---port 8083` after `systemctl --user stop heliostat`, and start the service again afterwards.
+Sign-in: `sender_ws.py` serves HTTPS and needs a password. Set it once on the host with `python3 sender_ws.py
+--set-password` (it asks twice; only a scrypt hash is kept, in `~/.config/heliostat/auth.json`). Without
+`--cert`/`--key` it makes a self-signed certificate in `~/.config/heliostat/tls/` on first start, which browsers warn
+about. `--insecure-http` turns TLS off, only for testing through an SSH forward to `localhost`. The GPU container has a
+generated test password in `~dev/.config/heliostat/test-password`; never print it. `tools/browser-check.mjs` signs in
+and streams in a separate test Chrome. The host test tools (`host_bench.py`, `host_probe.py`, `motion_bench.py`) sign in
+with `--password-file`; run a second sender for them with `--insecure-http --bind 127.0.0.1 --port 8083` after
+`systemctl --user stop heliostat`, and start the service again afterwards.
 
 There are two senders with the same capture and encoder. The WebCodecs one is the current direction; the WebRTC one is
 kept for comparison.
@@ -138,9 +138,11 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 `https://heliostat-gpu.example.ts.net:8082/` from any of the owner's tailnet devices, and nowhere else.
 
 - `heliostat` (a `systemctl --user` service of `dev`, enabled) runs `sender_ws.py --bind 127.0.0.1` with the tailnet
-  certificate. Since 30 Nov 2026 (owner's choice after Run 13) it uses the GPU encoder (`--encoder va`), and
-  Hyprland's output and the portal's cap run at 120 Hz (`hyprland-rn.conf` monitor lines, `max_fps` in `xdph.conf`).
-  The 60 Hz and x264 versions are kept beside them as `.60hz` and `.x264`. Listening on 127.0.0.1 keeps it off the LAN; Tailscale still reaches it.
+  certificate. Since 30 Nov 2026 (owner's choice after Run 13) it uses the GPU encoder (`--encoder va`) at up to 16
+  Mbit/s (`--bitrate 16000`, so a frame at 120 fps gets the data it had at 8 Mbit/s and 60 fps), and Hyprland's output
+  and the portal's cap run at 120 Hz (`hyprland-rn.conf` monitor lines, `max_fps` in `xdph.conf`). The 60 Hz and x264
+  versions are kept beside them as `.60hz` and `.x264`. Listening on 127.0.0.1 keeps it off the LAN; Tailscale still
+  reaches it.
 - The certificate is Let's Encrypt via `tailscale cert`, in `~dev/.config/heliostat/tls/tailnet.{crt,key}`.
   `heliostat-cert.timer` renews it daily if needed and restarts the sender when it changes. `dev` is Tailscale's
   operator, which allows that without root.

@@ -4,7 +4,7 @@ After=hyprland-headless.service
 [Service]
 Environment=WAYLAND_DISPLAY=wayland-1
 WorkingDirectory=%h/trial
-ExecStart=/usr/bin/python3 %h/trial/sender_ws.py --port 8082 --bind 127.0.0.1 --encoder va --wayland-display wayland-1 --cert /home/dev/.config/heliostat/tls/tailnet.crt --key /home/dev/.config/heliostat/tls/tailnet.key
+ExecStart=/usr/bin/python3 %h/trial/sender_ws.py --port 8082 --bind 127.0.0.1 --encoder va --bitrate 16000 --wayland-display wayland-1 --cert /home/dev/.config/heliostat/tls/tailnet.crt --key /home/dev/.config/heliostat/tls/tailnet.key
 Restart=on-failure
 [Install]
 WantedBy=default.target
