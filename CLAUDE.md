@@ -128,6 +128,26 @@ runs the owner's other services: create, change or delete only container 480, an
   services conflict, so start one or the other. Both draw on the GPU. `vainfo --display drm` shows the encoders:
   H.264, HEVC and AV1.
 
+### On the tailnet
+
+Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Heliostat is at
+`https://heliostat-gpu.example.ts.net:8082/` from any of the owner's tailnet devices, and nowhere else.
+
+- `heliostat` (a `systemctl --user` service of `dev`, enabled) runs `sender_ws.py --bind 127.0.0.1` with the tailnet
+  certificate. Listening on 127.0.0.1 keeps it off the LAN; Tailscale still reaches it.
+- The certificate is Let's Encrypt via `tailscale cert`, in `~dev/.config/heliostat/tls/tailnet.{crt,key}`.
+  `heliostat-cert.timer` renews it daily if needed and restarts the sender when it changes. `dev` is Tailscale's
+  operator, which allows that without root.
+- The container has no `/dev/net/tun`, so `tailscaled` runs with `--tun=userspace-networking` (in
+  `/etc/default/tailscaled`). Consequences: every tailnet visitor reaches the sender as 127.0.0.1, so the per-address
+  sign-in limit acts as one shared limit; and UDP datagrams to the container may need a tun device later, which is a
+  change to 480's Proxmox config to ask the owner about.
+- The owner sets his own password with one command from his PC:
+  `ssh -t proxmini pct exec 480 -- su - dev -c /home/dev/.local/bin/heliostat-set-password`
+- `/etc/hosts` in the container maps the tailnet name to 127.0.0.1, so `auth_test.py` can check the real
+  certificate from inside it.
+- Copies of the service, timer and scripts are in `trial/deploy/`.
+
 ## Things learned the hard way
 
 - PipeWire's session manager links a client to a node by the node's serial number, not the id that GNOME or the

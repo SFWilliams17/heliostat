@@ -91,6 +91,31 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 12: over the tailnet (proxmini, Hyprland), 30 Nov 2026
+
+The sender served on `https://heliostat-gpu.example.ts.net:8082/` with a Let's Encrypt certificate from
+`tailscale cert`, listening only on 127.0.0.1 inside the container, Tailscale in userspace mode. This PC reaches the
+container directly over the LAN through Tailscale (ping 2 ms).
+
+- Certificate: accepted by Windows' own checks (curl, no overrides) and by a test Chrome with no certificate flags.
+- Sign-in rules: 13 of 13 passed against the real certificate chain (`auth_test.py`, run inside the container
+  through the tailnet name).
+- The LAN address no longer answers.
+
+One run in a fresh test Chrome, signed in with a session from the test password:
+
+| Measure | Value |
+|---|---|
+| Round trip over the stream socket, median (p95) | 1.3 ms (2.1) |
+| Host capture to sent | 3.91 to 3.97 ms |
+| Receive to present | 0.48 to 0.50 ms |
+| Move to presented, median (p95) | 33.2 ms (41.0) |
+| Move to on screen, median (p95) | 56.6 ms (68.2) |
+| Frame rate | 56.4 to 56.6 fps |
+
+Same as through the SSH forward (Runs 9 to 11): Tailscale adds nothing measurable on this LAN. The move-to-presented
+figure matches the fresh-profile first run seen in Runs 10 and 11, not the 17 to 22 ms of the everyday Chrome.
+
 ## Run 11: HTTPS and sign-in (proxmini, Hyprland), 30 Nov 2026
 
 The sender now serves HTTPS (a self-signed certificate made on first start, or one given with `--cert`/`--key`)
