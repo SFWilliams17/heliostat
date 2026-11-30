@@ -32,6 +32,7 @@ from gi.repository import GLib, Gst, GstVideo  # noqa: E402
 from mutter_capture import MutterCapture, node_serial  # noqa: E402
 from portal_capture import STREAM_PROPERTIES, PortalCapture  # noqa: E402
 import web_auth  # noqa: E402
+from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
 
 try:
     from wayland_input import WaylandInput
@@ -87,6 +88,9 @@ class Session:
         # frame shows the cursor at its target.
         self.probe = None
         self.probe_results = []
+        # Connection health: acknowledgements from the page drive the bitrate and frame skipping (flow_control.py).
+        self.flow = FlowControl(args.bitrate, min_kbps=args.min_bitrate) if args.adapt else None
+        self.adapt_timer = None
 
     def start(self):
         args = self.args
@@ -116,6 +120,8 @@ class Session:
         self.pipe.get_bus().connect("message::error", self.on_error)
         self.pipe.set_state(Gst.State.PLAYING)
         self.stats_timer = GLib.timeout_add(1000, self.report)
+        if self.flow:
+            self.adapt_timer = GLib.timeout_add(int(TICK_SECONDS * 1000), self.adapt)
         if args.input == "wayland":
             if WaylandInput is None:
                 print("input: pywayland or xkbcommon not installed, input is off", flush=True)
@@ -130,6 +136,9 @@ class Session:
         if self.stats_timer:
             GLib.source_remove(self.stats_timer)
             self.stats_timer = None
+        if self.adapt_timer:
+            GLib.source_remove(self.adapt_timer)
+            self.adapt_timer = None
         if self.pipe:
             self.pipe.set_state(Gst.State.NULL)
             self.pipe = None
@@ -147,6 +156,11 @@ class Session:
         kind = message.get("type")
         if kind == "keyframe":
             self.request_key_frame()
+            return
+        if kind == "ack":
+            if self.flow:
+                with self.lock:
+                    self.flow.on_ack(int(message["id"]))
             return
         if kind == "ping":  # round trip over the same socket as video and input
             asyncio.ensure_future(self.ws.send_str(json.dumps({"type": "pong", "t": message.get("t")})))
@@ -184,9 +198,17 @@ class Session:
         self.record_stage(sink.get_static_pad("sink"), buffer, "sent")
 
         # TCP delivers everything in order, so a slow link builds a queue. When it does, skip frames until the
-        # next key frame rather than let delay pile up.
+        # next key frame rather than let delay pile up. With --adapt the page's acknowledgements show the queue;
+        # without it, only frames still waiting in this process are counted.
         with self.lock:
-            if self.pending >= MAX_PENDING_SENDS and not key:
+            if self.flow:
+                skip, ask = self.flow.should_skip(key)
+                if skip:
+                    if ask:
+                        GLib.idle_add(self.request_key_frame)
+                    self.dropped += 1
+                    return Gst.FlowReturn.OK
+            elif self.pending >= MAX_PENDING_SENDS and not key:
                 if not self.waiting_for_key:
                     self.waiting_for_key = True
                     GLib.idle_add(self.request_key_frame)
@@ -195,7 +217,8 @@ class Session:
             if self.waiting_for_key and not key:
                 self.dropped += 1
                 return Gst.FlowReturn.OK
-            self.waiting_for_key = False
+            if not self.flow:
+                self.waiting_for_key = False
             self.pending += 1
             self.frame_id += 1
             frame_id = self.frame_id
@@ -208,9 +231,20 @@ class Session:
             payload = header + bytes(info.data)
         finally:
             buffer.unmap(info)
+        if self.flow:
+            with self.lock:
+                self.flow.on_send(frame_id, len(payload))
         future = asyncio.run_coroutine_threadsafe(self.ws.send_bytes(payload), self.loop)
         future.add_done_callback(self.on_sent)
         return Gst.FlowReturn.OK
+
+    def adapt(self):
+        """Every quarter second: let flow control pick the bitrate."""
+        with self.lock:
+            new = self.flow.tick() if self.flow else None
+        if new and self.pipe:
+            self.pipe.get_by_name("enc").set_property("bitrate", int(new))
+        return True
 
     def on_sent(self, _future):
         with self.lock:
@@ -290,6 +324,9 @@ class Session:
         with self.lock:
             probes, self.probe_results = self.probe_results, []
         stats = {"type": "host", "capturedFps": frames, "droppedForQueue": dropped, "probes": probes}
+        if self.flow:
+            with self.lock:
+                stats["flow"] = self.flow.stats()
         for stage, samples in stages.items():
             samples.sort()
             stats[stage] = {
@@ -302,7 +339,9 @@ class Session:
 
 
 async def websocket(request):
-    ws = web.WebSocketResponse(compress=False, max_msg_size=0)
+    # heartbeat: a viewer that vanishes without closing (sleep, network gone) is noticed within about 10 s,
+    # so its session stops and any held keys are released.
+    ws = web.WebSocketResponse(compress=False, max_msg_size=0, heartbeat=5)
     await ws.prepare(request)
     transport = request.transport
     sock = transport.get_extra_info("socket") if transport else None
@@ -341,7 +380,10 @@ def main():
     parser.add_argument("--key", default="", help="TLS private key (PEM) for --cert")
     parser.add_argument("--insecure-http", action="store_true",
                         help="plain HTTP, no TLS; only for testing through an SSH forward to localhost")
-    parser.add_argument("--bitrate", type=int, default=8000, help="kbit/s")
+    parser.add_argument("--bitrate", type=int, default=8000, help="kbit/s; the most flow control will use")
+    parser.add_argument("--min-bitrate", type=int, default=500, help="kbit/s; the least flow control will go to")
+    parser.add_argument("--adapt", action=argparse.BooleanOptionalAction, default=True,
+                        help="adjust bitrate and skip frames from the page's acknowledgements (--no-adapt: fixed)")
     parser.add_argument("--capture", choices=["portal", "mutter"], default="portal",
                         help="portal: the desktop portal (Hyprland, GNOME, KDE); mutter: GNOME's own interface")
     parser.add_argument("--input", choices=["wayland", "none"], default="wayland",
