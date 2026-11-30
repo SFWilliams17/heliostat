@@ -50,6 +50,7 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/sender_ws.py` | Host program, WebCodecs version: capture, encode, frames over a WebSocket, host-side timing |
 | `trial/webcodecs.html` | Its Chrome page: WebCodecs decode, display through a track generator, timing meter |
 | `trial/flow_control.py` | Bitrate and frame skipping from the page's per-frame acknowledgements (`test_flow_control.py`) |
+| `trial/rate_trim.py` | Keeps a VA encoder's real output at its target by scaling the figure it is given (`test_rate_trim.py`) |
 | `trial/datagram_transport.py` | Video over WebTransport datagrams: QUIC server, packets with XOR parity, the `heliostat-steady` window (`test_datagram_fec.py`) |
 | `trial/datagram.js` | The page's side: rebuilds frames from datagrams, hands them on in order, acknowledges or gives up each; sends input as datagrams |
 | `trial/audio_stream.py` | Desktop sound: capture through PipeWire's PulseAudio interface, Opus in 10 ms packets, the click player for the audio delay test (`test_audio_stream.py`) |
@@ -223,8 +224,10 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   on real hardware. Measure host changes on `heliostat-gpu`.
 - `vah264enc` accepts `key-int-max` up to 1024; a larger value is ignored with only a warning. On this AMD driver
   it offers only constant bitrate.
-- On the 780M the VA encoders (H.264, HEVC and AV1) deliver two-thirds of the bitrate they are given: 8000 gives
-  5.3 Mbit/s, 12000 gives 8.0. GStreamer passes the right figure; `target-percentage` makes no difference (Run 22).
+- On the 780M the VA encoders send about half their bitrate for the first 2 seconds, then hold it; pictures with
+  large flat areas overshoot by 20 to 30 percent. Measure a bitrate over 10 s or more, never a 3 s clip (Run 22 did
+  and read two-thirds as a driver fault; Run 23). The sender lowers the figure it gives the encoder to correct the overshoot (`rate_trim.py`); it
+  must never raise it, since a still desktop still arrives at the display's frame rate in tiny frames.
 - `vaav1enc` on the 780M encodes 1920x1080 as 1920x1082 and Chrome shows the two extra lines; `vaav1dec` refuses
   caps that pin the height to 1080.
 - The VA encoders shift timestamps by 1000 hours, like `x264enc`.

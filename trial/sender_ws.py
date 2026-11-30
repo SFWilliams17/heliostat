@@ -36,6 +36,7 @@ from mutter_capture import MutterCapture, node_serial  # noqa: E402
 from portal_capture import STREAM_PROPERTIES, PortalCapture  # noqa: E402
 import web_auth  # noqa: E402
 from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
+from rate_trim import WINDOW_SECONDS, RateTrim  # noqa: E402
 
 try:
     from datagram_transport import DatagramServer  # needs aioquic
@@ -116,6 +117,11 @@ class Session:
         # Connection health: acknowledgements from the page drive the bitrate and frame skipping (flow_control.py).
         self.flow = FlowControl(args.bitrate, min_kbps=args.min_bitrate) if args.adapt else None
         self.adapt_timer = None
+        # What should really be sent (flow control moves it), and the correction that makes a VA encoder send it
+        # (rate_trim.py): the encoder is given target times trim.scale.
+        self.target_kbps = args.bitrate
+        self.trim = RateTrim() if args.encoder == "va" and args.bitrate_correction else None
+        self.trim_timer = None
         # Sound (audio_stream.py): Opus packets, the last few kept so each datagram can carry an earlier one too.
         self.audio = None
         self.audio_recent = {}
@@ -131,7 +137,8 @@ class Session:
             node, connector = self.capture.start()
             print(f"capturing {connector} from PipeWire node {node}", flush=True)
             source = f"target-object={node_serial(node)}"
-        encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=args.bitrate, extra=args.x264,
+        encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=self.encoder_kbps(args.bitrate),
+                                                extra=args.x264,
                                                 va=VA_ELEMENTS[self.codec])
         convert = args.convert or CONVERTERS[args.encoder]
         caps = args.caps or (f"video/x-raw,format={args.format}" if args.encoder == "x264" else CAPS[args.encoder])
@@ -152,6 +159,8 @@ class Session:
         self.stats_timer = GLib.timeout_add(1000, self.report)
         if self.flow:
             self.adapt_timer = GLib.timeout_add(int(TICK_SECONDS * 1000), self.adapt)
+        if self.trim:
+            self.trim_timer = GLib.timeout_add(int(WINDOW_SECONDS * 1000), self.trim_rate)
         if args.audio:
             if audio_stream is None:
                 print("audio: audio_stream.py could not load, no sound", flush=True)
@@ -180,6 +189,9 @@ class Session:
         if self.adapt_timer:
             GLib.source_remove(self.adapt_timer)
             self.adapt_timer = None
+        if self.trim_timer:
+            GLib.source_remove(self.trim_timer)
+            self.trim_timer = None
         if self.pipe:
             self.pipe.set_state(Gst.State.NULL)
             self.pipe = None
@@ -266,6 +278,9 @@ class Session:
         buffer = sample.get_buffer()
         key = not buffer.has_flags(Gst.BufferFlags.DELTA_UNIT)
         self.record_stage(sink.get_static_pad("sink"), buffer, "sent")
+        if self.trim:
+            with self.lock:
+                self.trim.on_frame(buffer.get_size())
 
         # TCP delivers everything in order, so a slow link builds a queue. When it does, skip frames until the
         # next key frame rather than let delay pile up. With --adapt the page's acknowledgements show the queue;
@@ -351,12 +366,34 @@ class Session:
             self.last_key_request = now
             GLib.idle_add(self.request_key_frame)
 
+    def encoder_kbps(self, kbps):
+        """The figure to give the encoder so it really sends kbps. Flow control and the stats work in what is sent;
+        only the encoder sees the corrected number."""
+        return int(round(kbps * (self.trim.scale if self.trim else 1.0)))
+
     def adapt(self):
         """Every quarter second: let flow control pick the bitrate."""
         with self.lock:
             new = self.flow.tick() if self.flow else None
+            if new:
+                self.target_kbps = new
+                if self.trim:
+                    self.trim.restart()
         if new and self.pipe:
-            self.pipe.get_by_name("enc").set_property("bitrate", int(new))
+            self.pipe.get_by_name("enc").set_property("bitrate", self.encoder_kbps(new))
+        return True
+
+    def trim_rate(self):
+        """Every two seconds: correct the figure the VA encoder is given so it sends what was asked."""
+        with self.lock:
+            scale = self.trim.tick(self.target_kbps)
+            target = self.target_kbps
+            if scale:
+                self.trim.restart()
+        if scale and self.pipe:
+            self.pipe.get_by_name("enc").set_property("bitrate", self.encoder_kbps(target))
+            print(f"bitrate: encoder given {self.encoder_kbps(target)} kbit/s to send {target} (x{scale:.2f})",
+                  flush=True)
         return True
 
     def on_sent(self, _future):
@@ -440,6 +477,8 @@ class Session:
         if self.flow:
             with self.lock:
                 stats["flow"] = self.flow.stats()
+        if self.trim:
+            stats["encoderScale"] = round(self.trim.scale, 2)
         stats["transport"] = "datagram" if self.dt else "websocket"
         if self.dt:
             try:
@@ -520,6 +559,8 @@ def main():
                         help="plain HTTP, no TLS; only for testing through an SSH forward to localhost")
     parser.add_argument("--bitrate", type=int, default=8000, help="kbit/s; the most flow control will use")
     parser.add_argument("--min-bitrate", type=int, default=500, help="kbit/s; the least flow control will go to")
+    parser.add_argument("--bitrate-correction", action=argparse.BooleanOptionalAction, default=True,
+                        help="measure what a VA encoder really sends and correct the figure it is given (rate_trim.py)")
     parser.add_argument("--datagrams", action=argparse.BooleanOptionalAction, default=True,
                         help="offer video over WebTransport datagrams with error correction (needs HTTPS and aioquic)")
     parser.add_argument("--quic-congestion", default="heliostat-steady",

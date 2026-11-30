@@ -91,6 +91,37 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 23: what the VA encoders really send (proxmini), 30 Nov 2026
+
+Run 22 found every VA encoder sending two-thirds of the bitrate asked. That was wrong: it is how the encoders start,
+measured over clips too short to see past it. HEVC (`vah265enc`, the live settings) fed GStreamer test patterns in
+BGRx, the format the capture delivers, at 16 Mbit/s:
+
+| Picture | First 2 s | After that |
+|---|---|---|
+| Zone plate, 60 fps | 7.9 Mbit/s | 16.0 |
+| Colour bars, 60 fps | 21.4 | 19 to 21 |
+| Noise, 60 fps | | 16.2 |
+
+- Each encoder sends about half its bitrate for the first 2 seconds (its buffer is 2 s, "cpb_size 32000" in the
+  debug log), then holds the target. Run 22's clips were 3 s: 1 s at the target and 2 s at half averages to exactly
+  two-thirds, for every codec and bitrate. Averaged over 4 s the same picture gives three-quarters, at any frame rate
+  from 30 to 165 fps.
+- Pictures with large flat areas (colour bars, still or moving) overshoot by 20 to 30 percent and stay over. H.264
+  does the same (colour bars: 21 Mbit/s for 16).
+- `cpb-size`, `min-qp` and `target-usage` change neither; VBR is not usable (66 kbit/s on the zone plate).
+
+So the live stream at `--bitrate 16000` was already sending about 16 on most pictures, and more on flat ones. The
+sender now corrects the overshoot itself (`trial/rate_trim.py`): it counts what the encoder hands out over 2-second
+windows and lowers the figure it gives the encoder until the two match, at most a fifth per window and never below
+half. It learns only while frames come at 20 fps or more and steadily (the frame rate within 15 percent of the window
+before), and starts over whenever flow control changes the target. It never raises the figure above the target: a
+first version that did, connected to the live desktop with nothing moving, went to 1.25 and then 1.56 times within
+8 s, because the still desktop arrives at 57 fps in frames that need few bits. Scaled up like that, the next motion
+would have gone out at up to twice the target. On the encoder with colour bars at 16 Mbit/s:
+21.4, 19.3, 17.5, then 16.0 from 8 s on (scale 0.83); the zone plate, already right, was left at 1.0.
+`--no-bitrate-correction` turns it off; the page's host stats show `encoderScale`.
+
 ## Run 22: H.264, HEVC and AV1 on the GPU encoder (proxmini) and in Chrome (this PC), 30 Nov 2026
 
 The trial has used H.264 constrained baseline since the first run without the choice being measured. This run
@@ -109,10 +140,10 @@ compares the Radeon 780M's three encoders on the same input, then times Chrome d
 - Chrome: `tools/codec-decode.mjs` feeds the same streams to WebCodecs at 120 fps in a test Chrome on this PC
   (Radeon RDNA 1) and times decode() to the decoded frame.
 
-Bitrates: asked for 4, 8 and 16 Mbit/s, every encoder delivered two-thirds of that: 2.67, 5.33 and 10.67 Mbit/s.
-GStreamer passes the right figure to the driver (debug log: "target bitrate: 8000 kbps") and `target-percentage=100`
-changes nothing; asking for 12 Mbit/s gives 8.0. So the live stream at `--bitrate 16000` sends at most about
-10.7 Mbit/s. All codecs got the same real bitrate, so the comparison below is fair.
+Bitrates: asked for 4, 8 and 16 Mbit/s, every encoder delivered two-thirds of that over the 3 s clips: 2.67, 5.33
+and 10.67 Mbit/s. This was first read as the driver sending two-thirds of what it is asked; Run 23 shows it is the
+encoders' first 2 seconds at half rate, and they hold the target after that. All codecs got the same real bitrate
+over the same start, so the comparison below is fair, but each figure covers an encoder's first 3 seconds.
 
 Encode time per frame on the host (all clips and bitrates; it hardly varies):
 
