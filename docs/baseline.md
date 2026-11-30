@@ -112,10 +112,32 @@ The page makes no difference. The value sits near half a frame, one frame or one
 comparison that seemed to show `pointerrawupdate` adding 8 ms was this drift, not the listener. Hiding the page's
 overlays did not change it either (Run 8).
 
-Most likely cause (inference, not measured): the window is composited by Windows' desktop window manager, and
-whether Chrome's video gets its own flip or overlay plane changes with what else is on screen. Fullscreen usually
-removes that composition step. Fullscreen could not be tested here: Chrome does not accept an automated click as
-permission to go fullscreen.
+My first guess was that Windows' desktop compositor adds the step in a window and fullscreen removes it. Tested with
+`tools/fullscreen-test.mjs`: a separate Chrome with a throwaway profile on this PC, driven through the DevTools
+protocol, whose clicks Chrome accepts as a real gesture, so fullscreen works. Same page, stream, GPU and monitor.
+
+| Sample | Mode | Presented to on screen, average (p95) | Frame rate |
+|---|---|---|---|
+| 1 | windowed 1141x953 | 25.01 ms (32.6) | 56.6 fps |
+| 2 | windowed | 16.29 ms (23.5) | 56.4 fps |
+| 3 | fullscreen 2560x1440 | 16.61 ms (23.9) | 56.4 fps |
+| 4 | fullscreen | 16.24 ms (23.8) | 56.4 fps |
+| 5 | windowed again | 16.49 ms (23.7) | 56.4 fps |
+
+| Input test, 25 moves | Move to presented, median (p95) | Move to on screen, median (p95) | Host part, median |
+|---|---|---|---|
+| windowed | 33.9 ms (40.5) | 49.7 ms (60.9) | 11.7 ms |
+| fullscreen | 33.8 ms (39.0) | 49.4 ms (60.0) | 10.7 ms |
+
+Fullscreen makes no difference. The step stays at about one 60 Hz frame (16.5 ms), sometimes one and a half. Since
+`expectedDisplayTime` is Chrome's own prediction and lands on whole and half frames, it most likely reflects Chrome's
+frame scheduling rather than a measured time on the glass. A true figure for this step needs a physical measurement
+(a camera or light sensor on the screen), which we do not have. Practical reading: on the client, expect about one
+display frame after the frame is presented; a higher refresh rate monitor shortens it.
+
+Open question: in this fresh Chrome, move to presented was about 34 ms, against 18 to 22 ms in the everyday Chrome
+(Run 9) with the same stream and host time. Not investigated; possibly settings or field trials that differ in a new
+profile.
 
 ## Run 9: where the host time goes, and a faster Hyprland output (proxmini), 30 Nov 2026
 
