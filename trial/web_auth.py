@@ -83,29 +83,57 @@ class Auth:
         data = json.loads(path.read_text())
         self.salt = bytes.fromhex(data["salt"])
         self.hash = bytes.fromhex(data["hash"])
-        self.sessions = {}       # token -> expiry (monotonic seconds)
+        # Sessions survive a restart of the sender, so a viewer that reconnects is not signed out. Only a hash of
+        # each token is kept on disk, with its expiry in wall-clock seconds.
+        self.session_file = config_dir / "sessions.json"
+        self.sessions = self._load_sessions()   # sha256(token) -> expiry (epoch seconds)
         self.failures = {}       # address -> [timestamps]
 
     def check_password(self, password):
         return hmac.compare_digest(_hash(password, self.salt), self.hash)
 
+    @staticmethod
+    def _key(token):
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    def _load_sessions(self):
+        try:
+            data = json.loads(self.session_file.read_text())
+        except (OSError, ValueError):
+            return {}
+        now = time.time()
+        return {k: v for k, v in data.items() if isinstance(v, (int, float)) and v > now}
+
+    def _save_sessions(self):
+        now = time.time()
+        self.sessions = {k: v for k, v in self.sessions.items() if v > now}
+        tmp = self.session_file.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.sessions, f)
+        os.replace(tmp, self.session_file)
+
     def new_session(self):
         token = secrets.token_urlsafe(32)
-        self.sessions[token] = time.monotonic() + SESSION_SECONDS
+        self.sessions[self._key(token)] = time.time() + SESSION_SECONDS
+        self._save_sessions()
         return token
 
     def valid(self, request):
         token = request.cookies.get(COOKIE)
         if not token:
             return False
-        expiry = self.sessions.get(token)
-        if expiry is None or expiry < time.monotonic():
-            self.sessions.pop(token, None)
+        key = self._key(token)
+        expiry = self.sessions.get(key)
+        if expiry is None or expiry < time.time():
+            if self.sessions.pop(key, None) is not None:
+                self._save_sessions()
             return False
         return True
 
     def end_session(self, request):
-        self.sessions.pop(request.cookies.get(COOKIE, ""), None)
+        if self.sessions.pop(self._key(request.cookies.get(COOKIE, "")), None) is not None:
+            self._save_sessions()
 
     def blocked(self, address):
         now = time.monotonic()
