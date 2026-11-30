@@ -78,6 +78,20 @@ class FlowControlTest(unittest.TestCase):
         skip, _ = flow.should_skip(True, now + 0.63)        # key frame goes out
         self.assertFalse(skip)
 
+    def test_lost_ack_does_not_stall_the_stream(self):
+        flow = FlowControl(8000)
+        flow.on_send(1, 10000, 0.0)
+        flow.on_send(2, 10000, 0.016)                       # the ack for 2 is lost; 1 is acked
+        flow.on_ack(1, 0.05)
+        skip, _ = flow.should_skip(False, 0.5)              # backlog from frame 2: skipping, nothing more is sent
+        self.assertTrue(skip)
+        flow.on_done(2)                                     # the page's repeated "done through 2"
+        self.assertEqual(flow.backlog_ms(0.6), 0.0)
+        skip, ask = flow.should_skip(False, 0.6)
+        self.assertTrue(ask)                                # asks for a key frame to resume
+        skip, _ = flow.should_skip(True, 0.62)
+        self.assertFalse(skip)
+
     def test_rate_recovers_after_congestion(self):
         flow = FlowControl(8000)
         link = Link(10, 2000)

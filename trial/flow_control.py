@@ -64,6 +64,18 @@ class FlowControl:
             self.ack_delays.popleft()
         self.recent_ms = delay if self.recent_ms is None else 0.7 * self.recent_ms + 0.3 * delay
 
+    def on_done(self, frame_id):
+        """The viewer has finished with every frame up to this id (shown or given up). On the datagram path a frame's
+        acknowledgement can be lost, and the page repeats this every 100 ms, so the backlog cannot stay stuck on a
+        frame whose acknowledgement never came (that stalled the stream once: skipping until the backlog clears,
+        with nothing sent that could clear it). Takes no delay sample: the repeat's timing says nothing about the link."""
+        while self.unacked:
+            fid, (_sent, size) = next(iter(self.unacked.items()))
+            if fid > frame_id:
+                break
+            self.unacked.popitem(last=False)
+            self.bytes_acked += size
+
     # Signals
 
     def floor_ms(self):
