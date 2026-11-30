@@ -22,9 +22,13 @@ Datagram layout (little-endian), every packet:
     u32 frame length bytes in the whole frame
     f64 timestamp    microseconds, as on the WebSocket
     ... payload      up to PAYLOAD bytes (data), or the XOR of its group's payloads padded to PAYLOAD (parity)
-Datagrams from the page: u8 kind 4 = acknowledgement (u32 frame id), 5 = frame given up (u32 frame id).
+Datagrams from the page: u8 kind 4 = acknowledgement (u32 frame id), 5 = frame given up (u32 frame id),
+8 = done with every frame up to this one (u32 frame id; repeated every 100 ms, in case an acknowledgement was lost),
+6 = input (UTF-8 JSON after the kind byte; input_datagrams.py has the format).
+Datagrams to the page, besides video: u8 kind 7 = input applied (u32 events, u32 absolute, u32 relative).
 """
 import asyncio
+import json
 import secrets
 import struct
 import time
@@ -35,6 +39,8 @@ from aioquic.h3.events import DatagramReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.congestion.base import QuicCongestionControl, register_congestion_control
 from aioquic.quic.events import ProtocolNegotiated, QuicEvent
+
+from input_datagrams import InputReceiver
 
 
 class SteadyWindow(QuicCongestionControl):
@@ -51,12 +57,15 @@ class SteadyWindow(QuicCongestionControl):
     def __init__(self, *, max_datagram_size):
         super().__init__(max_datagram_size=max_datagram_size)
         self.congestion_window = self.WINDOW_BYTES
+        self.lost_packets = 0
+        self.max_in_flight = 0
 
     def on_packet_acked(self, *, now, packet):
         self.bytes_in_flight -= packet.sent_bytes
 
     def on_packet_sent(self, *, packet):
         self.bytes_in_flight += packet.sent_bytes
+        self.max_in_flight = max(self.max_in_flight, self.bytes_in_flight)
 
     def on_packets_expired(self, *, packets):
         for packet in packets:
@@ -65,6 +74,7 @@ class SteadyWindow(QuicCongestionControl):
     def on_packets_lost(self, *, now, packets):
         for packet in packets:
             self.bytes_in_flight -= packet.sent_bytes
+        self.lost_packets += len(packets)
 
     def on_rtt_measurement(self, *, now, rtt):
         pass
@@ -75,7 +85,8 @@ register_congestion_control("heliostat-steady", SteadyWindow)
 HEADER = struct.Struct("<BBIHHHId")
 PAYLOAD = 1000          # bytes of frame per datagram; with headers this stays under Chrome's datagram size limit
 GROUP_SIZE = 5          # data packets per parity packet (20% overhead)
-KIND_DATA, KIND_PARITY, KIND_ACK, KIND_LOST = 2, 3, 4, 5
+KIND_DATA, KIND_PARITY, KIND_ACK, KIND_LOST, KIND_INPUT, KIND_INPUT_ACK, KIND_DONE = 2, 3, 4, 5, 6, 7, 8
+INPUT_ACK = struct.Struct("<BIII")
 TOKEN_SECONDS = 30
 
 
@@ -131,9 +142,11 @@ class DatagramSession:
     def __init__(self, protocol, stream_id, owner):
         self.protocol = protocol
         self.stream_id = stream_id
-        self.owner = owner          # the sender's Session: gets on_datagram_ack / on_datagram_lost
+        self.owner = owner          # the sender's Session: gets on_datagram_ack / on_datagram_lost, and input (handle)
         self.closed = False
         self.sent_packets = 0
+        self.input = InputReceiver(owner.handle)
+        self.input_datagrams = 0
 
     def send_frame(self, frame_id, frame, key, timestamp_us):
         """Call on the event loop thread."""
@@ -149,15 +162,47 @@ class DatagramSession:
             self.closed = True
             self.owner.detach_datagrams(self)
 
+    def stats(self):
+        """QUIC's view of the path, for the sender's report. Reads aioquic internals; any of them may be missing."""
+        quic = self.protocol._quic
+        loss = getattr(quic, "_loss", None)
+        cc = getattr(loss, "_cc", None)
+        out = {"sentPackets": self.sent_packets, "inputDatagrams": self.input_datagrams,
+               "pending": len(getattr(quic, "_datagrams_pending", ())),
+               "rttMs": round(getattr(loss, "_rtt_smoothed", 0) * 1000, 1),
+               "rttLatestMs": round(getattr(loss, "_rtt_latest", 0) * 1000, 1),
+               "inFlight": getattr(cc, "bytes_in_flight", None),
+               "window": getattr(cc, "congestion_window", None)}
+        if hasattr(cc, "lost_packets"):
+            out["quicLost"] = cc.lost_packets
+            out["maxInFlight"] = cc.max_in_flight
+            cc.max_in_flight = cc.bytes_in_flight
+        return out
+
     def on_datagram(self, data):
-        if len(data) < 5:
+        if len(data) < 2:
             return
         kind = data[0]
+        if kind == KIND_INPUT:
+            try:
+                applied = self.input.receive(json.loads(data[1:].decode()))
+            except (ValueError, KeyError, TypeError) as error:
+                print(f"datagrams: bad input datagram: {error}", flush=True)
+                return
+            self.input_datagrams += 1
+            if not self.closed:
+                self.protocol.h3.send_datagram(self.stream_id, INPUT_ACK.pack(KIND_INPUT_ACK, *applied))
+                self.protocol.transmit()
+            return
+        if len(data) < 5:
+            return
         (frame_id,) = struct.unpack_from("<I", data, 1)
         if kind == KIND_ACK:
             self.owner.on_datagram_ack(frame_id)
         elif kind == KIND_LOST:
             self.owner.on_datagram_lost(frame_id)
+        elif kind == KIND_DONE:
+            self.owner.on_datagram_done(frame_id)
 
 
 class _Protocol(QuicConnectionProtocol):
@@ -242,6 +287,12 @@ if __name__ == "__main__":
             print("session closed", flush=True)
 
         def on_datagram_ack(self, frame_id):
+            pass
+
+        def handle(self, message):
+            pass
+
+        def on_datagram_done(self, frame_id):
             pass
 
         def on_datagram_lost(self, frame_id):

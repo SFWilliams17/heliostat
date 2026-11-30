@@ -6,9 +6,17 @@
 // - Frames are handed on in order. A frame still incomplete when a later one is complete and 60 ms have passed, or
 //   200 ms after its first packet, is given up: the host is told, and the page waits for the next key frame.
 // - Every frame handed on is acknowledged with a datagram, which feeds the host's flow control.
+// Input goes the other way as datagrams too (sendInput): see input_datagrams.py for the format. Each one carries the
+// pointer's latest state and every key, button and wheel event not yet acknowledged, and is sent again every
+// RESEND_MS until the host has applied everything, so a lost datagram is covered by the next.
 const HEADER = 24;
 const PAYLOAD = 1000;
-const KIND_DATA = 2, KIND_PARITY = 3, KIND_ACK = 4, KIND_LOST = 5;
+const KIND_DATA = 2, KIND_PARITY = 3, KIND_ACK = 4, KIND_LOST = 5, KIND_INPUT = 6, KIND_INPUT_ACK = 7, KIND_DONE = 8;
+// Acknowledgements are datagrams too and can be lost; this often, tell the host every frame up to the last one
+// handed on or given up is done, so its flow control never waits on an acknowledgement that will not come.
+const DONE_MS = 100;
+const RESEND_MS = 20;
+const INPUT_BYTES = 1000;   // keep each input datagram under Chrome's datagram size limit
 // Jitter delivers frames out of order; wait this long after a later frame completes before giving one up.
 const REORDER_MS = 60;
 const GIVE_UP_MS = 200;
@@ -17,7 +25,7 @@ export async function openDatagrams({ url, onFrame, onLost }) {
   const transport = new WebTransport(url);
   await transport.ready;
   const writer = transport.datagrams.writable.getWriter();
-  const stats = { packets: 0, framesIn: 0, recovered: 0, lost: 0, late: 0, open: true };
+  const stats = { packets: 0, framesIn: 0, recovered: 0, lost: 0, late: 0, open: true, inputSent: 0, inputResent: 0 };
   const frames = new Map();      // frame id -> partial frame
   const complete = new Map();    // frame id -> { key, timestamp, bytes, at }
   let next = null;               // next frame id to hand on
@@ -28,6 +36,43 @@ export async function openDatagrams({ url, onFrame, onLost }) {
     new DataView(b.buffer).setUint32(1, id, true);
     writer.write(b).catch(() => {});
   };
+
+  // Input state: the pointer's latest position and relative totals, and events waiting for the host to apply them.
+  const input = { events: [], seq: 0, a: 0, x: 0, y: 0, pr: false, r: 0, rx: 0, ry: 0,
+    ackD: 0, ackA: 0, ackR: 0, lastSent: 0 };
+  const encoder = new TextEncoder();
+  const pointerState = () => ({ a: input.a, x: input.x, y: input.y, pr: input.pr || undefined, r: input.r,
+    rx: input.rx, ry: input.ry });
+
+  function flushInput() {
+    const payload = { p: pointerState(), d: [] };
+    let size = JSON.stringify(payload).length;
+    for (const e of input.events) {          // oldest first; the host applies them in order
+      const length = JSON.stringify(e).length + 1;
+      if (size + length > INPUT_BYTES && payload.d.length) break;
+      payload.d.push(e);
+      size += length;
+    }
+    const body = encoder.encode(JSON.stringify(payload));
+    const b = new Uint8Array(body.length + 1);
+    b[0] = KIND_INPUT;
+    b.set(body, 1);
+    writer.write(b).catch(() => {});
+    input.lastSent = performance.now();
+    stats.inputSent++;
+  }
+
+  function sendInput(m) {
+    if (m.type === 'pointer') { input.a++; input.x = m.x; input.y = m.y; input.pr = !!m.probe; }
+    else if (m.type === 'move') { input.r++; input.rx += m.dx; input.ry += m.dy; }
+    else { input.seq++; input.events.push({ s: input.seq, m, p: pointerState() }); }
+    flushInput();
+  }
+
+  const unacked = () => input.events.length > 0 || input.a > input.ackA || input.r > input.ackR;
+  const resendTimer = setInterval(() => {
+    if (unacked() && performance.now() - input.lastSent >= RESEND_MS) { stats.inputResent++; flushInput(); }
+  }, RESEND_MS / 2);
 
   function rebuild(f) {
     // All data present, or rebuild one missing packet per group from its parity.
@@ -89,7 +134,12 @@ export async function openDatagrams({ url, onFrame, onLost }) {
     }
   }
 
-  const timer = setInterval(flush, 10);
+  let lastDone = 0;
+  const timer = setInterval(() => {
+    flush();
+    const now = performance.now();
+    if (next !== null && next > 0 && now - lastDone >= DONE_MS) { lastDone = now; tell(KIND_DONE, next - 1); }
+  }, 10);
 
   (async () => {
     const reader = transport.datagrams.readable.getReader();
@@ -100,6 +150,13 @@ export async function openDatagrams({ url, onFrame, onLost }) {
         stats.packets++;
         const v = new DataView(value.buffer, value.byteOffset, value.byteLength);
         const kind = v.getUint8(0);
+        if (kind === KIND_INPUT_ACK && value.byteLength >= 13) {
+          input.ackD = Math.max(input.ackD, v.getUint32(1, true));
+          input.ackA = Math.max(input.ackA, v.getUint32(5, true));
+          input.ackR = Math.max(input.ackR, v.getUint32(9, true));
+          input.events = input.events.filter((e) => e.s > input.ackD);
+          continue;
+        }
         if (kind !== KIND_DATA && kind !== KIND_PARITY) continue;
         const id = v.getUint32(2, true);
         if (next === null) next = id;
@@ -128,8 +185,9 @@ export async function openDatagrams({ url, onFrame, onLost }) {
     } catch { /* session closed */ }
     stats.open = false;
     clearInterval(timer);
+    clearInterval(resendTimer);
   })();
 
   transport.closed.then(() => { stats.open = false; }, () => { stats.open = false; });
-  return { transport, stats, close: () => { try { transport.close(); } catch { /* closed */ } } };
+  return { transport, stats, sendInput, close: () => { try { transport.close(); } catch { /* closed */ } } };
 }

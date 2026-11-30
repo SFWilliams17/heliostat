@@ -51,6 +51,11 @@ window.heliostat.net = net;
 let ws = null;
 let dt = null;   // the WebTransport datagram session, when the host offers one (datagram.js)
 const send = (message) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(message)); };
+// Input goes as datagrams while a datagram session is open (datagram.js), else over the WebSocket.
+// ?input=websocket keeps it on the WebSocket, for comparison.
+const sendInput = (message) => {
+  if (dt && dt.stats.open && params.get('input') !== 'websocket') dt.sendInput(message); else send(message);
+};
 const hooks = { onDecoded: null, onPresented: null };
 // Round trip of a small message over the stream's own socket: window.heliostat.measureRoundTrip(50).
 window.heliostat.measureRoundTrip = async (count = 50) => {
@@ -158,7 +163,7 @@ function onMessage(event) {
       openDatagrams({
         url: `https://${location.host}/wt?token=${encodeURIComponent(data.token)}`,
         onFrame: (id, key, timestamp, bytes) => handleFrame(key, timestamp, bytes),
-        onLost: () => { needKey = true; },
+        onLost: () => { askForKeyFrame(); },
       }).then((session) => { dt = session; window.heliostat.datagram = session.stats; })
         .catch((e) => { window.heliostat.datagramError = String(e); });
       return;
@@ -225,8 +230,8 @@ video.requestVideoFrameCallback(onFrame);
 const controls = document.getElementById('controls');
 const params = new URLSearchParams(location.search);
 // ?noinput=1 leaves input off, to compare display timing with and without it.
-if (params.get('noinput') !== '1') setupInput({ video, send, controls });
-setupLatencyTest({ video, send, controls, hooks });
+if (params.get('noinput') !== '1') setupInput({ video, send: sendInput, controls });
+setupLatencyTest({ video, send: sendInput, controls, hooks });
 connect();
 
 function summarize(values) {

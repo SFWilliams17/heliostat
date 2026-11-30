@@ -275,6 +275,11 @@ class Session:
             with self.lock:
                 self.flow.on_ack(frame_id)
 
+    def on_datagram_done(self, frame_id):
+        if self.flow:
+            with self.lock:
+                self.flow.on_done(frame_id)
+
     def on_datagram_lost(self, frame_id):
         """The page gave up on a frame it could not rebuild: it needs a key frame to carry on."""
         with self.lock:
@@ -377,6 +382,11 @@ class Session:
             with self.lock:
                 stats["flow"] = self.flow.stats()
         stats["transport"] = "datagram" if self.dt else "websocket"
+        if self.dt:
+            try:
+                stats["datagrams"] = self.dt.stats()
+            except Exception as error:  # a reading of aioquic internals; never let it break the report
+                stats["datagrams"] = {"error": str(error)}
         stats["lostFrames"] = self.lost_frames
         for stage, samples in stages.items():
             samples.sort()
