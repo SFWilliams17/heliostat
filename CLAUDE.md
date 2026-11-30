@@ -156,6 +156,18 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   certificate from inside it.
 - Copies of the service, timer and scripts are in `trial/deploy/`.
 
+### Testing bad connections
+
+- `trial/netem.sh <profile>` (as root in container 480) shapes outgoing traffic on eth0: `wifi`, `cable`, `mobile`,
+  `bad`, `burst`, `slow`, `tight`, `spike`, `off`. It needs `sch_netem` loaded on proxmini (`ssh proxmini modprobe
+  sch_netem`; the owner allowed this for tests on 30 Nov 2026; unload with `modprobe -r sch_netem` after). Shaping
+  slows everything to and from 480, SSH included, so tell any other session using 480 first.
+- `tools/net-profiles.sh` runs profiles with flow control off and on against a test sender on 8084 (a transient user
+  unit `heliostat-test`, so SSH returns at once), each scored by `tools/net-test.mjs` in a test Chrome with a session
+  cookie. `tools/net-watch.mjs` prints the page's link figures every 2 s, for watching drops and reconnects.
+- Starting a background process over `ssh ... bash -s <<EOF` hangs SSH even with output redirected; use
+  `systemd-run --user` instead.
+
 ## Things learned the hard way
 
 - PipeWire's session manager links a client to a node by the node's serial number, not the id that GNOME or the

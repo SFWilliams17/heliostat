@@ -91,6 +91,60 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 15: unreliable connections, flow control off and on (tailnet, proxmini, Hyprland), 30 Nov 2026
+
+The sender now has flow control (`trial/flow_control.py`): the page acknowledges every frame, and the sender lowers
+the encoder bitrate when acknowledgements slow down, raises it again when they recover, and skips frames until a
+fresh key frame when the backlog passes a limit. `--no-adapt` turns it off, which is the behaviour before this change.
+The page also reconnects by itself and keeps its sign-in across a sender restart.
+
+Setup: a test sender on 127.0.0.1:8084 in container 480, GPU encoder, at most 8 Mbit/s, Hyprland at 120 Hz. A test
+Chrome on the Windows PC (60 Hz screen), over the tailnet. The container's outgoing traffic (video, inside Tailscale's
+tunnel) was shaped with `trial/netem.sh` (the host's `sch_netem` module, loaded for these runs and unloaded after).
+One run per row (`tools/net-profiles.sh`, `tools/net-test.mjs`): 6 s warm-up, 20 s of samples, then 20 input moves.
+
+Profiles (one-way, added to the real network): wifi 4 ms ± 3, 0.2% loss · mobile 35 ms ± 12, 1% loss · bad 60 ms ± 25,
+3% loss · burst 15 ms, about 1% loss in bursts · slow 15 ms, capped at 4 Mbit/s · tight 15 ms, capped at 1.5 Mbit/s.
+
+| Profile | Flow control | Frame rate | Gaps over 250 ms | Longest gap | Move to on screen, median (p95) | Moves lost | Disconnects |
+|---|---|---|---|---|---|---|---|
+| lan | off | 58 fps | 0 | 30 ms | 19 ms (26) | 0 | 0 |
+| lan | on | 58 fps | 0 | 26 ms | 21 ms (28) | 0 | 0 |
+| wifi | off | 57 fps | 0 | 229 ms | 38 ms (232) | 0 | 0 |
+| wifi | on | 57 fps | 0 | 211 ms | 24 ms (134) | 0 | 0 |
+| mobile | off | 12 fps | 6 | 376 ms | 72 ms (270) | 0 | 0 |
+| mobile | on | 54 fps | 0 | 230 ms | 63 ms (79) | 0 | 0 |
+| bad | off | 7 fps | 21 | 497 ms | 132 ms (247) | 0 | 0 |
+| bad | on | 45 fps | 10 | 637 ms | 133 ms (654) | 0 | 0 |
+| burst | off | 58 fps | 2 | 267 ms | 41 ms (260) | 0 | 0 |
+| burst | on | 56 fps | 1 | 250 ms | 36 ms (60) | 0 | 0 |
+| slow | off | 54 fps | 0 | 53 ms | 66 ms (687) | 5 | 0 |
+| slow | on | 56 fps | 0 | 52 ms | 37 ms (76) | 0 | 0 |
+| tight | off | 42 fps | 5 | 344 ms | 446 ms (795) | 12 | 2 |
+| tight | on | 54 fps | 0 | 134 ms | 44 ms (338) | 0 | 0 |
+
+"Move to on screen" here is measured in a fresh test Chrome, which runs about 15 ms slower than the everyday one (Runs
+10 to 12), so compare rows with each other rather than with earlier runs. "Moves lost" are input-test moves whose
+cursor never appeared within 1 s. Each row is one run, so single numbers can be noisy.
+
+What it shows:
+
+- On a link that cannot carry the stream (slow, tight), flow control stops the delay from piling up: with it off,
+  moves took 0.7 to 0.8 s to show and some were lost, and at 1.5 Mbit/s the connection dropped twice. With it on,
+  the median stayed near 40 ms.
+- On a lossy, jittery link (mobile), flow control keeps the frame rate (54 against 12 fps) and the slowest moves
+  (79 against 270 ms).
+- On the bad profile (3% loss and 60 ± 25 ms), it helps but does not fix it: 45 fps with 10 freezes, and the slowest
+  moves still near 0.65 s. Allowing the bitrate down to 200 kbit/s instead of 500 made it worse (36 fps, 17 freezes,
+  p95 937 ms), so 500 stays the floor. This is the limit of sending video over TCP: a lost packet holds up everything
+  behind it until it is sent again. Datagrams with error correction (roadmap item 5) are the fix.
+- Caveat: netem's jitter reorders packets, and TCP treats reordering like loss. Real networks reorder less, so the
+  mobile and bad rows are probably harsher than a real phone link with the same delay and loss.
+
+Reconnects (same setup, no shaping, `tools/net-watch.mjs`): cutting the live connection on the host froze the picture
+for 580 ms before the page was streaming again; restarting the sender froze it for about 8 s (the service takes that
+long to start) and needed no new sign-in.
+
 ## Run 14: the viewer's screen at 144 Hz (tailnet, proxmini, Hyprland), 30 Nov 2026
 
 Host as left by Run 13: Hyprland's output at 120 Hz, the GPU encoder, the tailnet service, with flow control on

@@ -12,6 +12,9 @@ against about 3 ms in Selkies. That puts host speed near the top.
 - WebCodecs decode in Chrome, frames over a WebSocket (29 Nov 2026). Before and after in `docs/baseline.md`. The
   WebSocket is TCP, so a lost packet holds up the frames behind it; item 5 replaces it for internet use.
 
+- Coping with unreliable connections, first part (30 Nov 2026): flow control from per-frame acknowledgements
+  (bitrate and frame skipping), automatic reconnect, sign-ins that survive a restart, a heartbeat for vanished
+  viewers. Before and after on six network profiles in `docs/baseline.md`, Run 15.
 - HTTPS and a password sign-in (30 Nov 2026). Self-signed certificate by default; a real one can be supplied.
   No measurable delay added (`docs/baseline.md`, Run 11). Reached from anywhere over the owner's tailnet with a
   Let's Encrypt certificate from Tailscale (Run 12).
@@ -96,10 +99,14 @@ WebCodecs decode is done (see Done). What remains is the transport: replace the 
 or a WebRTC data channel set to unreliable), with our own error correction, so a lost packet over the internet does
 not hold up later frames.
 
-- Payoff: high on a real internet link with loss. None on the test link, which has no loss.
+- Payoff: high on a real internet link with loss. Run 15 shows where: with flow control, TCP copes with slow and
+  mildly lossy links, but at 3% loss with jitter it still froze 10 times in 20 s and the slowest moves took 0.65 s.
 - Effort: large. A datagram transport on the host, and receive and repair code in the browser.
 - Files: `host/transport/` (new), `trial/sender_ws.py`, `trial/webcodecs.html`.
-- Needs first: a way to add delay, jitter and loss to the test link, so the gain can be measured.
+- Test tools are ready: `trial/netem.sh` shapes the container's network (needs the host's `sch_netem` module, which
+  the owner allowed loading for tests), `tools/net-profiles.sh` and `tools/net-test.mjs` run and score profiles.
+- Constraint: the container's Tailscale runs in userspace mode, which may not pass inbound UDP; a tun device for
+  container 480 would be a Proxmox config change to ask the owner about.
 
 ## 6. Encode only on change, and build to lossless
 
