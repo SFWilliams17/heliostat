@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Heliostat trial sender, WebCodecs version: GNOME screen -> GStreamer -> H.264 frames over a WebSocket.
+"""Heliostat trial sender, WebCodecs version: Wayland screen -> GStreamer -> H.264 or HEVC frames to Chrome.
 
 The browser decodes the frames itself with WebCodecs, which skips WebRTC's jitter buffer and render queue.
 One viewer at a time. Serves the test page and the WebSocket on one port.
@@ -10,8 +10,11 @@ Wire format, one binary WebSocket message per encoded frame (little-endian):
     u16 reserved
     u32 frame id
     f64 timestamp   microseconds, increasing
-    ... H.264 access unit, Annex B
+    ... H.264 or HEVC access unit, Annex B
 Text messages carry JSON: host timings from the sender, key frame requests from the page.
+
+Codec: the page lists what it can decode in the WebSocket URL (`/ws?codecs=hevc,h264`). With `--codec hevc` a page
+that lists hevc gets HEVC; any other page gets H.264. The page reads which one from the stream itself.
 """
 import argparse
 import asyncio
@@ -58,7 +61,7 @@ PIPELINE = (
     "pipewiresrc name=src {source} do-timestamp=true keepalive-time=1000 "
     "! {convert} name=conv ! {caps} "
     "! {encoder} name=enc "
-    "! video/x-h264,profile={profile},stream-format=byte-stream,alignment=au "
+    "! {encoded_caps} "
     "! appsink name=sink emit-signals=true sync=false max-buffers=2 drop=false"
 )
 
@@ -68,8 +71,13 @@ PIPELINE = (
 # needs one).
 ENCODERS = {
     "x264": "x264enc tune=zerolatency speed-preset={preset} bitrate={bitrate} key-int-max=3600 {extra}",
-    "va": "vah264enc rate-control=cbr bitrate={bitrate} key-int-max=1024 b-frames=0 ref-frames=1 target-usage=7 {extra}",
+    "va": "{va} rate-control=cbr bitrate={bitrate} key-int-max=1024 b-frames=0 ref-frames=1 target-usage=7 {extra}",
 }
+# HEVC needs the GPU encoder; it matches H.264 at half the bitrate or less and encodes faster (docs/baseline.md,
+# Run 22). Viewers whose Chrome cannot decode it get H.264.
+VA_ELEMENTS = {"h264": "vah264enc", "hevc": "vah265enc"}
+ENCODED_CAPS = {"h264": "video/x-h264,profile={profile},stream-format=byte-stream,alignment=au",
+                "hevc": "video/x-h265,profile=main,stream-format=byte-stream,alignment=au"}
 CONVERTERS = {"x264": "videoconvert n-threads=4", "va": "vapostproc"}
 CAPS = {"va": "video/x-raw(memory:VAMemory),format=NV12"}
 
@@ -77,8 +85,9 @@ CAPS = {"va": "video/x-raw(memory:VAMemory),format=NV12"}
 class Session:
     """One viewer: a capture, a pipeline and a WebSocket."""
 
-    def __init__(self, ws, loop, args, datagrams=None):
+    def __init__(self, ws, loop, args, datagrams=None, viewer_codecs=()):
         self.ws = ws
+        self.codec = "hevc" if args.codec == "hevc" and "hevc" in viewer_codecs else "h264"
         # Datagram path (datagram_transport.py): when the page opens a WebTransport session with the token this
         # session gives it, frames go out as datagrams with error correction instead of over the WebSocket.
         self.datagram_server = datagrams
@@ -122,11 +131,12 @@ class Session:
             node, connector = self.capture.start()
             print(f"capturing {connector} from PipeWire node {node}", flush=True)
             source = f"target-object={node_serial(node)}"
-        encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=args.bitrate, extra=args.x264)
+        encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=args.bitrate, extra=args.x264,
+                                                va=VA_ELEMENTS[self.codec])
         convert = args.convert or CONVERTERS[args.encoder]
         caps = args.caps or (f"video/x-raw,format={args.format}" if args.encoder == "x264" else CAPS[args.encoder])
         description = PIPELINE.format(source=source, convert=convert, caps=caps, encoder=encoder,
-                                      profile=args.profile)
+                                      encoded_caps=ENCODED_CAPS[self.codec].format(profile=args.profile))
         print("pipeline:", description, flush=True)
         self.pipe = Gst.parse_launch(description)
         self.sink = self.pipe.get_by_name("sink")
@@ -461,7 +471,8 @@ async def websocket(request):
         import socket
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     datagrams = request.app.get("datagrams")
-    session = Session(ws, asyncio.get_running_loop(), request.app["args"], datagrams)
+    viewer_codecs = request.query.get("codecs", "h264").split(",")
+    session = Session(ws, asyncio.get_running_loop(), request.app["args"], datagrams, viewer_codecs)
     try:
         session.start()
         if datagrams is not None:
@@ -534,9 +545,13 @@ def main():
                              "default depends on the encoder")
     parser.add_argument("--format", default="I420", help="raw format handed to x264")
     parser.add_argument("--caps", default="", help="raw caps between converter and encoder; overrides --format")
+    parser.add_argument("--codec", choices=["h264", "hevc"], default="h264",
+                        help="hevc (needs --encoder va): HEVC for viewers whose Chrome decodes it, H.264 for the rest")
     parser.add_argument("--profile", default="constrained-baseline", help="H.264 profile to ask the encoder for")
     parser.add_argument("--x264", default="", help="extra encoder properties, for example 'threads=4'")
     args = parser.parse_args()
+    if args.codec == "hevc" and args.encoder != "va":
+        parser.error("--codec hevc needs --encoder va")
     config_dir = pathlib.Path(args.config_dir)
     if args.set_password:
         web_auth.set_password(config_dir)

@@ -168,6 +168,11 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   and the portal's cap run at 120 Hz (`hyprland-rn.conf` monitor lines, `max_fps` in `xdph.conf`). The 60 Hz and x264
   versions are kept beside them as `.60hz` and `.x264`. Listening on 127.0.0.1 keeps it off the LAN; Tailscale still
   reaches it.
+- Since 30 Nov 2026 (owner's choice after Run 22) it sends HEVC (`--codec hevc`) to any Chrome that can decode it and
+  H.264 to the rest; `?codec=h264` on the page asks for H.264. The H.264-only versions of the unit, `sender_ws.py` and
+  `webcodecs.html` are kept beside them as `.h264`.
+- The sender reads its sessions file only at start, so a session made from outside (for a test Chrome) needs a
+  restart before it works. Use a separate `--config-dir` (`~dev/.config/heliostat-test`) for test senders instead.
 - The certificate is Let's Encrypt via `tailscale cert`, in `~dev/.config/heliostat/tls/tailnet.{crt,key}`.
   `heliostat-cert.timer` renews it daily if needed and restarts the sender when it changes. `dev` is Tailscale's
   operator, which allows that without root.
@@ -223,6 +228,9 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 - `vaav1enc` on the 780M encodes 1920x1080 as 1920x1082 and Chrome shows the two extra lines; `vaav1dec` refuses
   caps that pin the height to 1080.
 - The VA encoders shift timestamps by 1000 hours, like `x264enc`.
+- A test Chrome on this PC that other windows cover goes `document.visibilityState === 'hidden'`: the decoder keeps
+  outputting every frame, but the video element drops them and the page's frame counts read 0. Before blaming the
+  stream, check visibility and `video.getVideoPlaybackQuality()`.
 - In a bash script, `wait` with no arguments also waits for a background server it started. Wait on a PID.
 - Unpatched Hyprland cannot run with only a GPU render device. Its backend library (aquamarine, 0.11.0 to 0.16.0
   and main) builds its buffer allocator from a display device (`/dev/dri/card*`) or a parent compositor; its headless

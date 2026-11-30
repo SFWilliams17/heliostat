@@ -90,17 +90,46 @@ const decoder = new VideoDecoder({
 });
 
 // The codec string comes from the stream's own sequence parameter set (profile, constraints, level), read from
-// the first key frame, so any encoder's H.264 profile decodes. Annex B input, so no description.
+// the first key frame, so any H.264 profile or HEVC stream decodes. Annex B input, so no description.
 let codec = null;
+const hex = (b) => b.toString(16).padStart(2, '0');
 function codecFromKeyFrame(bytes) {
   for (let i = 0; i + 4 < bytes.length; i++) {
-    if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1 && (bytes[i + 3] & 0x1f) === 7) {
-      const hex = (b) => b.toString(16).padStart(2, '0');
-      return `avc1.${hex(bytes[i + 4])}${hex(bytes[i + 5])}${hex(bytes[i + 6])}`;
-    }
+    if (bytes[i] !== 0 || bytes[i + 1] !== 0 || bytes[i + 2] !== 1) continue;
+    const nal = bytes[i + 3];
+    if ((nal & 0x9f) === 7) return `avc1.${hex(bytes[i + 4])}${hex(bytes[i + 5])}${hex(bytes[i + 6])}`;
+    if (nal === 0x42 && bytes[i + 4] === 0x01) return hevcCodec(bytes.subarray(i + 5));
   }
   return null;
 }
+// HEVC: the profile, tier and level at the start of the sequence parameter set, as Chrome's hvc1 string wants
+// (ISO/IEC 14496-15 annex E): hvc1.<profile>.<compatibility flags reversed>.<tier><level>.<constraint bytes>.
+function hevcCodec(sps) {
+  const b = [];
+  for (let i = 0, zeros = 0; i < sps.length && b.length < 13; i++) {
+    if (zeros >= 2 && sps[i] === 3) { zeros = 0; continue; }   // emulation prevention byte
+    zeros = sps[i] === 0 ? zeros + 1 : 0;
+    b.push(sps[i]);
+  }
+  if (b.length < 13) return null;
+  const space = ['', 'A', 'B', 'C'][b[1] >> 6];
+  const tier = (b[1] & 0x20) ? 'H' : 'L';
+  let compat = ((b[2] << 24) | (b[3] << 16) | (b[4] << 8) | b[5]) >>> 0;
+  let reversed = 0;
+  for (let k = 0; k < 32; k++) { reversed = ((reversed << 1) | (compat & 1)) >>> 0; compat >>>= 1; }
+  const constraints = b.slice(6, 12);
+  while (constraints.length && constraints[constraints.length - 1] === 0) constraints.pop();
+  return ['hvc1', space + (b[1] & 0x1f), reversed.toString(16).toUpperCase(), tier + b[12],
+    ...constraints.map((c) => c.toString(16).toUpperCase())].join('.');
+}
+// What this Chrome can decode, sent to the host when connecting so it can choose. Chrome decodes HEVC only with a
+// hardware decoder; without one the host sends H.264. ?codec=h264 asks for H.264 even where HEVC would work.
+let viewerCodecs = 'h264';
+const codecsChecked = new URLSearchParams(location.search).get('codec') === 'h264' ? Promise.resolve()
+  : VideoDecoder.isConfigSupported({ codec: 'hvc1.1.6.L150.B0' })
+  .then((r) => { if (r.supported) viewerCodecs = 'hevc,h264'; })
+  .catch(() => {})
+  .then(() => { window.heliostat.viewerCodecs = viewerCodecs; });
 function configure() {
   if (codec) decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' });
 }
@@ -113,7 +142,7 @@ let lastMessageAt = 0;
 let retry = 0;
 let reconnectTimer = null;
 function connect() {
-  const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+  const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?codecs=${viewerCodecs}`);
   sock.binaryType = 'arraybuffer';
   ws = sock;
   sock.onopen = () => {
@@ -241,7 +270,7 @@ const params = new URLSearchParams(location.search);
 // ?noinput=1 leaves input off, to compare display timing with and without it.
 if (params.get('noinput') !== '1') setupInput({ video, send: sendInput, controls });
 setupLatencyTest({ video, send: sendInput, controls, hooks });
-connect();
+codecsChecked.then(connect);
 
 function summarize(values) {
   values = values.filter((v) => Number.isFinite(v));

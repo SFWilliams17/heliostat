@@ -169,6 +169,13 @@ What it means:
 Not covered: natural video (film, games), other GPUs and drivers, and how the codecs behave under the flow
 control's bitrate changes.
 
+Afterwards (owner's choice): the live sender sends HEVC to viewers whose Chrome decodes it (`--codec hevc`; the page
+asks `isConfigSupported` and lists what it can decode when connecting) and H.264 to the rest. Checked through the
+tailnet with a test Chrome on this PC: the page picks `hvc1.1.6.L150.90`, the decoder returns every frame (685 of
+685 over 12 s, datagrams, no errors) at 0.4 ms each, and capture to sent on the host falls from about 7.4 ms with
+H.264 to 5.3 ms with HEVC (same 16 Mbit/s setting, still static desktop). With `?codec=h264` the same sender sends
+H.264.
+
 ## Run 21: desktop sound (tailnet, proxmini, Hyprland), 30 Nov 2026
 
 The sender now sends the desktop's sound (`trial/audio_stream.py`): the monitor of the default output through
