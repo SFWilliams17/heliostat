@@ -9,7 +9,8 @@ receives, and this module uses those acknowledgements to see the queue and act o
 - Backlog: the age of the oldest frame not yet acknowledged.
 
 Two actions:
-- Rate: lower the encoder's bitrate quickly when the queue grows, raise it slowly when the queue is empty.
+- Rate: lower the bitrate quickly when the queue grows, raise it slowly when the queue is empty. With a VA encoder
+  the sender meets the target by leaving frames out (frame_gate.py) rather than by changing the encoder's bitrate.
 - Skipping: when the backlog passes a limit, stop sending changes (delta frames) and send a fresh key frame once
   the backlog has cleared, so the viewer jumps to the present instead of replaying the past.
 """

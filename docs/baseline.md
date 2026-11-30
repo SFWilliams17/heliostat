@@ -91,6 +91,62 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Run 25: flow control without restarting the encoder (tailnet, proxmini, Hyprland), 30 Nov 2026
+
+Same setup as Run 24 (Big Buck Bunny full screen in Firefox on 480, test sender on 8084, test Chrome on this PC).
+The test sender wrote every encoded frame's size to a file and, for the flow control runs, set flow control's target
+on a timetable; flow control's own ramp back up then ran as usual.
+
+Why a bitrate change starves the picture. In GStreamer 1.26.2 a VA encoder sends its rate control settings only at
+the start of a sequence, so a new bitrate starts a new sequence: a key frame, and the encoder's rate control starting
+over. On a test pattern every change brought a key frame. On real video:
+
+| At 16 Mbit/s | Key frame | Sent in the next 1.5 s, share of the budget |
+|---|---|---|
+| A key frame asked for (no bitrate change) | 375 KB | one quarter-second dip, then normal |
+| A bitrate change | 104 KB | 0.50, 0.80, 0.54 (three changes) |
+
+The encoder's buffer size and a QP cap do not help. Eight changes between 16 and 12.8 Mbit/s, 4 s apart, share of
+the budget in the 1.5 s after each: default 0.60, `cpb-size=1000` 0.61, `cpb-size=48000` 0.52, `max-qp=38` 0.60.
+
+Leaving frames out before the encoder lowers what it sends at once, with no restart: passing half the frames sent
+0.95 to 1.1 of the budget from the first half-second. Two things showed up that a fixed share of frames gets wrong:
+- When fewer frames are encoded, the capture delivers more: about 80 fps with every frame encoded, 110 to 118 with
+  half left out. So Run 24's reading that Firefox could not paint it at 120 is doubtful: something on the host
+  side holds full-screen video to about 80 fps when every frame is encoded.
+- Each frame costs more when there are fewer: 1.2 to 1.9 times its budget at 25 to 40 fps.
+
+`frame_gate.py` therefore measures what an encoded frame has really cost lately and lets through target / that cost
+frames a second. The encoder's bitrate (its level) changes only for a big, lasting cut that is not recovering: the
+target under 0.4 of the level for 4 s or under 0.2 for 1 s, and not rising. It then goes to twice the target, and
+back to the full bitrate when the target passes it. The rate trim learns nothing in a window where frames were left
+out. A frame 100 ms or more after the last one always goes, and while frames are being left out the capture repeats
+the screen every 200 ms instead of every second, so the last frame of a burst is never stale for long.
+
+Two slow spells like a loss makes (16 to 11.2 to 7.8 Mbit/s, and later down to 3.8), each followed by flow
+control's ramp back up, about 31 s from the first cut. Each run is a different stretch of the film:
+
+| | Sent / target, median | Seconds below 0.6 of target | Encoder restarts: flow control, trim |
+|---|---|---|---|
+| Changing the encoder's bitrate (before), run 1 | 0.77 | 8.5 | 28, 1 |
+| Changing the encoder's bitrate (before), run 2 | 0.79 | 10.0 | 33, 1 |
+| Gate passing a fixed share of frames | 0.90 | 4.5 | 2, 3 |
+| Gate passing a fixed number of frames a second | 0.89 | 3.5 | 2, 8 |
+| Gate on measured frame cost (deployed) | 1.00 | 0.5 | 0, 2 |
+
+In the deployed version every half-second of both cuts and ramps was within 10 percent of the target but two, at
+22 to 88 fps: one at 1.13, and one at 0.14 that was a cheap scene at 102 fps, not starvation.
+
+A held deep cut to 2.5 Mbit/s: after 1 s the level went from 16 to 5 Mbit/s, and 2.5 was then held to within
+4 percent every second at about 40 fps. Back to 16 Mbit/s was one change, with no starved second.
+
+A still screen while frames are being left out: the longest gap between frames went from 1.0 s to 0.21 s, and the
+repeats cost 63 bytes each, about 2.5 kbit/s.
+
+Not tested here: real congestion, with flow control's whole loop. The target was set by hand and the link was
+clear. Hyprland crashed twice when a test viewer disconnected (Run 16's crash); one run measured the terminal clock
+and was rerun.
+
 ## Run 24: YouTube on the remote desktop (tailnet, proxmini, Hyprland), 30 Nov 2026
 
 Real video through the whole path: Firefox ESR on 480's Hyprland desktop playing YouTube (Big Buck Bunny 60 fps
@@ -106,7 +162,7 @@ second measured:
 | Picture | Frames/s | Sent at `--bitrate 16000` |
 |---|---|---|
 | Big Buck Bunny in the YouTube page (window) | 120 | 16.0 Mbit/s |
-| Big Buck Bunny full screen (Firefox cannot paint it at 120) | 75 to 117 | 9.6 to 15.5, average 11.9 |
+| Big Buck Bunny full screen (not 120: the host side holds it back, Run 25) | 75 to 117 | 9.6 to 15.5, average 11.9 |
 | Tears of Steel full screen | 98 to 118 | 12.5 to 15.7 |
 | The foot terminal's millisecond clock | 57 | 7.7 |
 

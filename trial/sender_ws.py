@@ -37,6 +37,7 @@ from mutter_capture import MutterCapture, node_serial  # noqa: E402
 from portal_capture import STREAM_PROPERTIES, PortalCapture  # noqa: E402
 import web_auth  # noqa: E402
 from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
+from frame_gate import KEEPALIVE_GATED_MS, KEEPALIVE_MS, FrameGate  # noqa: E402
 from rate_trim import WINDOW_SECONDS, RateTrim  # noqa: E402
 
 try:
@@ -60,7 +61,7 @@ FLAG_KEY = 1
 MAX_PENDING_SENDS = 4
 
 PIPELINE = (
-    "pipewiresrc name=src {source} do-timestamp=true keepalive-time=1000 "
+    "pipewiresrc name=src {source} do-timestamp=true keepalive-time={keepalive} "
     "! {convert} name=conv ! {caps} "
     "! {encoder} name=enc "
     "! {encoded_caps} "
@@ -123,6 +124,14 @@ class Session:
         # encoder's caps, so it is made when the first frame comes out.
         self.target_kbps = args.bitrate
         self.given_kbps = args.bitrate
+        # With a VA encoder, flow control lowers the output by leaving frames out before the encoder, and changes
+        # the encoder's bitrate (its level) only for a big, lasting move: every change starves the picture for
+        # about 1.5 s (frame_gate.py).
+        self.gate = (FrameGate(args.bitrate, args.min_bitrate)
+                     if self.flow and args.encoder == "va" and args.frame_gate else None)
+        self.level_kbps = args.bitrate
+        self.keepalive_ms = KEEPALIVE_MS
+        self.gate_dropped_seen = {"report": 0, "trim": 0}
         self.trim_wanted = args.encoder == "va" and args.bitrate_correction
         self.trim = None
         self.trim_timer = None
@@ -147,7 +156,8 @@ class Session:
                                                 va=VA_ELEMENTS[self.codec])
         convert = args.convert or CONVERTERS[args.encoder]
         caps = args.caps or (f"video/x-raw,format={args.format}" if args.encoder == "x264" else CAPS[args.encoder])
-        description = PIPELINE.format(source=source, convert=convert, caps=caps, encoder=encoder,
+        description = PIPELINE.format(source=source, keepalive=KEEPALIVE_MS, convert=convert, caps=caps,
+                                      encoder=encoder,
                                       encoded_caps=ENCODED_CAPS[self.codec].format(profile=args.profile))
         print("pipeline:", description, flush=True)
         self.pipe = Gst.parse_launch(description)
@@ -158,6 +168,8 @@ class Session:
         for element, pad, stage in (("conv", "sink", "toConvert"), ("conv", "src", "converted"),
                                     ("enc", "src", "encoded")):
             self.pipe.get_by_name(element).get_static_pad(pad).add_probe(both, self.stage_probe, stage)
+        if self.trim_wanted or self.gate:
+            self.pipe.get_by_name("conv").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.on_offered)
         self.pipe.get_bus().add_signal_watch()
         self.pipe.get_bus().connect("message::error", self.on_error)
         self.pipe.set_state(Gst.State.PLAYING)
@@ -289,6 +301,8 @@ class Session:
                 self.make_trim()
             if self.trim:
                 self.trim.on_frame(buffer.get_size(), self.given_kbps)
+            if self.gate:
+                self.gate.on_encoded(buffer.get_size(), key)
 
         # TCP delivers everything in order, so a slow link builds a queue. When it does, skip frames until the
         # next key frame rather than let delay pile up. With --adapt the page's acknowledgements show the queue;
@@ -399,31 +413,65 @@ class Session:
             self.trim_wanted = False
             print(f"bitrate: the encoder's caps give no frame rate, no bitrate correction: {text}", flush=True)
 
+    def on_offered(self, _pad, _info):
+        """Every converted frame, before the encoder: count it for the trim, and let the frame gate leave it out."""
+        with self.lock:
+            if self.trim:
+                self.trim.on_offered()
+            if self.gate and not self.gate.offer(time.monotonic()):
+                return Gst.PadProbeReturn.DROP
+        return Gst.PadProbeReturn.OK
+
     def set_encoder_bitrate(self):
-        """Give the encoder the corrected figure for the current target. Called with the lock held."""
-        self.given_kbps = self.encoder_kbps(self.target_kbps)
+        """Give the encoder the corrected figure for its level. Called with the lock held."""
+        self.given_kbps = self.encoder_kbps(self.level_kbps)
         if self.pipe:
             self.pipe.get_by_name("enc").set_property("bitrate", self.given_kbps)
 
     def adapt(self):
         """Every quarter second: let flow control pick the bitrate."""
+        level = None
         with self.lock:
             new = self.flow.tick() if self.flow else None
             if new:
                 self.target_kbps = new
+            if self.gate:
+                level = self.gate.update(self.target_kbps, time.monotonic())
+                if level:
+                    self.level_kbps = level
+                    self.set_encoder_bitrate()
+                keepalive = KEEPALIVE_GATED_MS if self.gate.gating else KEEPALIVE_MS
+            elif new:
+                self.level_kbps = new
                 self.set_encoder_bitrate()
+        if self.gate:
+            # While frames are left out, the last frame of a burst may be one of them: repeat the screen sooner.
+            if keepalive != self.keepalive_ms and self.pipe:
+                self.keepalive_ms = keepalive
+                self.pipe.get_by_name("src").set_property("keepalive-time", keepalive)
+            if level and self.args.log_bitrate:
+                print(f"bitrate: encoder level {level} kbit/s for a target of {self.target_kbps}", flush=True)
         return True
 
     def trim_rate(self):
         """Every two seconds: correct the figure the VA encoder is given so it sends what was asked."""
         with self.lock:
-            scale = self.trim.tick() if self.trim else None
+            gated = self.gate_dropped_since("trim") > 0
+            scale = self.trim.tick(hold=gated) if self.trim else None
             if scale:
                 self.set_encoder_bitrate()
-                given, target = self.given_kbps, self.target_kbps
+                given, level = self.given_kbps, self.level_kbps
         if scale and self.args.log_bitrate:
-            print(f"bitrate: encoder given {given} kbit/s to send {target} (x{scale:.2f})", flush=True)
+            print(f"bitrate: encoder given {given} kbit/s to send {level} (x{scale:.2f})", flush=True)
         return True
+
+    def gate_dropped_since(self, reader):
+        """Frames the gate left out since this reader last asked. Called with the lock held."""
+        if not self.gate:
+            return 0
+        count = self.gate.dropped - self.gate_dropped_seen[reader]
+        self.gate_dropped_seen[reader] = self.gate.dropped
+        return count
 
     def on_sent(self, _future):
         with self.lock:
@@ -508,6 +556,11 @@ class Session:
         if self.flow:
             with self.lock:
                 stats["flow"] = self.flow.stats()
+        if self.gate:
+            with self.lock:
+                stats["encoderLevelKbps"] = self.level_kbps
+                stats["gateFps"] = round(self.gate.rate, 1) if self.gate.gating and self.gate.rate else None
+                stats["gated"] = self.gate_dropped_since("report")
         if self.trim:
             stats["encoderScale"] = round(self.trim.scale, 2)
             stats["encoderPace"] = round(self.trim.pace, 2)
@@ -593,6 +646,9 @@ def main():
     parser.add_argument("--min-bitrate", type=int, default=500, help="kbit/s; the least flow control will go to")
     parser.add_argument("--bitrate-correction", action=argparse.BooleanOptionalAction, default=True,
                         help="measure what a VA encoder really sends and correct the figure it is given (rate_trim.py)")
+    parser.add_argument("--frame-gate", action=argparse.BooleanOptionalAction, default=True,
+                        help="with a VA encoder, lower the output by leaving frames out rather than by changing the "
+                             "encoder's bitrate, which starves the picture for about 1.5 s (frame_gate.py)")
     parser.add_argument("--log-bitrate", action="store_true", help="print every change of the encoder's figure")
     parser.add_argument("--datagrams", action=argparse.BooleanOptionalAction, default=True,
                         help="offer video over WebTransport datagrams with error correction (needs HTTPS and aioquic)")

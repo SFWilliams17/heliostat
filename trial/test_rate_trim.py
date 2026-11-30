@@ -104,6 +104,29 @@ class RateTrimTest(unittest.TestCase):
         trim.tick()
         self.assertEqual(trim.picture, 1.0)
 
+    def test_frames_left_out_before_the_encoder_do_not_raise_the_figure(self):
+        trim, enc = RateTrim(NOMINAL), Encoder()
+        for _ in range(4):  # 120 fps captured, half left out by the frame gate
+            for i in range(int(NOMINAL * WINDOW_SECONDS)):
+                trim.on_offered()
+                if i % 2 == 0:
+                    trim.on_frame(enc.kbps * 125 / NOMINAL, enc.kbps)
+            trim.tick()
+        self.assertEqual(trim.pace, 1.0)
+        self.assertEqual(trim.scale, 1.0)
+
+    def test_nothing_changes_while_the_gate_leaves_frames_out(self):
+        trim, enc = RateTrim(NOMINAL), Encoder()
+        run(trim, enc, 16000, [80] * 4)
+        for _ in range(4):  # the gate passes 40 of the 116 frames captured a second, each costing double
+            for i in range(int(116 * WINDOW_SECONDS)):
+                trim.on_offered()
+                if i % 3 == 0:
+                    trim.on_frame(enc.kbps * 125 / NOMINAL * 2, enc.kbps)
+            self.assertIsNone(trim.tick(hold=True))
+        self.assertAlmostEqual(trim.pace, 1.5)
+        self.assertEqual(trim.picture, 1.0)
+
     def test_picture_stays_within_limits(self):
         trim, enc = RateTrim(NOMINAL), Encoder(8.0)
         run(trim, enc, 16000, [120] * 30)

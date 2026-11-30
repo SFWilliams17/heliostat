@@ -6,7 +6,8 @@ delivers a frame when the screen changes, so a full-screen video that the browse
 two-thirds of the target. On top of that, pictures with large flat areas get 20 to 30 percent more than the budget.
 
 RateTrim corrects both. The figure the encoder is given is target x picture x pace:
-- pace = nominal fps / the highest frame rate of the last three windows, 1 to 2. Using the highest keeps a rising
+- pace = nominal fps / the highest frame rate of the last three windows, 1 to 2. The frame rate is of frames
+  captured, before frame_gate.py leaves any out. Using the highest keeps a rising
   frame rate from carrying the output over the target before the pace catches up. Below 20 fps the screen is
   mostly still and the pace goes back to 1, so a burst of motion after a quiet spell never goes out at double.
 - picture = what each frame should cost / what the encoder really spent, learned per window. A frame's budget is
@@ -15,6 +16,9 @@ RateTrim corrects both. The figure the encoder is given is target x picture x pa
 
 Every change of the encoder's bitrate costs about a second of picture: the 780M's encoders send almost nothing
 (0.5 Mbit/s) for a second after one (Run 24). So the figure only moves when it is more than 15 percent off.
+
+While frame_gate.py is leaving frames out the trim learns nothing and changes nothing: the capture then delivers
+more frames than it would with all of them encoded, and each encoded frame costs more (Run 25).
 """
 from collections import deque
 
@@ -37,6 +41,7 @@ class RateTrim:
         self.bytes = 0
         self.budget = 0.0
         self.frames = 0
+        self.offered = 0
         self.windows = 0
 
     @property
@@ -49,12 +54,19 @@ class RateTrim:
         self.budget += given_kbps * 125 / self.nominal_fps
         self.frames += 1
 
-    def tick(self, seconds=WINDOW_SECONDS):
-        """Called every window. Returns the new scale (picture x pace), or None to keep the current one."""
-        fps = self.frames / seconds
+    def on_offered(self):
+        """Every captured frame, before any is left out. Without these calls the encoded frames give the frame rate."""
+        self.offered += 1
+
+    def tick(self, seconds=WINDOW_SECONDS, hold=False):
+        """Called every window. Returns the new scale (picture x pace), or None to keep the current one. With hold
+        (frames were left out in this window), the window is thrown away."""
+        fps = (self.offered or self.frames) / seconds
         spent = self.bytes / self.budget if self.budget else 0
-        self.bytes, self.budget, self.frames = 0, 0.0, 0
+        self.bytes, self.budget, self.frames, self.offered = 0, 0.0, 0, 0
         self.windows += 1
+        if hold:
+            return None
         if fps < MIN_FPS:
             self.fps_history.clear()
             self.pace = 1.0

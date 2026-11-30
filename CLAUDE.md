@@ -51,6 +51,7 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/webcodecs.html` | Its Chrome page: WebCodecs decode, display through a track generator, timing meter |
 | `trial/flow_control.py` | Bitrate and frame skipping from the page's per-frame acknowledgements (`test_flow_control.py`) |
 | `trial/rate_trim.py` | Keeps a VA encoder's real output at its target: corrects for the real frame rate and for pictures that overshoot (`test_rate_trim.py`) |
+| `trial/frame_gate.py` | Flow control for a VA encoder: leaves frames out before it instead of changing its bitrate, which restarts its rate control (`test_frame_gate.py`) |
 | `trial/datagram_transport.py` | Video over WebTransport datagrams: QUIC server, packets with XOR parity, the `heliostat-steady` window (`test_datagram_fec.py`) |
 | `trial/datagram.js` | The page's side: rebuilds frames from datagrams, hands them on in order, acknowledges or gives up each; sends input as datagrams |
 | `trial/audio_stream.py` | Desktop sound: capture through PipeWire's PulseAudio interface, Opus in 10 ms packets, the click player for the audio delay test (`test_audio_stream.py`) |
@@ -241,8 +242,14 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   video that Firefox paints at 80 fps went out at two-thirds (Run 24). It also sends about half for its first
   2 seconds, and pictures with large flat areas overshoot by 20 to 30 percent. Measure a bitrate over 10 s or more,
   never a 3 s clip (Run 22 did; Run 23). `rate_trim.py` corrects for all three.
-- Every change of the VA encoder's bitrate on the live path starves the picture for about a second (0.5 Mbit/s),
-  flow control's steps included (Run 24). Change it as rarely as possible.
+- Every change of the VA encoder's bitrate starts a new sequence (GStreamer sends rate control settings only at a
+  sequence start): a key frame, and the rate control starting over, sending about 0.6 of the budget for 1.5 s.
+  `cpb-size` and `max-qp` do not help (Run 25). A key frame asked for without a bitrate change costs only a
+  quarter-second. So flow control leaves frames out before the encoder (`frame_gate.py`) and changes the bitrate
+  only for a big, lasting cut.
+- With fewer frames encoded the capture delivers more (about 80 fps full-screen video with every frame encoded, 110
+  to 118 with half left out), and each frame costs more (1.2 to 1.9 times its budget at 25 to 40 fps). Something on
+  the host side, not Firefox, holds full-screen video to about 80 fps (Run 25).
 - `vaav1enc` on the 780M encodes 1920x1080 as 1920x1082 and Chrome shows the two extra lines; `vaav1dec` refuses
   caps that pin the height to 1080.
 - The VA encoders shift timestamps by 1000 hours, like `x264enc`.
