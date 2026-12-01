@@ -193,6 +193,7 @@ class OfferTest(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app["args"] = argparse.Namespace()
         app["sessions"] = set()
+        app["captures"] = sender_ws.SharedCapture(argparse.Namespace(capture_linger=600))
         app["datagrams"] = server
         app.add_routes([web.get("/ws", sender_ws.websocket)])
         client = TestClient(TestServer(app))

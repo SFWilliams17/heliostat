@@ -2,7 +2,8 @@
 """Heliostat sender: Wayland screen -> GStreamer -> H.264 or HEVC frames to Chrome.
 
 The browser decodes the frames itself with WebCodecs, which skips WebRTC's jitter buffer and render queue.
-One viewer at a time. Serves the viewer page and the WebSocket on one port.
+One viewer at a time: a viewer that connects takes over, and the one before is closed with TAKEN_OVER. Serves the
+viewer page and the WebSocket on one port.
 
 Wire format, one binary WebSocket message per encoded frame (little-endian):
     u8  kind        1 = video
@@ -68,13 +69,25 @@ KEY_FRAME_INTERVAL = 0.1
 KEY_FRAME_WAIT = 1.5
 MAX_MESSAGE_BYTES = 65536   # the page sends small JSON only; anything longer closes its socket
 KEY_MAX = 0x2ff             # highest Linux evdev key or button code
+# Close code for a viewer whose place a newer viewer took. The page shows it and does not reconnect: two tabs that
+# both reconnected would take the desktop from each other for ever.
+TAKEN_OVER = 4001
+# pipewiresrc repeats the last frame after this long without a new one. Only the repeats a viewer's keepalive asks
+# for (KEEPALIVE_MS, or KEEPALIVE_GATED_MS) go on; the rest are dropped at once. A viewer that connects to a still
+# screen gets its first frame within this long: pipewiresrc's wait for the next frame cannot be cut short, and with
+# a longer one the first frame after a reconnect came about half a second late (measured).
+KEEPALIVE_TICK_MS = 100
 
-PIPELINE = (
+# The capture (kept between viewers, see Capture) and the encoder (one per viewer, linked in behind the capture's
+# converter). The appsink is not async: it joins a pipeline that is already playing.
+CAPTURE_PIPELINE = (
     "pipewiresrc name=src {source} do-timestamp=true keepalive-time={keepalive} "
-    "! {convert} name=conv ! {caps} "
-    "! {encoder} name=enc "
+    "! {convert} name=conv ! capsfilter name=raw caps=\"{caps}\""
+)
+ENCODE_PIPELINE = (
+    "{encoder} name=enc "
     "! {encoded_caps} "
-    "! appsink name=sink emit-signals=true sync=false max-buffers=2 drop=false"
+    "! appsink name=sink emit-signals=true sync=false max-buffers=2 drop=false async=false"
 )
 
 
@@ -102,10 +115,269 @@ def _number(value, limit):
     return value
 
 
-class Session:
-    """One viewer: a capture, a pipeline and a WebSocket."""
+class Capture:
+    """The screen capture and the front of the pipeline that reads it (pipewiresrc and the converter), kept from one
+    viewer to the next.
 
-    def __init__(self, ws, loop, args, datagrams=None, viewer_codecs=()):
+    Hyprland 0.55.2 crashes in its own screen sharing code (CScreenshareFrame::copyDmabuf) when a DMA-BUF capture
+    starts soon after another ended, and a capture per WebSocket made every reconnect a chance of that. So the
+    portal session and its PipeWire stream stay up between viewers and only the encoder is per viewer: each
+    viewer's encoder (its codec, its own rate control, a key frame to start) is linked in behind the converter while
+    the viewer is connected, and taken out when it leaves. With no encoder linked, frames are dropped as they leave
+    pipewiresrc, so nothing is converted or encoded for nobody.
+    """
+
+    def __init__(self, args, loop, on_dead):
+        self.args, self.loop, self.on_dead = args, loop, on_dead
+        self.source = PortalCapture() if args.capture == "portal" else MutterCapture()
+        self.pipe = self.src = None
+        self.out = None          # the converter's caps filter's source pad, where a viewer's encoder is linked
+        self.watched = False
+        self.size = None
+        self.session = None      # the viewer whose encoder is linked; the streaming thread's probes read it
+        self.encode = None
+        self.dead = False
+        self.last_frame = None   # hash of the last frame let through: a repeat from pipewiresrc is the same buffer
+        self.repeated_at = 0.0   # when a frame was last let through (streaming thread)
+
+    def start(self):
+        args = self.args
+        try:
+            if args.capture == "portal":
+                fd, serial, self.size = self.source.start()
+                print(f"capturing through the portal: PipeWire stream {serial}, size {self.size}", flush=True)
+                source = f'fd={fd} target-object={serial} stream-properties="{STREAM_PROPERTIES}"'
+            else:
+                node, connector = self.source.start()
+                print(f"capturing {connector} from PipeWire node {node}", flush=True)
+                source = f"target-object={node_serial(node)}"
+            convert = args.convert or CONVERTERS[args.encoder]
+            caps = args.caps or (f"video/x-raw,format={args.format}" if args.encoder == "x264" else CAPS[args.encoder])
+            description = CAPTURE_PIPELINE.format(source=source, keepalive=KEEPALIVE_TICK_MS, convert=convert,
+                                                  caps=caps)
+            print("pipeline:", description, flush=True)
+            self.play(description)
+        except Exception:
+            self.stop()
+            raise
+
+    def play(self, description):
+        """Build the capture's pipeline (a source named src, a converter named conv, and a caps filter named raw)
+        and start it. With no viewer yet, its frames are dropped. stop() cleans up after a failure here."""
+        self.pipe = Gst.parse_launch(description)
+        self.src = self.pipe.get_by_name("src")
+        conv = self.pipe.get_by_name("conv")
+        self.out = self.pipe.get_by_name("raw").get_static_pad("src")
+        both = Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST
+        self.src.get_static_pad("src").add_probe(both, self.on_captured)
+        # On the converter's side: a reconfigure event that reaches pipewiresrc's pad marks it as it arrives.
+        conv.get_static_pad("sink").add_probe(Gst.PadProbeType.EVENT_UPSTREAM, self.on_upstream)
+        for pad, stage in (("sink", "toConvert"), ("src", "converted")):
+            conv.get_static_pad(pad).add_probe(both, self.on_stage, stage)
+        conv.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.on_offered)
+        self.out.add_probe(both, self.on_out)
+        bus = self.pipe.get_bus()
+        bus.add_signal_watch()
+        self.watched = True
+        bus.connect("message::error", self.on_error)
+        bus.connect("message::eos", self.on_eos)
+        if self.pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise RuntimeError("the capture pipeline did not start")
+
+    def link(self, session, encode):
+        """Put a viewer's encoder (a bin with one sink pad) behind the converter. Frames reach it from the next one
+        captured; the encoder is new, so the first frame out is a key frame."""
+        self.pipe.add(encode)
+        encode.sync_state_with_parent()
+        result = self.out.link(encode.get_static_pad("sink"))
+        if result != Gst.PadLinkReturn.OK:
+            encode.set_state(Gst.State.NULL)
+            self.pipe.remove(encode)
+            raise RuntimeError(f"the encoder does not fit the capture: {result.value_nick}")
+        self.encode = encode
+        self.repeated_at = 0.0     # the screen as it is now goes to the new viewer at once, repeat or not
+        self.session = session
+
+    def unlink(self, session):
+        """Take a viewer's encoder out (event loop thread). Frames are dropped at the source again from the next."""
+        if self.session is not session:
+            return
+        self.session = None
+        encode, self.encode = self.encode, None
+        pipe = self.pipe
+        if pipe is None or encode is None:
+            return
+        # Unlink only between frames: an IDLE probe runs when no frame is passing the pad and holds the streaming
+        # thread back until it returns. A frame that left the source before the session was cleared then meets an
+        # unlinked pad, and on_out drops it; pushed into nothing, it would stop pipewiresrc for good.
+        unlinked = threading.Event()
+        sink = encode.get_static_pad("sink")
+
+        def idle(pad, _info):
+            pad.unlink(sink)
+            unlinked.set()
+            return Gst.PadProbeReturn.REMOVE
+        self.out.add_probe(Gst.PadProbeType.IDLE, idle)
+        if not unlinked.wait(2):
+            # The streaming thread is stuck in the encoder. Taking it out from under the thread stops the stream,
+            # so this capture is finished; the next viewer gets a new one.
+            print("capture: the encoder did not let go of the stream in 2 s, ending the capture", flush=True)
+            self.dead = True
+        encode.set_state(Gst.State.NULL)
+        pipe.remove(encode)
+
+    def stop(self):
+        self.session = None
+        self.encode = None
+        pipe, self.pipe = self.pipe, None
+        if pipe is not None:
+            pipe.set_state(Gst.State.NULL)
+            if self.watched:
+                # The watch holds the bus, and the bus two file descriptors, until it is removed.
+                pipe.get_bus().remove_signal_watch()
+                self.watched = False
+        self.source.stop()
+
+    # The pipeline stopping, on the GLib thread: handled on the event loop thread, like everything else that
+    # starts or ends a capture.
+
+    def on_error(self, _bus, message):
+        error, debug = message.parse_error()
+        print("pipeline error:", error.message, debug, flush=True)
+        self.loop.call_soon_threadsafe(self.die, "the host's capture or encoder stopped")
+
+    def on_eos(self, _bus, _message):
+        print("pipeline: the stream ended", flush=True)
+        self.loop.call_soon_threadsafe(self.die, "the host's capture ended")
+
+    def die(self, reason):
+        """A pipeline that has stopped sends nothing more, and the page cannot tell that from a still screen: the
+        reports keep coming. Close the viewer's socket instead, with the reason: the page reconnects, and as this
+        capture is given up, it gets a new one. The usual causes are the screen's mode changing, the portal
+        restarting and the compositor restarting."""
+        self.dead = True
+        session = self.session
+        if session is not None:
+            session.end(reason)
+        self.on_dead(self)
+
+    # Pad probes, on the streaming thread. Each passes the frame to the viewer's session, if there is one.
+
+    def on_captured(self, pad, info):
+        session = self.session
+        if session is None:
+            return Gst.PadProbeReturn.DROP   # nobody watching: not converted, not encoded
+        if info.type & Gst.PadProbeType.BUFFER:
+            # pipewiresrc repeats a frame by pushing the same buffer again (checked on Hyprland's portal), and
+            # holds that buffer until a new frame replaces it, so no other frame can have its address meanwhile.
+            frame, now = hash(info.get_buffer()), time.monotonic()
+            if frame == self.last_frame and now - self.repeated_at < session.keepalive_ms / 1000:
+                return Gst.PadProbeReturn.DROP
+            self.last_frame, self.repeated_at = frame, now
+        return session.on_captured(pad, info)
+
+    def on_stage(self, pad, info, stage):
+        session = self.session
+        if session is not None:
+            session.stage_probe(pad, info, stage)
+        return Gst.PadProbeReturn.OK
+
+    def on_offered(self, pad, info):
+        session = self.session
+        return session.on_offered(pad, info) if session is not None else Gst.PadProbeReturn.OK
+
+    @staticmethod
+    def on_out(pad, _info):
+        return Gst.PadProbeReturn.OK if pad.is_linked() else Gst.PadProbeReturn.DROP
+
+    @staticmethod
+    def on_upstream(_pad, info):
+        """Linking an encoder sends a reconfigure event upstream. The converter acts on it (it fits its output to
+        the new encoder), but it must not reach pipewiresrc: there it renegotiates the PipeWire stream, the portal
+        hands the compositor a new set of DMA-BUFs, and Hyprland 0.55.2 crashed doing just that (once in 56 viewer
+        reconnects before this probe), as it does when a capture starts."""
+        if info.get_event().type == Gst.EventType.RECONFIGURE:
+            return Gst.PadProbeReturn.DROP
+        return Gst.PadProbeReturn.OK
+
+
+class SharedCapture:
+    """The one capture, handed to each viewer in turn (event loop thread). It is started for the first viewer, and
+    kept for --capture-linger seconds after the last one leaves, so that a page reconnecting or reloaded, or a
+    second viewer taking over, does not start another; a new one is started only when it has died or lapsed."""
+
+    def __init__(self, args):
+        self.args = args
+        self.capture = None
+        self.viewer = None      # the session that has the desktop; websocket() hands it over
+        self.timer = None
+        self.closing = False
+
+    def acquire(self, session, encode):
+        """Link a viewer's encoder to the capture, starting a capture if none is running. Returns the capture."""
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        capture = self.capture
+        if capture is None or capture.dead:
+            if capture is not None:
+                self.died(capture)
+            capture = Capture(self.args, session.loop, self.died)
+            capture.start()
+            self.capture = capture
+        else:
+            print("capture: the running capture is reused", flush=True)
+        try:
+            capture.link(session, encode)
+        except Exception:
+            self.linger(session.loop)
+            raise
+        return capture
+
+    def release(self, session, capture):
+        capture.unlink(session)
+        if capture is not self.capture:
+            return
+        if capture.dead:
+            self.died(capture)
+        elif capture.session is None:
+            self.linger(session.loop)
+
+    def linger(self, loop):
+        if self.timer is not None:
+            self.timer.cancel()
+        self.timer = loop.call_later(0 if self.closing else self.args.capture_linger, self.lapse)
+
+    def lapse(self):
+        self.timer = None
+        capture = self.capture
+        if capture is not None and capture.session is None:
+            if not self.closing:
+                print(f"capture: no viewer for {self.args.capture_linger:g} s, the capture is released", flush=True)
+            self.capture = None
+            capture.stop()
+
+    def died(self, capture):
+        if self.capture is capture:
+            self.capture = None
+            if self.timer is not None:
+                self.timer.cancel()
+                self.timer = None
+        capture.stop()
+
+    def close(self):
+        """Shutting down: release the capture now, and any that a viewer still leaving lets go of."""
+        self.closing = True
+        if self.timer is not None:
+            self.timer.cancel()
+        self.timer = None
+        self.lapse()
+
+
+class Session:
+    """One viewer: its encoder on the shared capture, its WebSocket, input and sound."""
+
+    def __init__(self, ws, loop, args, datagrams=None, viewer_codecs=(), captures=None):
         self.ws = ws
         self.codec = "hevc" if args.codec == "hevc" and "hevc" in viewer_codecs else "h264"
         # Datagram path (datagram_transport.py): when the page opens a WebTransport session with the token this
@@ -120,8 +392,10 @@ class Session:
         self.lost_frames = 0
         self.loop = loop
         self.args = args
-        self.capture = PortalCapture() if args.capture == "portal" else MutterCapture()
-        self.pipe = None
+        self.captures = captures
+        self.capture = None
+        self.pipe = None        # the capture's pipeline, while this session's encoder is in it
+        self.encoder = None
         self.sink = None
         self.frame_id = 0
         self.pending = 0
@@ -164,38 +438,21 @@ class Session:
 
     def start(self):
         args = self.args
-        size = None
-        if args.capture == "portal":
-            fd, serial, size = self.capture.start()
-            print(f"capturing through the portal: PipeWire stream {serial}, size {size}", flush=True)
-            source = f'fd={fd} target-object={serial} stream-properties="{STREAM_PROPERTIES}"'
-        else:
-            node, connector = self.capture.start()
-            print(f"capturing {connector} from PipeWire node {node}", flush=True)
-            source = f"target-object={node_serial(node)}"
         encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=self.encoder_kbps(args.bitrate),
                                                 extra=args.x264,
                                                 va=VA_ELEMENTS[self.codec])
-        convert = args.convert or CONVERTERS[args.encoder]
-        caps = args.caps or (f"video/x-raw,format={args.format}" if args.encoder == "x264" else CAPS[args.encoder])
-        description = PIPELINE.format(source=source, keepalive=KEEPALIVE_MS, convert=convert, caps=caps,
-                                      encoder=encoder,
-                                      encoded_caps=ENCODED_CAPS[self.codec].format(profile=args.profile))
-        print("pipeline:", description, flush=True)
-        self.pipe = Gst.parse_launch(description)
-        self.sink = self.pipe.get_by_name("sink")
+        description = ENCODE_PIPELINE.format(encoder=encoder,
+                                             encoded_caps=ENCODED_CAPS[self.codec].format(profile=args.profile))
+        print("encoder:", description, flush=True)
+        encode = Gst.parse_bin_from_description(description, True)
+        self.encoder = encode.get_by_name("enc")
+        self.sink = encode.get_by_name("sink")
         self.sink.connect("new-sample", self.on_sample)
         both = Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST
-        self.pipe.get_by_name("src").get_static_pad("src").add_probe(both, self.on_captured)
-        for element, pad, stage in (("conv", "sink", "toConvert"), ("conv", "src", "converted"),
-                                    ("enc", "src", "encoded")):
-            self.pipe.get_by_name(element).get_static_pad(pad).add_probe(both, self.stage_probe, stage)
-        if self.trim_wanted or self.gate:
-            self.pipe.get_by_name("conv").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.on_offered)
-        self.pipe.get_bus().add_signal_watch()
-        self.pipe.get_bus().connect("message::error", self.on_error)
-        self.pipe.get_bus().connect("message::eos", self.on_eos)
-        self.pipe.set_state(Gst.State.PLAYING)
+        self.encoder.get_static_pad("src").add_probe(both, self.stage_probe, "encoded")
+        self.capture = self.captures.acquire(self, encode)
+        self.pipe = self.capture.pipe
+        size = self.capture.size
         self.stats_timer = GLib.timeout_add(1000, self.report)
         if self.flow:
             self.adapt_timer = GLib.timeout_add(int(TICK_SECONDS * 1000), self.adapt)
@@ -228,7 +485,10 @@ class Session:
     def stop(self):
         # The datagram session ends with the session it belongs to (event loop thread). Left open, it went on taking
         # input and key frame requests after the WebSocket had closed, also after a sign-out, until the page closed
-        # it or QUIC timed out.
+        # it or QUIC timed out. A session taken over is stopped by the viewer after it, and again when its own
+        # socket's handler ends; the second time there is nothing left to do.
+        if self.stopped:
+            return
         self.stopped = True
         dt, self.dt = self.dt, None
         if dt is not None:
@@ -246,12 +506,12 @@ class Session:
             key_timer, self.key_timer = self.key_timer, None
         if key_timer:
             GLib.source_remove(key_timer)
-        if self.pipe:
-            self.pipe.set_state(Gst.State.NULL)
-            # The watch holds the bus, and the bus two file descriptors, until it is removed.
-            self.pipe.get_bus().remove_signal_watch()
-            self.pipe = None
-            self.sink = None
+        capture, self.capture = self.capture, None
+        if capture is not None:
+            self.captures.release(self, capture)
+        self.pipe = None
+        self.encoder = None
+        self.sink = None
         if self.audio:
             self.audio.stop()
             self.audio = None
@@ -261,7 +521,6 @@ class Session:
         if self.input:
             self.input.close()
             self.input = None
-        self.capture.stop()
 
     def request_key_frame(self):
         sink = self.sink  # stop() clears it from another thread
@@ -356,20 +615,10 @@ class Session:
         """Queue one JSON message for the page, from any thread. A socket that has closed is not an error here."""
         asyncio.run_coroutine_threadsafe(self.ws.send_str(json.dumps(data)), self.loop)
 
-    def on_error(self, _bus, message):
-        error, debug = message.parse_error()
-        print("pipeline error:", error.message, debug, flush=True)
-        self.end("the host's capture or encoder stopped")
-
-    def on_eos(self, _bus, _message):
-        print("pipeline: the stream ended", flush=True)
-        self.end("the host's capture ended")
-
-    def end(self, reason):
-        """A pipeline that has stopped sends nothing more, and the page cannot tell that from a still screen: the
-        reports keep coming. Close the socket instead, with the reason: the page reconnects, which starts a new
-        capture and a new pipeline."""
-        asyncio.run_coroutine_threadsafe(self.ws.close(code=1011, message=reason.encode()), self.loop)
+    def end(self, reason, code=1011):
+        """Close the page's socket with the reason, from any thread. With 1011 the page reconnects; with TAKEN_OVER
+        it shows the reason and stays closed."""
+        asyncio.run_coroutine_threadsafe(self.ws.close(code=code, message=reason.encode()), self.loop)
 
     def click(self):
         if audio_stream is None:
@@ -519,7 +768,8 @@ class Session:
 
     def make_trim(self):
         """Called with the lock held, on the first encoded frame: read the encoder's frame rate and start the trim."""
-        caps = self.pipe.get_by_name("enc").get_static_pad("sink").get_current_caps() if self.pipe else None
+        encoder = self.encoder  # stop() clears it from another thread
+        caps = encoder.get_static_pad("sink").get_current_caps() if encoder else None
         # The capture's caps say framerate=0/1 (frames come when the screen changes) and max-framerate=120/1; the
         # encoder budgets each frame for the maximum. This PyGObject's structures have no get_fraction, so read the
         # caps string.
@@ -549,9 +799,9 @@ class Session:
     def set_encoder_bitrate(self):
         """Give the encoder the corrected figure for its level. Called with the lock held."""
         self.given_kbps = self.encoder_kbps(self.level_kbps)
-        pipe = self.pipe  # stop() clears it from another thread
-        if pipe:
-            pipe.get_by_name("enc").set_property("bitrate", self.given_kbps)
+        encoder = self.encoder  # stop() clears it from another thread
+        if encoder:
+            encoder.set_property("bitrate", self.given_kbps)
 
     def adapt(self):
         """Every quarter second: let flow control pick the bitrate."""
@@ -576,10 +826,8 @@ class Session:
                 self.set_encoder_bitrate()
         if self.gate:
             # While frames are left out, the last frame of a burst may be one of them: repeat the screen sooner.
-            pipe = self.pipe
-            if keepalive != self.keepalive_ms and pipe:
-                self.keepalive_ms = keepalive
-                pipe.get_by_name("src").set_property("keepalive-time", keepalive)
+            # The capture reads this for each repeat it is offered (Capture.on_captured).
+            self.keepalive_ms = keepalive
             if level and self.args.log_bitrate:
                 print(f"bitrate: encoder level {level} kbit/s for a target of {self.target_kbps}", flush=True)
         return True
@@ -728,9 +976,18 @@ async def websocket(request):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     datagrams = request.app.get("datagrams")
     viewer_codecs = request.query.get("codecs", "h264").split(",")
-    session = Session(ws, asyncio.get_running_loop(), request.app["args"], datagrams, viewer_codecs)
+    captures = request.app["captures"]
+    session = Session(ws, asyncio.get_running_loop(), request.app["args"], datagrams, viewer_codecs, captures)
     request.app["sessions"].add(session)
     try:
+        # The newest viewer takes over. The one before is stopped first, so its encoder leaves the capture before
+        # this one's joins (with nothing awaited in between, the capture is not let go of meanwhile), and its page
+        # is told why, so that it does not reconnect and take the desktop back.
+        previous, captures.viewer = captures.viewer, session
+        if previous is not None:
+            print("viewer: a new viewer takes over from the one connected", flush=True)
+            previous.stop()
+            previous.end("another viewer took over", TAKEN_OVER)
         try:
             session.start()
         except Exception as error:  # the portal refused, an encoder is missing, ...
@@ -755,15 +1012,18 @@ async def websocket(request):
                 session.handle(data)
     finally:
         request.app["sessions"].discard(session)
+        if captures.viewer is session:
+            captures.viewer = None
         session.stop()
     return ws
 
 
 async def close_viewers(app):
     """Shutting down (SIGTERM): close the viewers' sockets. The web server otherwise waits for each socket's handler
-    to end by itself, which it does only when the viewer leaves."""
+    to end by itself, which it does only when the viewer leaves. Then let go of the capture."""
     for session in list(app["sessions"]):
         await session.ws.close(code=1001, message=b"the host is shutting down")
+    app["captures"].close()
 
 
 async def index(_request):
@@ -823,6 +1083,10 @@ def main():
                         help="adjust bitrate and skip frames from the page's acknowledgements (--no-adapt: fixed)")
     parser.add_argument("--capture", choices=["portal", "mutter"], default="portal",
                         help="portal: the desktop portal (Hyprland, GNOME, KDE); mutter: GNOME's own interface")
+    parser.add_argument("--capture-linger", type=float, default=600, metavar="SECONDS",
+                        help="keep the screen capture this long after the last viewer leaves, so a reconnect does "
+                             "not start a new one (Hyprland 0.55.2 can crash when one starts soon after another "
+                             "ended); 0 lets it go at once")
     parser.add_argument("--input", choices=["wayland", "none"], default="wayland",
                         help="wayland: inject mouse and keyboard through the compositor's virtual input protocols")
     parser.add_argument("--wayland-display", default="",
@@ -851,6 +1115,8 @@ def main():
     for name in ("bitrate", "min_bitrate", "audio_bitrate"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be more than 0")
+    if not 0 <= args.capture_linger < 1e9:
+        parser.error("--capture-linger must be 0 or more")
     config_dir = pathlib.Path(args.config_dir)
     if args.set_password:
         web_auth.set_password(config_dir)
@@ -867,6 +1133,7 @@ def main():
     app = web.Application()
     app["args"] = args
     app["sessions"] = set()
+    app["captures"] = SharedCapture(args)
     app.on_shutdown.append(close_viewers)
     web_auth.install(app, auth, tls=ssl_context is not None)
     if ssl_context is not None and args.datagrams:

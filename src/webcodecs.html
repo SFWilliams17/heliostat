@@ -206,8 +206,21 @@ function connect() {
     needKey = true; // the host starts each connection with a key frame
     keyAskedAt = lastMessageAt;
   };
-  sock.onclose = (event) => { if (sock === ws) dropped(event.reason); };
+  sock.onclose = (event) => {
+    if (sock !== ws) return;
+    if (event.code === TAKEN_OVER) takenOver(event.reason); else dropped(event.reason);
+  };
   sock.onmessage = (event) => { if (sock === ws) onMessage(event); };
+}
+// One viewer at a time: a viewer that connects takes over, and the host closes the one before with this code
+// (sender_ws.py). That page stays closed, or two open tabs would take the desktop from each other for ever.
+// Reloading it takes the desktop back.
+const TAKEN_OVER = 4001;
+function takenOver(reason) {
+  if (dt) { dt.close(); dt = null; }
+  ws = null;
+  net.closeReason = reason || '';
+  window.heliostat.state = `${reason || 'another viewer took over'}; reload the page to take it back`;
 }
 // `reason` is what the host said when it closed the socket (its capture or encoder failed, it is shutting down).
 function dropped(reason) {

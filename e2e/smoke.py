@@ -34,8 +34,11 @@ Cases
     x264-cert-rotation      the sender's QUIC certificate lasts 12 s: a viewer connected across replacements keeps
                             its datagram session, and a viewer that connects after them gets datagrams with the
                             new certificate
-    va-webtransport         as x264-webtransport with the GPU encoder (H.264), less its two reconnect checks;
-                            only with a render node in /dev/dri
+    va-webtransport         as x264-webtransport with the GPU encoder (H.264); only with a render node in /dev/dri
+    x264-takeover           a second tab opens the page: it takes over, the first says so and does not reconnect,
+    va-takeover             and reloading the first takes the stream back, all on the one capture
+    x264-capture-dies       the capture's PipeWire node is destroyed (pw-cli), with a viewer and then while the
+    va-capture-dies         capture is kept with none: each time the next frames come from a new capture
     va-hevc-fallback        the page is made to say it decodes HEVC, which headless Chromium cannot: after three
                             decoder errors it must reconnect asking for H.264 and show a picture
     va-hevc-stream          the GPU encoder's HEVC stream read by a scripted viewer, not a browser: headless
@@ -47,18 +50,18 @@ a key frame request from the page brings a key frame; a decoder error is recover
 frame), also when the page's first key frame request after it is lost; a pointer move made in the page moves the
 host's pointer (checked with hyprctl where there is one) and shows up in the video; then, per case, either the
 host ends the datagram session when the page's socket closes, the page reconnects, a datagram session that opens
-late for a socket already gone is closed by the page, and the datagram session closing by itself puts video
-back on the WebSocket, or the sender restarting is followed by a reconnect; and the sender, told to stop with
-the viewer connected, stops promptly and tells the page why.
+late for a socket already gone is closed by the page, the reconnects reuse the running capture, and the datagram
+session closing by itself puts video back on the WebSocket, or the sender restarting is followed by a reconnect;
+and the sender, told to stop with the viewer connected, stops promptly and tells the page why.
 
-Not covered: sound, the keyboard, HEVC decoding in a browser, more than one viewer, a slow or lossy network.
+Not covered: sound, the keyboard, HEVC decoding in a browser, a slow or lossy network.
 
 Warning for the GPU encoder cases: with a VA encoder the capture hands over DMA-BUFs, and Hyprland 0.55.2 has
 crashed in its own screen sharing code (CScreenshareFrame::copyDmabuf) when one such capture started soon after
-another ended. It did so twice in about ten runs of these cases, and twice before this test existed. A compositor
-crash ends the desktop session of the machine the test runs on, so use --no-va on a desktop you care about. For
-the same reason the reconnect checks, which start and stop captures quickly, run with x264 only. When a case
-fails because the capture could not start, the sender's own words for it are printed under the case.
+another ended. The sender keeps one capture across viewers so that reconnects do not start one, but each case
+starts its own sender and so its own capture, and the capture-dies cases start new ones on purpose. A compositor
+crash ends the desktop session of the machine the test runs on, so use --no-va on a desktop you care about. When a
+case fails because the capture could not start, the sender's own words for it are printed under the case.
 """
 import argparse
 import asyncio
@@ -68,6 +71,7 @@ import glob
 import json
 import os
 import pathlib
+import re
 import secrets
 import shutil
 import signal
@@ -92,7 +96,15 @@ CASES = {
     "x264-cert-rotation": {"sender": ["--encoder", "x264", "--quic-cert-lifetime", "12"], "query": "",
                            "transport": "datagram", "short": True, "rotation": True},
     "va-webtransport": {"sender": ["--encoder", "va"], "query": "", "transport": "datagram", "va": True,
-                        "then": "close-datagrams"},
+                        "then": "close-datagrams", "reconnects": True},
+    "x264-takeover": {"sender": ["--encoder", "x264"], "query": "", "transport": "datagram", "short": True,
+                      "takeover": True},
+    "va-takeover": {"sender": ["--encoder", "va"], "query": "", "transport": "datagram", "va": True, "short": True,
+                    "takeover": True},
+    "x264-capture-dies": {"sender": ["--encoder", "x264"], "query": "", "transport": "datagram", "short": True,
+                          "capture_dies": True},
+    "va-capture-dies": {"sender": ["--encoder", "va"], "query": "", "transport": "datagram", "va": True,
+                        "short": True, "capture_dies": True},
     "va-hevc-fallback": {"sender": ["--encoder", "va", "--codec", "hevc"], "query": "?e2e=claim-hevc",
                          "transport": "datagram", "va": True, "short": True, "hevc_fallback": True},
     "va-hevc-stream": {"sender": ["--encoder", "va", "--codec", "hevc"], "va": True, "scripted": True},
@@ -288,6 +300,25 @@ class Sender:
         except OSError:
             return ""
 
+    def captures_started(self):
+        """How many screen captures the sender has started in its current run."""
+        return sum(line.startswith("capturing ") for line in self.log().splitlines())
+
+    def capture_node(self):
+        """The PipeWire node id of the sender's latest capture, from its log and pw-dump; None if not found."""
+        found = re.findall(r"^capturing (?:through the portal: PipeWire stream (\d+)|.* from PipeWire node (\d+))",
+                           self.log(), re.MULTILINE)
+        if not found or not shutil.which("pw-dump"):
+            return None
+        serial, node = found[-1]
+        dump = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, check=True).stdout)
+        for entry in dump:
+            props = (entry.get("info") or {}).get("props") or {}
+            if entry.get("type") == "PipeWire:Interface:Node" and (
+                    (serial and str(props.get("object.serial")) == serial) or str(entry.get("id")) in (node, serial)):
+                return entry["id"]
+        return None
+
     def trouble(self):
         """What the sender said went wrong in its last run, if anything."""
         return [line[:300] for line in self.log().splitlines()
@@ -326,6 +357,7 @@ class Browser:
                         "--disable-background-networking", "--disable-component-update", "--disable-sync",
                         *extra_flags, "about:blank"]
         self.process = self.http = self.ws = self.pump_task = None
+        self.port = self.target = None
         self.next_id = 0
         self.waiting = {}
         self.page_errors = []
@@ -341,16 +373,32 @@ class Browser:
             if self.process.poll() is not None or time.monotonic() > deadline:
                 raise Failed(f"Chromium did not start:\n{self.log_path.read_text(errors='replace')[-2000:]}")
             await asyncio.sleep(0.1)
-        port = int(port_file.read_text().split()[0])
+        self.port = int(port_file.read_text().split()[0])
         self.http = aiohttp.ClientSession()
-        async with self.http.get(f"http://127.0.0.1:{port}/json/list") as response:
+        async with self.http.get(f"http://127.0.0.1:{self.port}/json/list") as response:
             targets = await response.json()
-        target = next(t for t in targets if t.get("type") == "page")
+        await self.attach(next(t for t in targets if t.get("type") == "page"))
+
+    async def attach(self, target):
+        self.target = target["id"]
         self.ws = await self.http.ws_connect(target["webSocketDebuggerUrl"], max_msg_size=0)
         self.pump_task = asyncio.create_task(self.pump())
         for method in ("Page.enable", "Runtime.enable", "Network.enable"):
             await self.call(method)
         await self.call("Page.addScriptToEvaluateOnNewDocument", source=self.page_script)
+
+    async def new_tab(self):
+        """A second tab of this browser (same profile, so signed in too), driven like the first."""
+        tab = Tab(self)
+        async with self.http.put(f"http://127.0.0.1:{self.port}/json/new?about:blank") as response:
+            target = await response.json()
+        await tab.attach(target)
+        return tab
+
+    async def activate(self):
+        """Bring this tab to the front (a tab behind another has its timers slowed)."""
+        async with self.http.get(f"http://127.0.0.1:{self.port}/json/activate/{self.target}"):
+            pass
 
     async def pump(self):
         async for message in self.ws:
@@ -423,6 +471,26 @@ class Browser:
                 os.killpg(self.process.pid, signal.SIGKILL)
             with contextlib.suppress(Exception):
                 self.process.wait(timeout=5)
+
+
+class Tab(Browser):
+    """Another tab of a running Browser (Browser.new_tab). Closing it leaves the browser running."""
+
+    def __init__(self, browser):  # not Browser's: the process is the browser's, not this tab's
+        self.page_script, self.http, self.port = browser.page_script, browser.http, browser.port
+        self.process = self.ws = self.pump_task = self.target = None
+        self.next_id = 0
+        self.waiting = {}
+        self.page_errors = []
+
+    async def close(self):
+        if self.ws is not None:
+            await self.ws.close()
+        with contextlib.suppress(Exception):
+            async with self.http.get(f"http://127.0.0.1:{self.port}/json/close/{self.target}"):
+                pass
+        if self.pump_task is not None:
+            self.pump_task.cancel()
 
 
 def brief(shot):
@@ -560,6 +628,77 @@ async def rotation_checks(results, browser, first):
                   if ok else brief(shot))
 
 
+async def takeover(results, browser, sender, query):
+    """A second tab opens the page while the first is connected: the newest viewer wins. The first page says why it
+    lost the stream and stays closed; reloading it takes the stream back."""
+    captures = sender.captures_started()
+    sockets = await browser.js("window.__e2e.sockets.length")
+    second = await browser.new_tab()
+    try:
+        await second.call("Page.navigate", url=sender.url + "/" + query)
+        ok, shot = await second.until(lambda s: s["path"] == "/" and s["outputs"] >= 10, 30)
+        results.check("a second viewer takes over and gets the picture", ok, "" if ok else brief(shot))
+        ok, shot = await browser.until(lambda s: "another viewer took over" in (s["state"] or ""), 10)
+        results.check("the first viewer shows that another took over", ok, shot.get("state"))
+        await asyncio.sleep(3)      # longer than the page's first waits before reconnecting
+        _, shot = await browser.until(lambda s: True, 1)
+        more = await browser.js("window.__e2e.sockets.length") - sockets
+        results.check("the viewer taken over does not reconnect",
+                      more == 0 and "another viewer took over" in (shot["state"] or ""),
+                      f"{more} sockets opened since, state {shot.get('state')!r}")
+        _, before = await second.until(lambda s: True, 1)
+        ok, shot = await second.until(lambda s: s["outputs"] >= before["outputs"] + 10 and s["state"] == "connected",
+                                      5)
+        results.check("the new viewer keeps the picture", ok, "" if ok else brief(shot))
+        results.check("the takeover reuses the running capture", sender.captures_started() == captures,
+                      f"{sender.captures_started() - captures} captures started")
+        await browser.activate()
+        await browser.call("Page.reload")
+        ok, shot = await browser.until(lambda s: s["state"] == "connected" and s["outputs"] >= 10, 30)
+        lost, other = await second.until(lambda s: "another viewer took over" in (s["state"] or ""), 10)
+        results.check("reloading the first viewer takes the stream back", ok and lost,
+                      f"second: {other.get('state')!r}" if ok else f"first: {brief(shot)}")
+        results.check("no script error in the second viewer's page", not second.page_errors,
+                      "; ".join(second.page_errors[:3]))
+    finally:
+        await second.close()
+
+
+async def capture_dies(results, browser, sender, query):
+    """The capture's PipeWire stream is destroyed, as when the portal or the compositor restarts: once with a viewer
+    connected, once while it is kept with no viewer. Each time the next frames must come from a new capture."""
+    node = sender.capture_node()
+    if node is None or not shutil.which("pw-cli"):
+        results.skip("a capture that dies is replaced", "the capture's PipeWire node was not found, or no pw-cli")
+        return
+    captures = sender.captures_started()
+    _, before = await browser.until(lambda s: True, 1)
+    subprocess.run(["pw-cli", "destroy", str(node)], capture_output=True, timeout=10)
+    ok, shot = await browser.until(
+        lambda s: s["reconnects"] > before["reconnects"] and s["state"] == "connected"
+        and s["outputs"] >= before["outputs"] + 10, 30)
+    results.check("when the capture dies under a viewer, the page reconnects to a new capture",
+                  ok and sender.captures_started() == captures + 1,
+                  f"{sender.captures_started() - captures} captures started" if ok else brief(shot))
+
+    def deaths():
+        log = sender.log()
+        return log.count("pipeline error") + log.count("pipeline: the stream ended")
+    node, seen = sender.capture_node(), deaths()
+    await browser.call("Page.navigate", url="about:blank")
+    await asyncio.sleep(1)
+    subprocess.run(["pw-cli", "destroy", str(node)], capture_output=True, timeout=10)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and deaths() == seen:
+        await asyncio.sleep(0.1)
+    results.check("the sender notices a capture dying with no viewer", deaths() > seen)
+    await browser.call("Page.navigate", url=sender.url + "/" + query)
+    ok, shot = await browser.until(lambda s: s["path"] == "/" and s["outputs"] >= 10, 30)
+    results.check("a capture that dies while kept with no viewer is replaced for the next one",
+                  ok and sender.captures_started() == captures + 2,
+                  f"{sender.captures_started() - captures} captures started" if ok else brief(shot))
+
+
 async def browser_case(results, name, case, browser, sender, password):
     await sender.start(case["sender"])
     await without_sign_in(results, sender)
@@ -602,7 +741,13 @@ async def browser_case(results, name, case, browser, sender, password):
         await decoder_recovery(results, browser, lose_request=True)
         await pointer_round_trip(results, browser, shot)
 
+    if case.get("takeover"):
+        await takeover(results, browser, sender, case["query"])
+    if case.get("capture_dies"):
+        await capture_dies(results, browser, sender, case["query"])
+
     if case.get("reconnects"):
+        captures = sender.captures_started()
         # The page's WebSocket closes while the page is kept from closing its datagram session: the host must end it.
         _, before = await browser.until(lambda s: True, 1)
         await browser.js("(() => { const t = window.__e2e; t.keepTransports = true; t.old = t.transports.at(-1);"
@@ -633,6 +778,10 @@ async def browser_case(results, name, case, browser, sender, password):
         await browser.js("window.__e2e.slowTransports = 0")
         results.check("a datagram session that opens after its socket dropped is closed, not used",
                       ok and closes >= 1, f"closed by the page {closes} times" if ok else brief(shot))
+        outages = await browser.js("window.heliostat.net.outages")
+        results.check("the reconnects reuse the running capture", sender.captures_started() == captures,
+                      f"{sender.captures_started() - captures} captures started; picture frozen for {outages} ms "
+                      "(the page waits 500 ms before reconnecting)")
 
     if case.get("then") == "close-datagrams":
         _, before = await browser.until(lambda s: True, 1)
@@ -759,6 +908,11 @@ async def run(args):
                 results.check(f"{name} ran to its end", False, f"{type(error).__name__}: {error}")
             finally:
                 await sender.stop()
+                if browser is not None:
+                    # Left on the page, it would reconnect to the next case's sender (same port, still signed
+                    # in) and, as the newest viewer, take the stream from that case's own viewer.
+                    with contextlib.suppress(Exception):
+                        await browser.call("Page.navigate", url="about:blank")
     finally:
         if browser is not None:
             with contextlib.suppress(Exception):

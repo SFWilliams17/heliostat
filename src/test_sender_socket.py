@@ -28,8 +28,8 @@ class FakeSession:
     made = []
     fail = None
 
-    def __init__(self, ws, loop, args, datagrams=None, viewer_codecs=()):
-        self.ws, self.handled, self.stopped = ws, [], False
+    def __init__(self, ws, loop, args, datagrams=None, viewer_codecs=(), captures=None):
+        self.ws, self.loop, self.handled, self.stopped, self.ended = ws, loop, [], False, None
         FakeSession.made.append(self)
 
     def start(self):
@@ -42,6 +42,10 @@ class FakeSession:
     def handle(self, message):
         self.handled.append(message)
 
+    def end(self, reason, code=1011):
+        self.ended = (code, reason)
+        asyncio.ensure_future(self.ws.close(code=code, message=reason.encode()))
+
 
 @unittest.skipIf(sender_ws is None, "the sender's modules are not installed here")
 class SocketTest(unittest.IsolatedAsyncioTestCase):
@@ -53,6 +57,7 @@ class SocketTest(unittest.IsolatedAsyncioTestCase):
         self.app = web.Application()
         self.app["args"] = argparse.Namespace()
         self.app["sessions"] = set()
+        self.app["captures"] = sender_ws.SharedCapture(argparse.Namespace(capture_linger=600))
         self.app.on_shutdown.append(sender_ws.close_viewers)
         self.app.add_routes([web.get("/ws", sender_ws.websocket)])
         self.client = TestClient(TestServer(self.app))
@@ -101,6 +106,46 @@ class SocketTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(FakeSession.made[0].stopped)
         self.assertEqual(self.app["sessions"], set())
 
+    async def test_newest_viewer_takes_over(self):
+        captures = self.app["captures"]
+        first = await self.client.ws_connect("/ws")
+        await asyncio.sleep(0.05)
+        self.assertIs(captures.viewer, FakeSession.made[0])
+        second = await self.client.ws_connect("/ws")
+        message = await first.receive(timeout=5)
+        self.assertEqual((message.type, message.data), (aiohttp.WSMsgType.CLOSE, sender_ws.TAKEN_OVER))
+        self.assertEqual(message.extra, "another viewer took over")
+        await asyncio.sleep(0.05)
+        old, new = FakeSession.made
+        self.assertTrue(old.stopped)
+        self.assertFalse(new.stopped)
+        self.assertIs(captures.viewer, new, "the old socket's handler ending does not take the desktop back")
+        self.assertFalse(second.closed)
+        await second.send_str('{"type": "keyframe"}')
+        await asyncio.sleep(0.05)
+        self.assertEqual(new.handled, [{"type": "keyframe"}])
+
+        third = await self.client.ws_connect("/ws")    # and again
+        message = await second.receive(timeout=5)
+        self.assertEqual(message.data, sender_ws.TAKEN_OVER)
+        await asyncio.sleep(0.05)
+        self.assertIs(captures.viewer, FakeSession.made[2])
+        await third.close()
+        await asyncio.sleep(0.05)
+        self.assertIsNone(captures.viewer)
+        self.assertEqual(self.app["sessions"], set())
+
+    async def test_a_viewer_that_leaves_is_not_taken_over(self):
+        first = await self.client.ws_connect("/ws")
+        await asyncio.sleep(0.05)
+        await first.close()
+        await asyncio.sleep(0.05)
+        second = await self.client.ws_connect("/ws")
+        await asyncio.sleep(0.05)
+        self.assertIsNone(FakeSession.made[0].ended, "a viewer already gone is not told anything")
+        self.assertFalse(second.closed)
+        await second.close()
+
     async def test_shutdown_closes_the_viewers(self):
         ws = await self.client.ws_connect("/ws")
         await asyncio.sleep(0.05)
@@ -129,6 +174,8 @@ class CommandLineTest(unittest.TestCase):
         self.assertIn("--audio-bitrate must be more than 0", self.refused("--audio-bitrate", "0"))
         self.assertIn("--port must be from 1 to 65535", self.refused("--port", "70000"))
         self.assertIn("--codec hevc needs --encoder va", self.refused("--codec", "hevc"))
+        self.assertIn("--capture-linger must be 0 or more", self.refused("--capture-linger", "-1"))
+        self.assertIn("--capture-linger must be 0 or more", self.refused("--capture-linger", "nan"))
 
 
 if __name__ == "__main__":

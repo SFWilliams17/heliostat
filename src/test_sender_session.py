@@ -54,7 +54,7 @@ class FakeGLib:
 
 def make_args(**changes):
     args = argparse.Namespace(codec="h264", capture="portal", bitrate=8000, min_bitrate=500, adapt=True,
-                              encoder="x264", frame_gate=True, bitrate_correction=True)
+                              encoder="x264", frame_gate=True, bitrate_correction=True, capture_linger=600)
     vars(args).update(changes)
     return args
 
@@ -251,9 +251,22 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_stopped_pipeline_closes_the_socket(self):
         session = self.session()
-        session.on_eos(None, None)
+        given_up = []
+        capture = sender_ws.Capture(make_args(), asyncio.get_running_loop(), given_up.append)
+        capture.session = session
+        capture.on_eos(None, None)      # GLib thread: passed to the event loop
         await asyncio.sleep(0.01)
-        self.assertEqual(session.ws.closed[0], 1011)
+        self.assertEqual(session.ws.closed[0], 1011, "the page reconnects")
+        self.assertEqual(given_up, [capture], "and gets a new capture: this one is given up")
+        self.assertTrue(capture.dead)
+
+    async def test_stop_twice(self):
+        session = self.session()
+        captures = mock.Mock()
+        session.captures, session.capture = captures, mock.Mock()
+        session.stop()
+        session.stop()      # a session taken over is stopped by the next viewer, then by its own handler
+        captures.release.assert_called_once()
 
     async def test_no_sample_from_a_stopping_sink(self):
         session = self.session()

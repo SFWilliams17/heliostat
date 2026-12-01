@@ -9,7 +9,9 @@ installs nothing: it is a web page behind HTTPS and a password, decoding with We
 ## How it works
 
 - **Capture:** `xdg-desktop-portal` screen cast into PipeWire (`portal_capture.py`), or GNOME's own interface
-  (`mutter_capture.py`). A frame is sent only when the screen changes, up to the display's refresh rate.
+  (`mutter_capture.py`). A frame is sent only when the screen changes, up to the display's refresh rate. One
+  capture serves the viewers one after another and is kept for a while after the last leaves (`--capture-linger`),
+  so a reconnect does not start a new one; a viewer that connects takes over from the one before.
 - **Encode:** low-delay settings throughout: no B-frames, no look-ahead, constant bitrate, a key frame only when the
   page asks for one. `rate_trim.py` corrects VA encoders' real output to the bitrate asked for.
 - **Transport:** WebTransport datagrams with Reed-Solomon forward error correction in interleaved blocks
