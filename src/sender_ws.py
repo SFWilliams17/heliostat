@@ -35,6 +35,7 @@ from gi.repository import GLib, Gst, GstVideo  # noqa: E402
 
 from mutter_capture import MutterCapture, node_serial  # noqa: E402
 from portal_capture import STREAM_PROPERTIES, PortalCapture  # noqa: E402
+import connection_limit  # noqa: E402
 import web_auth  # noqa: E402
 from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
 from frame_gate import KEEPALIVE_GATED_MS, KEEPALIVE_MS, FrameGate  # noqa: E402
@@ -886,8 +887,9 @@ def main():
                     web.get("/audio.js", audio_script), web.get("/audio-worklet.js", audio_worklet_script),
                     web.get("/ws", websocket)])
     scheme = "https" if ssl_context else "http"
-    web.run_app(app, host=args.bind, port=args.port, ssl_context=ssl_context,
-                print=lambda *_: print(f"listening on {scheme}://{args.bind}:{args.port}", flush=True))
+    asyncio.run(connection_limit.serve(
+        app, args.bind, args.port, ssl_context, auth.valid,
+        announce=lambda port: print(f"listening on {scheme}://{args.bind}:{port}", flush=True)))
 
 
 if __name__ == "__main__":
