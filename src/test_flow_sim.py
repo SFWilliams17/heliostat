@@ -19,7 +19,7 @@ from frame_gate import KEEPALIVE_GATED_MS, KEEPALIVE_MS, FrameGate
 
 STEP = 0.001            # seconds of simulated time per step
 PAYLOAD = 1000          # as datagram_transport.py: bytes of frame per datagram
-GROUP_SIZE = 5          # data packets per parity packet
+BLOCK_DATA = 24         # as datagram_transport.py: data packets per Reed-Solomon block, at most
 PACKET_OVERHEAD = 60    # datagram header, QUIC, UDP and IP, bytes per packet (about)
 REORDER_MS = 60         # as datagram.js: wait this long for a missing frame once a later one is complete
 GIVE_UP_MS = 200        # and this long after a frame's first packet
@@ -205,14 +205,19 @@ class Sim:
 
     def enqueue(self, frame):
         packets = max(1, -(-frame["size"] // PAYLOAD))
-        groups = 0 if self.tcp else max(1, -(-packets // GROUP_SIZE))
-        wire = frame["size"] + groups * PAYLOAD + (packets + groups) * PACKET_OVERHEAD
-        frame["packets"], frame["groups"] = packets, groups
+        # As datagram_transport.py: the data packets dealt into interleaved blocks of at most BLOCK_DATA, each with a
+        # fifth of its size plus one in parity packets (one more for a key frame).
+        blocks = -(-packets // BLOCK_DATA)
+        largest = -(-packets // blocks)
+        rows = 0 if self.tcp else -(-largest // 5) + (2 if frame["key"] else 1)
+        parity = blocks * rows
+        wire = frame["size"] + parity * PAYLOAD + (packets + parity) * PACKET_OVERHEAD
+        frame["packets"], frame["blocks"], frame["rows"] = packets, blocks, rows
         dropped = 0
         if self.buffer_ms is not None and not self.tcp:
             room = _of(self.capacity, self.now) * 125 * self.buffer_ms / 1000 - self.queue_bytes
             if wire > room:   # the bottleneck's buffer is full: the end of the frame is dropped
-                dropped = min(packets + groups, int((wire - max(0.0, room)) / (PAYLOAD + PACKET_OVERHEAD)) + 1)
+                dropped = min(packets + parity, int((wire - max(0.0, room)) / (PAYLOAD + PACKET_OVERHEAD)) + 1)
                 wire = max(0.0, min(wire, room))
         frame["dropped"] = dropped
         self.queue.append([wire, frame])
@@ -247,7 +252,8 @@ class Sim:
         """The frame's last byte has left the bottleneck: work out when the viewer has it whole, or that it is lost."""
         t = self.now
         delay, jitter = _of(self.delay_ms, t) / 1000, self.jitter_ms / 1000
-        count = frame["packets"] + frame["groups"]
+        blocks = frame["blocks"]
+        count = frame["packets"] + blocks * frame["rows"]
         late = 0.0
         if jitter:   # the frame is whole when its slowest packet is in
             late = max(self.rng.gauss(0, jitter) for _ in range(min(count, 40)))
@@ -260,13 +266,16 @@ class Sim:
                         arrive += 2 * delay + 0.01
             arrive = self.last_arrival = max(arrive, self.last_arrival)
         else:
-            lost_in_group = [0] * frame["groups"]
+            # Data packet i is in block i % blocks, and parity packets follow the data, row by row, one per block.
+            # Reed-Solomon rebuilds a block from any of its packets as many as its data: it is lost only when it
+            # loses more than its parity.
+            lost_in_block = [0] * blocks
             loss = _of(self.loss, t)
             for i in range(count):
                 if i >= count - frame["dropped"] or (loss and self.rng.random() < loss):
-                    lost_in_group[i % frame["groups"]] += 1
-            frame["lost"] = any(n > 1 for n in lost_in_group)
-            frame["none"] = sum(lost_in_group) == count
+                    lost_in_block[(i if i < frame["packets"] else i - frame["packets"]) % blocks] += 1
+            frame["lost"] = any(n > frame["rows"] for n in lost_in_block)
+            frame["none"] = sum(lost_in_block) == count
         frame["base"] = delay
         self.order += 1
         heapq.heappush(self.arrivals, (arrive, self.order, frame))
@@ -396,7 +405,9 @@ class SimTest(unittest.TestCase):
         self.assertLess(sim.lag(0.95, since=10), 100)
 
     def test_a_new_stream_into_a_very_slow_link_catches_up(self):
-        sim = Sim(FlowControl(16000), capacity=1500, delay_ms=15).run(30)
+        # 1800, not 1500: at the 500 kbit/s minimum a frame is two data packets, and Reed-Solomon gives each block
+        # at least two full parity packets, so the stream puts about 1600 kbit/s on the wire and 1500 cannot carry it.
+        sim = Sim(FlowControl(16000), capacity=1800, delay_ms=15).run(30)
         self.assertLess(sim.seconds_behind(250, since=15), 1)
 
     def test_motion_after_a_still_screen_starts_where_it_left_off(self):
@@ -447,18 +458,19 @@ class SimTest(unittest.TestCase):
 
     def test_uneven_frame_sizes_keep_the_full_rate(self):
         flow = FlowControl(16000)
-        sim = Sim(flow, capacity=30000, uneven=0.6).run(30)
+        sim = Sim(flow, capacity=32000, uneven=0.6).run(30)     # parity is 25 to 30 percent of a frame
         self.assertEqual((sim.mean_target(), sim.skipped), (16000, 0))
 
     def test_loss_without_a_queue(self):
-        # Half a percent of packets lost on a fast link costs a frame now and then and no bitrate. At 3 percent
-        # frames are lost several times a second and the bitrate comes down, since a smaller frame is fewer
-        # packets and is lost less often, but it settles well above the minimum.
+        # Up to 3 percent of packets lost on a fast link costs no frames and no bitrate: Reed-Solomon rebuilds them.
+        # At 10 percent frames are lost several times a second and the bitrate comes down, since a smaller frame is
+        # fewer packets and is lost less often, but it settles well above the minimum.
+        for loss in (0.005, 0.03):
+            flow = FlowControl(16000)
+            sim = Sim(flow, capacity=50000, delay_ms=15, loss=loss).run(30)
+            self.assertEqual((flow.decreases, sim.lost_frames), (0, 0))
         flow = FlowControl(16000)
-        sim = Sim(flow, capacity=50000, delay_ms=15, loss=0.005).run(30)
-        self.assertEqual(flow.decreases, 0)
-        flow = FlowControl(16000)
-        sim = Sim(flow, capacity=50000, delay_ms=15, loss=0.03).run(30)
+        sim = Sim(flow, capacity=50000, delay_ms=15, loss=0.1).run(30)
         self.assertLess(sim.mean_target(), 16000)
         self.assertGreater(min(k for _at, k in sim.targets), 2000)
 
@@ -494,6 +506,48 @@ class SimTest(unittest.TestCase):
         sim = Sim(flow, capacity=50000, delay_ms=200).run(10)
         self.assertEqual(flow.decreases, 0)
         self.assertLess(sim.skipped, 20)                      # the frames behind the first key frame, once
+
+    def test_jitter_alone_keeps_the_rate(self):
+        # 35 +/- 12 ms each way and nothing else wrong with the link. Measured from the quickest acknowledgement
+        # in ten seconds, the luckiest of several hundred, jitter alone read as 40 ms of queue: over datagrams 5 cuts
+        # in these 30 s. In the first 3 s the jitter is not yet measured (see jitter_ms) and it can still cost a cut
+        # or two, which the bitrate makes up.
+        for tcp in (False, True):
+            flow = FlowControl(16000)
+            sim = Sim(flow, capacity=30000, delay_ms=35, jitter_ms=12, tcp=tcp).run(30)
+            self.assertLessEqual(flow.decreases, 2)
+            self.assertEqual(sim.mean_target(since=20), 16000)
+
+    def test_jitter_does_not_hide_a_queue(self):
+        sim = Sim(FlowControl(16000), capacity=steps((0, 30000), (10, 5000)), delay_ms=35, jitter_ms=12).run(25)
+        self.assertLess(sim.mean_target(15, 25), 5000)
+        self.assertLess(sim.lag(0.95, 15, 25), 100)
+
+    def test_a_longer_round_trip_mid_stream(self):
+        # 10 ms each way, then 60 (a VPN falling back from a direct path to a relay). With the old floor left in
+        # the window for ten seconds this was 14 cuts, down to the minimum. One cut shows the delay is not the
+        # stream's own, and the bitrate is back within a few seconds.
+        for tcp in (False, True):
+            flow = FlowControl(16000)
+            sim = Sim(flow, capacity=40000, delay_ms=steps((0, 10), (10, 60)), tcp=tcp).run(20)
+            self.assertLessEqual(flow.decreases, 1)
+            self.assertEqual(sim.target_at(16), 16000)
+
+    def test_a_round_trip_past_the_skip_limit_mid_stream(self):
+        # 10 ms each way, then 110: every frame now takes longer than the skip limit, so the stream skips until the
+        # floor follows. Before, that went on for ten seconds: 14 cuts, a mean of 1012 kbit/s from 20 to 30 s, and
+        # 39 key frames over datagrams.
+        for tcp in (False, True):
+            flow = FlowControl(16000)
+            sim = Sim(flow, capacity=40000, delay_ms=steps((0, 10), (10, 110)), tcp=tcp).run(30)
+            self.assertLessEqual(flow.decreases, 5)
+            self.assertGreater(sim.mean_target(20, 30), 10000)
+            self.assertLess(sim.keys, 15)
+
+    def test_a_queue_after_a_longer_round_trip_is_still_seen(self):
+        sim = Sim(FlowControl(16000), capacity=steps((0, 40000), (20, 5000)), delay_ms=steps((0, 10), (10, 60))).run(35)
+        self.assertLess(sim.mean_target(25, 35), 5000)
+        self.assertLess(sim.lag(0.95, 25, 35), 100)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,16 @@ receives, and this module uses those acknowledgements to see the queue and act o
   extra time is frames waiting somewhere on the way.
 - Backlog: the age of the oldest frame not yet acknowledged.
 
+Two things look like a queue and are not one:
+- Jitter. The fastest acknowledgement in ten seconds is the luckiest of several hundred, about three standard
+  deviations below a typical one: at 35 +/- 12 ms each way that alone reads as 40 ms of queue, and the bitrate went
+  to the minimum on a link with room to spare. So the queue is measured from the lowest the smoothed delay has
+  been (see jitter_ms), which is what a typical frame takes when nothing is waiting.
+- A longer path. When the round trip steps up and stays there (a VPN falling back from a direct path to a relay),
+  the old floor stays in the window for ten seconds, and the difference reads as a queue the whole time. A queue
+  of this stream's own drains once the bitrate is cut; one that stays level through a cut is the path, and the
+  floor moves up to it (see _follow_path).
+
 Both leave out the time a frame needs just to be sent (`send_ms`): a key frame can be ten or more times the size of
 a delta frame, and it, and the frames right behind it, take longer to arrive because of its length, not because of
 a queue. Without this a link with room to spare reads key frames as congestion and cuts bitrate it could carry.
@@ -36,6 +46,16 @@ KEY_COST_SETTLE = 4.0     # "behind" lasting this many times what it costs (see 
 KEY_COST_LIMIT_MS = 1000  # the most a key frame's cost counts for there
 STALL_SECONDS = 1.0       # frames out, and nothing sent or acknowledged for this long: see give_up_stalled
 STALL_SECONDS_MOST = 8.0  # however large the frame waited for
+QUEUE_CUT_MS = 40         # a queue longer than this lowers the bitrate
+QUEUE_LOW_MS = 10         # and one shorter than this lets it rise
+FLOOR_SECONDS = 10.0      # the floor is the quickest acknowledgement over this long
+SMOOTH_SAMPLES = 5        # the smoothed delay counts for jitter_ms once it has taken this many samples since a pause
+SMOOTH_HISTORY = 3.0      # and once it has this many seconds of history
+TREND_SECONDS = 1.0       # the queue's trend is measured over at most this long since the last cut or skip
+TREND_MIN_SECONDS = 0.2   # and at least this long
+RISING_MS_PER_S = 30      # a queue growing faster than this is a queue, however much jitter there is
+PATH_WAIT = 0.5           # after a cut, how long before a queue that has not moved is taken for the path
+PATH_LEVEL_MS = 10        # not moved: the lowest reading in each half of that time within this of each other
 
 
 class FlowControl:
@@ -47,6 +67,11 @@ class FlowControl:
         self.ack_delays = collections.deque()          # (at, delay ms, send ms), last 10 s, for the floor
         self.recent_ms = None                          # smoothed acknowledgement delay
         self.recent_queue_ms = None                    # smoothed queue delay of each acknowledged frame
+        self.smoothed_since_pause = 0                  # samples in recent_queue_ms since the last pause
+        self.smooth_delays = collections.deque()       # (at, floor + recent_queue_ms), last 10 s, for jitter_ms
+        self.queue_samples = collections.deque()       # (at, queue ms) since the last cut or skip, for the trend
+        self.path_check = False                        # a cut was made and _follow_path has not looked at it yet
+        self.sent_at_cut = 0.0                         # bytes a second sent when the last cut was made
         self.sent_recently = collections.deque()       # (at, bytes) over the last SEND_RATE_SECONDS
         self.sent_recently_bytes = 0
         self.ahead_bytes = 0.0                         # bytes still going out ahead of the next frame, as modelled
@@ -120,7 +145,7 @@ class FlowControl:
         if frame_id == self.key_id:
             self.key_delay_ms, self.key_id = delay, None
         self.ack_delays.append((now, delay, send))
-        while self.ack_delays and now - self.ack_delays[0][0] > 10:
+        while self.ack_delays and now - self.ack_delays[0][0] > FLOOR_SECONDS:
             self.ack_delays.popleft()
         self.recent_ms = delay if self.recent_ms is None else 0.7 * self.recent_ms + 0.3 * delay
         # Queue: the delay beyond the quickest one lately, less the send time beyond what that quickest frame
@@ -136,6 +161,16 @@ class FlowControl:
         paused = before is None or now - before[0] >= PAUSE_SECONDS
         self.recent_queue_ms = queue if paused or self.recent_queue_ms is None else (
             0.7 * self.recent_queue_ms + 0.3 * queue)
+        # The smoothed delay, for jitter_ms: only once it averages several frames. The first sample after a pause
+        # is a single frame's delay, as lucky or unlucky as any.
+        self.smoothed_since_pause = 1 if paused else self.smoothed_since_pause + 1
+        if self.smoothed_since_pause >= SMOOTH_SAMPLES:
+            self.smooth_delays.append((now, floor + self.recent_queue_ms))
+        while self.smooth_delays and now - self.smooth_delays[0][0] > FLOOR_SECONDS:
+            self.smooth_delays.popleft()
+        self.queue_samples.append((now, queue))
+        while now - self.queue_samples[0][0] > TREND_SECONDS:
+            self.queue_samples.popleft()
 
     def on_done(self, frame_id, now=None):
         """The viewer has finished with every frame up to this id (shown or given up). On the datagram path a frame's
@@ -184,7 +219,68 @@ class FlowControl:
         return min((d for _, d, _s in self.ack_delays), default=None)
 
     def queue_ms(self):
-        return self.recent_queue_ms or 0.0
+        """The smoothed queue delay, less what jitter alone puts there."""
+        return max(0.0, (self.recent_queue_ms or 0.0) - self.jitter_ms())
+
+    def jitter_ms(self):
+        """How far the lowest smoothed delay of the last ten seconds is above the floor. The floor is one lucky
+        frame; the smoothed delay at its lowest is what a frame takes with nothing waiting. On a steady link the two
+        are within a millisecond or two; with jitter they are apart by one and a half to two times its spread
+        (measured: 18 ms at 12 ms), all of which would otherwise read as a queue. A queue of this stream's own does
+        not raise it: between bursts the smoothed delay comes down to the floor. Not trusted on a short history (the
+        start, or just after a skip, when the history holds a queue draining)."""
+        floor = self.floor_ms()
+        if floor is None or not self.smooth_delays or (
+                self.smooth_delays[-1][0] - self.smooth_delays[0][0] < SMOOTH_HISTORY):
+            return 0.0
+        return max(0.0, min(d for _at, d in self.smooth_delays) - floor)
+
+    def _queue_rising(self):
+        """Whether the queue samples since the last cut or skip are growing faster than RISING_MS_PER_S (least
+        squares). Jitter moves single samples a long way but hardly moves the slope over a fraction of a second, so
+        this catches a queue starting to build before the jitter allowance is used up."""
+        s = self.queue_samples
+        if len(s) < 6 or s[-1][0] - s[0][0] < TREND_MIN_SECONDS:
+            return False
+        mean_at = sum(at for at, _q in s) / len(s)
+        mean_q = sum(q for _at, q in s) / len(s)
+        spread = sum((at - mean_at) ** 2 for at, _q in s)
+        return spread > 0 and sum((at - mean_at) * (q - mean_q) for at, q in s) / spread > RISING_MS_PER_S
+
+    def _follow_path(self, now):
+        """After a cut, a queue of this stream's own drains: the stream now sends less than the link carries. If
+        instead every frame since the cut still reads as queued, by about the same amount, and the stream did send
+        less, the delay is the path's (a longer route), not a queue, and the floor moves up to it. Left in the
+        window, the old floor would read as a queue for ten seconds and cut the bitrate every half second. Frames
+        skipped count as sending less: a step past the skip limit makes the stream skip until the floor follows.
+
+        A queue mistaken for the path costs little: its frames are the new floor only until a frame comes through
+        quicker, and the floor is the quickest."""
+        if not self.path_check or now - self.last_decrease < max(PATH_WAIT, 2 * (self.floor_ms() or 0.0) / 1000 + 0.25):
+            return
+        self.path_check = False
+        # The delays as measured, not less the send time: the send time is worked out at the stream's rate, so
+        # behind a key frame on a fast link it is too long and the queue readings scatter. The quickest frame in
+        # each half is one that waited behind nothing.
+        s = [(at, delay) for at, delay, _send in self.ack_delays if at >= self.last_decrease]
+        if len(s) < 6 or s[-1][0] - s[0][0] < PATH_WAIT / 2:
+            return
+        middle = (s[0][0] + s[-1][0]) / 2
+        before = min(d for at, d in s if at <= middle)
+        after = min(d for at, d in s if at > middle)
+        if min(before, after) - self.floor_ms() <= QUEUE_CUT_MS or abs(after - before) > PATH_LEVEL_MS:
+            return
+        sent = self._sent_rate(now)
+        if sent > 0.9 * self.sent_at_cut and sent >= USED_SHARE * self.target_kbps * 125:
+            return
+        old = self.floor_ms()
+        while self.ack_delays and self.ack_delays[0][0] < self.last_decrease:
+            self.ack_delays.popleft()
+        while self.smooth_delays and self.smooth_delays[0][0] < self.last_decrease:
+            self.smooth_delays.popleft()
+        shift = self.floor_ms() - old
+        self.queue_samples = collections.deque((at, max(0.0, q - shift)) for at, q in self.queue_samples)
+        self.recent_queue_ms = max(0.0, self.recent_queue_ms - shift)
 
     def backlog_ms(self, now=None):
         """Age of the oldest frame not yet acknowledged, less the time it needed just to be sent."""
@@ -233,6 +329,10 @@ class FlowControl:
                 self.asked_since_clear = True
                 return True, ask
             self.skipping = False
+            # What was measured before is a backlog that has been thrown away: it says nothing about the trend from
+            # here, and the smoothed delays it held would pass for jitter.
+            self.queue_samples.clear()
+            self.smooth_delays.clear()
         self.key_next, self.key_ends_skip = key, ends_skip
         return False, False
 
@@ -243,17 +343,25 @@ class FlowControl:
     def tick(self, now=None):
         """Called every TICK_SECONDS. Returns a new bitrate in kbit/s, or None to keep the current one."""
         now = _clock(now)
+        self._follow_path(now)
         queue = self.queue_ms()
         backlog = self.backlog_ms(now)
         old = self.target_kbps
         # Two or more unrepairable frames in a quarter second: smaller frames lose fewer packets each.
         lossy = self.losses >= 2
         self.losses = 0
-        if (queue > 40 or backlog > self.skip_limit_ms(now) or lossy) and now - self.last_decrease > 0.5:
+        # A queue past the limit with the jitter taken off, or one growing that is past it before (the jitter
+        # allowance would otherwise delay the cut by as much as the allowance).
+        rising = (self.recent_queue_ms or 0.0) > QUEUE_CUT_MS and self._queue_rising()
+        if ((queue > QUEUE_CUT_MS or rising or backlog > self.skip_limit_ms(now) or lossy)
+                and now - self.last_decrease > 0.5):
             self.target_kbps = max(self.min_kbps, int(self.target_kbps * 0.7))
             self.last_decrease = now
             self.decreases += 1
-        elif (queue < 10 and now - self.last_decrease > 2 and now - self.last_increase > 0.5
+            # The trend from here shows whether the cut was enough (see _queue_rising and _follow_path).
+            self.queue_samples.clear()
+            self.path_check, self.sent_at_cut = True, self._sent_rate(now)
+        elif (queue < QUEUE_LOW_MS and now - self.last_decrease > 2 and now - self.last_increase > 0.5
               and self._sent_rate(now) >= USED_SHARE * self.target_kbps * 125):
             # Only while the stream is really using the bitrate: an empty queue under a still screen says nothing
             # about what the link carries. Raised then, the bitrate is back at the maximum by the time the picture
@@ -270,6 +378,7 @@ class FlowControl:
             "ackFloorMs": round(floor, 1) if floor is not None else None,
             "ackMs": round(self.recent_ms, 1) if self.recent_ms is not None else None,
             "queueMs": round(self.queue_ms(), 1),
+            "jitterMs": round(self.jitter_ms(), 1),
             "backlogMs": round(self.backlog_ms(now), 1),
             "unacked": len(self.unacked),
             "skipping": self.skipping,

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for flow_control.py, with a simulated link. Run: python3 test_flow_control.py"""
+import random
 import unittest
 
 from flow_control import FlowControl, TICK_SECONDS
@@ -325,6 +326,39 @@ class FlowControlTest(unittest.TestCase):
         flow.on_send(2, 16000, 101.0)
         self.assertEqual(flow.give_up_stalled(102.3), 0)
         self.assertEqual(flow.give_up_stalled(103.5), 1)
+
+    def test_jitter_is_not_a_queue(self):
+        # Acknowledgements 40 ms apart from sending, give or take 12. The quickest of ten seconds of them is about
+        # 38 ms under a typical one: as a floor it reads as a queue over the limit with nothing waiting.
+        flow = FlowControl(8000)
+        rng = random.Random(1)
+        t = 100.0
+        for i in range(600):
+            flow.on_send(i + 1, 16000, t + i / 60)
+            flow.on_ack(i + 1, t + i / 60 + 0.04 + rng.gauss(0, 0.012))
+            if i >= 240 and i % 15 == 0:                      # from 4 s on: the jitter needs a few seconds to show
+                flow.tick(t + i / 60)
+        self.assertEqual(flow.decreases, 0)
+        self.assertGreater(flow.recent_queue_ms, 40)
+        self.assertLess(flow.queue_ms(), 40)
+        for i in range(600, 660):                             # then 60 ms more, and it stays: a queue
+            flow.on_send(i + 1, 16000, t + i / 60)
+            flow.on_ack(i + 1, t + i / 60 + 0.1 + rng.gauss(0, 0.012))
+        flow.tick(t + 11.0)
+        self.assertEqual(flow.decreases, 1)
+
+    def test_a_longer_round_trip_is_not_a_queue(self):
+        # The path goes from 10 to 60 ms each way mid-stream. One cut, the delay does not move, and the floor
+        # follows it; before, the old floor stayed for ten seconds and the bitrate went to the minimum.
+        flow = FlowControl(8000)
+        link = Link(10, 50000)
+        _, _, t, _ = run(flow, link, 10)
+        link.delay = 0.06
+        _, _, t, _ = run(flow, link, 2, start=t)
+        self.assertEqual(flow.decreases, 1)
+        self.assertGreater(flow.floor_ms(), 120)
+        run(flow, link, 5, start=t)
+        self.assertEqual((flow.decreases, flow.target_kbps), (1, 8000))
 
     def test_the_send_model_empties_over_a_pause(self):
         flow = FlowControl(8000)
