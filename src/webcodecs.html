@@ -253,6 +253,7 @@ function onMessage(event) {
       const offeredOn = ws;
       openDatagrams({
         url: `https://${location.host}/wt?token=${encodeURIComponent(data.token)}`,
+        certHashes: data.certHashes,
         onFrame: (id, key, timestamp, bytes) => handleFrame(key, timestamp, bytes),
         onLost: () => { askForKeyFrame(); },
         onAudio: (seq, timestamp, bytes, copy) => { if (audio) audio.onPacket(seq, timestamp, bytes, copy); },

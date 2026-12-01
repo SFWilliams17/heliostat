@@ -18,19 +18,22 @@ directory and a password it makes up, so it needs nothing from a real setup and 
 already running on the machine can stay up. Whatever it starts is stopped, and the directory removed, when it
 ends. It prints PASS or FAIL for each check and exits 0 only if every check passed.
 
-Chromium is driven over the DevTools protocol. The sender runs with a certificate the test makes for itself,
-self-signed and valid for ten days. Chromium accepts it for HTTPS by its public key
-(--ignore-certificate-errors-spki-list). That flag does nothing for WebTransport (the QUIC handshake still fails
-with "certificate unknown", Chromium 156), so for WebTransport the test hands the page's `new WebTransport(url)`
-the certificate's hash as `serverCertificateHashes`, which Chrome takes for a certificate valid two weeks or less.
-That one option is the only thing the test adds to what the page does. If Chromium's sandbox cannot start where
-you run this, add --chromium-flag=--no-sandbox.
+Chromium is driven over the DevTools protocol. The sender runs as a user would start it, with no --cert and
+--key, so it makes its own self-signed certificate for HTTPS. Chromium is told only to accept that one for HTTPS,
+by its public key (--ignore-certificate-errors-spki-list, the nearest thing to clicking through the warning). That
+flag does nothing for WebTransport (the QUIC handshake fails with "certificate unknown", Chromium 156), so a
+datagram case passing means the page got the hash of the sender's short-lived QUIC certificate from the sender and
+gave it to `new WebTransport` itself; the test adds nothing to the page's call. If Chromium's sandbox cannot start
+where you run this, add --chromium-flag=--no-sandbox.
 
 Cases
 -----
     x264-websocket          video over the WebSocket (the page opened with ?transport=websocket)
     x264-webtransport       video over WebTransport datagrams
     x264-webtransport-fails the host offers datagrams, the page cannot open them: video stays on the WebSocket
+    x264-cert-rotation      the sender's QUIC certificate lasts 12 s: a viewer connected across replacements keeps
+                            its datagram session, and a viewer that connects after them gets datagrams with the
+                            new certificate
     va-webtransport         as x264-webtransport with the GPU encoder (H.264), less its two reconnect checks;
                             only with a render node in /dev/dri
     va-hevc-fallback        the page is made to say it decodes HEVC, which headless Chromium cannot: after three
@@ -86,6 +89,8 @@ CASES = {
                           "then": "close-datagrams", "reconnects": True},
     "x264-webtransport-fails": {"sender": ["--encoder", "x264"], "query": "?e2e=no-webtransport",
                                 "transport": "websocket", "short": True},
+    "x264-cert-rotation": {"sender": ["--encoder", "x264", "--quic-cert-lifetime", "12"], "query": "",
+                           "transport": "datagram", "short": True, "rotation": True},
     "va-webtransport": {"sender": ["--encoder", "va"], "query": "", "transport": "datagram", "va": True,
                         "then": "close-datagrams"},
     "va-hevc-fallback": {"sender": ["--encoder", "va", "--codec", "hevc"], "query": "?e2e=claim-hevc",
@@ -96,10 +101,9 @@ CASES = {
 # Loaded into the page before its own scripts. It counts what the page does (frames given to the decoder, frames
 # decoded, key frame requests, acknowledgements) and lets the test break things on purpose: put junk in place of
 # the next key frame, lose key frame requests, make WebTransport unavailable. The page's own code is untouched;
-# its WebTransport gets the test certificate's hash (CERT_SHA256 is filled in at launch), see the top of this file.
+# the WebTransport it is given is passed on unchanged, options included, see the top of this file.
 PAGE_SCRIPT = r"""
 (() => {
-  const certificate = Uint8Array.from('CERT_SHA256'.match(/../g), (byte) => parseInt(byte, 16));
   const t = window.__e2e = { sockets: [], transports: [], keyRequests: 0, loseKeyRequests: 0, acks: 0,
     decoded: { key: 0, delta: 0 }, outputs: 0, decoders: 0, junkNextKey: false, keepTransports: false,
     slowTransports: 0 };
@@ -142,8 +146,10 @@ PAGE_SCRIPT = r"""
     window.WebTransport = class { constructor() { throw new Error('made unavailable by the test'); } };
   } else if (Transport) {
     window.WebTransport = class extends Transport {
-      constructor(url, options = {}) {
-        super(url, { ...options, serverCertificateHashes: [{ algorithm: 'sha-256', value: certificate }] });
+      constructor(url, options) {
+        super(url, options);
+        this.e2eHashes = ((options || {}).serverCertificateHashes || []).map((h) => Array.from(
+          new Uint8Array(h.value), (b) => b.toString(16).padStart(2, '0')).join(''));
         this.e2eEnded = false;
         this.e2eCloses = 0;
         this.closed.then(() => { this.e2eEnded = true; }, () => { this.e2eEnded = true; });
@@ -169,7 +175,7 @@ SNAPSHOT = r"""
     shown: h.frames ? h.frames.count : 0, width: v ? v.videoWidth : 0, height: v ? v.videoHeight : 0,
     outputs: t.outputs || 0, keys: t.decoded.key || 0, deltas: t.decoded.delta || 0,
     keyRequests: t.keyRequests || 0, acks: t.acks || 0, decoders: t.decoders || 0,
-    datagram: h.datagram || null, datagramError: h.datagramError || null,
+    hashes: t.transports && t.transports.length ? t.transports.at(-1).e2eHashes : null, datagram: h.datagram || null, datagramError: h.datagramError || null,
     transports: t.transports ? t.transports.length : 0,
     drops: h.net ? h.net.drops : 0, reconnects: h.net ? h.net.reconnects : 0,
     meter: meter ? meter.textContent : '' };
@@ -233,20 +239,6 @@ def have_va():
                for element in ("vah264enc", "vah265enc", "vapostproc"))
 
 
-def make_certificate(work):
-    """A self-signed certificate for 127.0.0.1 of the kind Chrome takes by hash for WebTransport: ECDSA P-256,
-    valid for under two weeks. Returns (certificate file, key file, hex sha-256 of the certificate)."""
-    cert, key = work / "e2e.crt", work / "e2e.key"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-                    "-days", "10", "-subj", "/CN=Heliostat e2e", "-addext", "subjectAltName=IP:127.0.0.1",
-                    "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
-    der = subprocess.run(["openssl", "x509", "-in", str(cert), "-outform", "der"],
-                         check=True, capture_output=True).stdout
-    digest = subprocess.run(["openssl", "dgst", "-sha256", "-binary"], input=der,
-                            check=True, capture_output=True).stdout
-    return cert, key, digest.hex()
-
-
 def spki_hash(cert):
     """base64(sha256(the certificate's public key)), the form Chromium's flag takes."""
     public = subprocess.run(["openssl", "x509", "-in", str(cert), "-pubkey", "-noout"],
@@ -261,9 +253,10 @@ def spki_hash(cert):
 class Sender:
     """The sender under test, as a child process with its own config directory and log."""
 
-    def __init__(self, work, port, display, cert, key):
-        self.work, self.port, self.display, self.cert, self.key = work, port, display, cert, key
+    def __init__(self, work, port, display):
+        self.work, self.port, self.display = work, port, display
         self.config = work / "config"
+        self.cert = self.config / "tls" / "self-signed.crt"     # made by the sender on its first start
         self.url = f"https://127.0.0.1:{port}"
         self.process = None
         self.log_path = None
@@ -277,8 +270,7 @@ class Sender:
         self.runs += 1
         self.log_path = self.work / f"sender-{self.runs}.log"
         command = [sys.executable, "-X", "faulthandler", str(SRC / "sender_ws.py"), "--port", str(self.port),
-                   "--bind", "127.0.0.1", "--config-dir", str(self.config), "--cert", str(self.cert),
-                   "--key", str(self.key), "--bitrate", "3000", *arguments]
+                   "--bind", "127.0.0.1", "--config-dir", str(self.config), "--bitrate", "3000", *arguments]
         if self.display:
             command += ["--wayland-display", self.display]
         with open(self.log_path, "wb") as log:
@@ -324,8 +316,8 @@ class Sender:
 class Browser:
     """Headless Chromium and one tab of it, driven over the DevTools protocol."""
 
-    def __init__(self, work, binary, spki, cert_sha256, extra_flags):
-        self.page_script = PAGE_SCRIPT.replace("CERT_SHA256", cert_sha256)
+    def __init__(self, work, binary, spki, extra_flags):
+        self.page_script = PAGE_SCRIPT
         self.profile = work / "chromium"
         self.log_path = work / "chromium.log"
         self.command = [binary, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={self.profile}",
@@ -547,6 +539,27 @@ async def pointer_round_trip(results, browser, shot):
                      "the cursor was not seen at the test's spot; it needs a dark screen there")
 
 
+async def rotation_checks(results, browser, first):
+    """The sender's QUIC certificate lasts 12 s and is replaced every 4 s. A viewer already connected must not notice,
+    and a viewer that connects after the first certificate has expired must be given, and accepted with, a new one."""
+    old_hashes = set(first["hashes"])
+    count, framesIn = first["transports"], first["datagram"]["framesIn"]
+    await asyncio.sleep(16)    # four replacements: the certificate this session was opened with has expired
+    ok, shot = await browser.until(lambda s: s["datagram"]["open"] and s["datagram"]["framesIn"] > framesIn + 20
+                                   and s["transport"] == "datagram", 10)
+    results.check("a viewer connected across the certificate's expiry and replacements keeps its datagram session",
+                  ok and shot["transports"] == count and shot["reconnects"] == first["reconnects"],
+                  f"{shot['datagram']['framesIn'] - framesIn} more frames, {shot['transports']} sessions opened"
+                  if ok else brief(shot))
+    await browser.call("Page.reload")    # a viewer that connects now
+    ok, shot = await browser.until(lambda s: s["transport"] == "datagram" and s["datagram"]
+                                   and s["datagram"]["framesIn"] > 0, 20)
+    results.check("a viewer that connects after the replacements gets datagrams with a new certificate",
+                  ok and bool(shot["hashes"]) and not old_hashes & set(shot["hashes"]),
+                  f"hashes {[h[:8] for h in shot['hashes'] or []]}, first page had {[h[:8] for h in old_hashes]}"
+                  if ok else brief(shot))
+
+
 async def browser_case(results, name, case, browser, sender, password):
     await sender.start(case["sender"])
     await without_sign_in(results, sender)
@@ -568,6 +581,11 @@ async def browser_case(results, name, case, browser, sender, password):
         lambda s: s["transport"] == wanted and (wanted != "datagram" or s["datagram"]["framesIn"] > 0), 15)
     detail = f"{shot['datagram']['framesIn']} frames from datagrams" if ok and wanted == "datagram" else ""
     results.need(f"the host sends video over the {wanted} path", ok, detail if ok else brief(shot))
+    if wanted == "datagram":
+        results.check("the page passed the hashes the sender gave it to WebTransport (the sender's own certificate)",
+                      bool(shot["hashes"]) and all(len(h) == 64 for h in shot["hashes"]), shot["hashes"])
+    if case.get("rotation"):
+        await rotation_checks(results, browser, shot)
     if case["query"] == "?e2e=no-webtransport":
         results.check("the page says that datagrams are unavailable",
                       bool(shot["datagramError"]) and "datagrams unavailable" in shot["meter"], shot["datagramError"])
@@ -706,8 +724,7 @@ async def run(args):
     chromium = args.chromium or next((shutil.which(n) for n in CHROMIUM_NAMES if shutil.which(n)), None)
     work = pathlib.Path(tempfile.mkdtemp(prefix="heliostat-e2e-"))
     password = secrets.token_urlsafe(18)   # a test password for this run only; never printed
-    cert, key, cert_sha256 = make_certificate(work)
-    sender = Sender(work, free_port(), args.wayland_display or wayland_display(), cert, key)
+    sender = Sender(work, free_port(), args.wayland_display or wayland_display())
     browser = None
     print(f"sender from {SRC} on {sender.url}, Wayland display {sender.display or '(none: input off)'}", flush=True)
     try:
@@ -727,7 +744,11 @@ async def run(args):
                     await scripted_case(results, name, case, sender, password)
                     continue
                 if browser is None:
-                    browser = Browser(work, chromium, spki_hash(cert), cert_sha256, args.chromium_flag)
+                    # Chromium has to be told the HTTPS certificate when it starts, and the sender makes that
+                    # certificate on its first start: so start the sender once, only to have it make one.
+                    await sender.start(["--encoder", "x264"])
+                    await sender.stop()
+                    browser = Browser(work, chromium, spki_hash(sender.cert), args.chromium_flag)
                     await browser.start()
                 await browser_case(results, name, case, browser, sender, password)
             except Failed:

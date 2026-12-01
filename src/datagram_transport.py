@@ -311,20 +311,74 @@ class _Protocol(QuicConnectionProtocol):
 
 
 class DatagramServer:
-    def __init__(self, host, port, cert, key, congestion="heliostat-steady"):
+    """With `cert` and `key` (files), QUIC uses that certificate. With neither, it makes its own short-lived one
+    (web_auth.short_lived_certificate) and replaces it while running, because Chrome trusts a self-signed certificate
+    for WebTransport only by hash. Those certificates and keys live in memory only; `certificate_hashes()` is what the
+    page needs. Each lasts `cert_lifetime` seconds and is made a third of that before it is first used, so the page
+    can be given the hash of the next one too: a page told the current hash just before a replacement still finds
+    its certificate on the server when it connects. Existing connections are not touched by a replacement."""
+
+    def __init__(self, host, port, cert, key, congestion="heliostat-steady", cert_lifetime=None):
         self.host, self.port = host, port
         self.config = QuicConfiguration(alpn_protocols=H3_ALPN, is_client=False, max_datagram_frame_size=65536,
                                         idle_timeout=15, congestion_control_algorithm=congestion)
-        self.config.load_cert_chain(cert, key)
+        self.certs = []             # self-signed mode: [serving now, next], each (certificate, key, hash, expires)
+        self.rotation = None
+        if cert is None:
+            import web_auth
+            self.cert_lifetime = cert_lifetime or web_auth.QUIC_CERT_SECONDS
+            self.interval = self.cert_lifetime / 3
+            self.certs = [self._make_certificate(), self._make_certificate()]
+            self._serve_first()
+        else:
+            self.config.load_cert_chain(cert, key)
         self.tokens = {}            # token -> (owner, expiry)
         self.server = None
+
+    def _make_certificate(self):
+        import web_auth
+        cert, key, digest = web_auth.short_lived_certificate(self.cert_lifetime)
+        return cert, key, digest, time.time() + self.cert_lifetime
+
+    def _serve_first(self):
+        # aioquic reads these when a connection starts, so only new connections get the new certificate.
+        self.config.certificate, self.config.private_key = self.certs[0][:2]
+        self.config.certificate_chain = []
+        self.rotate_at = time.time() + self.interval
+
+    def rotate_if_due(self):
+        """Serve the next certificate once its turn has come, and make the one after. Wall-clock time, so a host that
+        slept through several intervals does not keep serving a certificate that has expired."""
+        now = time.time()
+        if now < self.rotate_at:
+            return
+        if self.certs[1][3] - now < self.interval:  # the next one is nearly out of date too
+            self.certs = [self._make_certificate(), self._make_certificate()]
+        else:
+            self.certs = [self.certs[1], self._make_certificate()]
+        self._serve_first()
+
+    def certificate_hashes(self):
+        """Hex SHA-256 of the certificate served now and of the next one; [] when QUIC uses a certificate from files
+        (a CA-issued one, which Chrome trusts without a hash)."""
+        return [c[2] for c in self.certs]
+
+    async def _rotate(self):
+        while True:
+            await asyncio.sleep(min(30, self.interval / 4))
+            self.rotate_if_due()
 
     async def start(self):
         self.server = await serve(self.host, self.port, configuration=self.config,
                                   create_protocol=lambda *a, **k: _Protocol(*a, server=self, **k))
+        if self.certs:
+            self.rotation = asyncio.create_task(self._rotate())
 
     def close(self):
         """Close every connection and the UDP socket."""
+        if self.rotation is not None:
+            self.rotation.cancel()
+            self.rotation = None
         if self.server is not None:
             self.server.close()
             self.server = None

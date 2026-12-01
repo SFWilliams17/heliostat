@@ -42,9 +42,11 @@ python3 sender_ws.py --encoder va --codec hevc --bitrate 16000
 ```
 
 Then open `https://<host>:8082` in Chrome. Without `--cert` and `--key` the sender makes a self-signed certificate on
-first start. Chrome does not open WebTransport to a self-signed certificate, so with it video stays on the WebSocket;
-the datagram path needs a certificate Chrome trusts. `deploy/` has systemd user units that run it as a service with a
-Tailscale certificate. `python3 sender_ws.py --help` lists every option.
+first start, and Chrome warns about it once for the page. Datagrams still work: Chrome does not carry that exception
+over to WebTransport, so the sender gives the signed-in page the hash of a separate QUIC certificate (ECDSA P-256,
+valid 10 days, replaced about every 3 days and kept in memory only), which Chrome accepts by hash. With `--cert` and
+`--key` the same certificate serves both. `deploy/` has systemd user units that run it as a service with a Tailscale
+certificate. `python3 sender_ws.py --help` lists every option.
 
 Tests: `python3 -m unittest discover -s src -p 'test_*.py'`. End to end, with headless Chromium against a sender it
 starts itself (needs `chromium`): `python3 e2e/smoke.py`. `--no-va` leaves out the GPU cases; read the warning at

@@ -13,9 +13,11 @@
 - Setting a new password signs every browser out.
 """
 import asyncio
+import datetime
 import getpass
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import pathlib
@@ -374,3 +376,40 @@ def _addresses():
     except OSError:
         return set()
     return {f"IP:{a}" for a in out if ":" not in a}
+
+
+# Chrome does not apply the click-through exception for the page's certificate to WebTransport. For a certificate it
+# does not trust, the page has to name the certificate's SHA-256 (`serverCertificateHashes`), and Chrome accepts that
+# only for an X.509v3 certificate with an ECDSA P-256 key that is valid for less than two weeks (MDN and the W3C
+# WebTransport draft, section 14.4; Chromium 156 was also seen to accept 10 days, ECDSA P-256 and v3). So the QUIC
+# server does not use the HTTPS certificate: it gets its own, short-lived and replaced while the sender runs.
+QUIC_CERT_SECONDS = 10 * 86400
+QUIC_CERT_BACKDATE = 300        # seconds before now that validity starts, for a viewer whose clock runs a little behind
+
+
+def short_lived_certificate(lifetime=QUIC_CERT_SECONDS):
+    """A self-signed certificate for WebTransport, made in memory so that its key never reaches a disk.
+
+    Returns (certificate, private key, hex sha-256 of the certificate's DER form); the first two are objects from the
+    `cryptography` package, which aioquic needs, so it is there whenever datagrams are. The names are the HTTPS
+    certificate's, though Chrome does not check them when it is given the hash."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Heliostat")])
+    names = {n for n in {"localhost", socket.gethostname(), socket.getfqdn()} if n}
+    alternatives = [x509.DNSName(n) for n in sorted(names)]
+    addresses = {"127.0.0.1"} | {a[3:] for a in _addresses()}
+    alternatives += [x509.IPAddress(ipaddress.ip_address(a)) for a in sorted(addresses)]
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(seconds=QUIC_CERT_BACKDATE))
+            .not_valid_after(now + datetime.timedelta(seconds=lifetime))
+            .add_extension(x509.SubjectAlternativeName(alternatives), critical=False)
+            .sign(key, hashes.SHA256()))
+    digest = hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+    return cert, key, digest

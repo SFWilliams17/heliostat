@@ -739,7 +739,12 @@ async def websocket(request):
                            .encode("ascii", "replace")[:120])
             return ws
         if datagrams is not None:
-            await ws.send_str(json.dumps({"type": "datagrams", "token": datagrams.issue_token(session)}))
+            offer = {"type": "datagrams", "token": datagrams.issue_token(session)}
+            if datagrams.certificate_hashes():
+                # QUIC has a self-signed certificate, which Chrome takes only by hash. It goes to the page here,
+                # on the signed-in socket, and nowhere else, so a network attacker cannot make the page pin his.
+                offer["certHashes"] = datagrams.certificate_hashes()
+            await ws.send_str(json.dumps(offer))
         async for message in ws:
             if message.type == web.WSMsgType.TEXT:
                 try:
@@ -805,6 +810,9 @@ def main():
                         help="offer video over WebTransport datagrams with error correction (needs HTTPS and aioquic)")
     parser.add_argument("--quic-congestion", default="heliostat-steady",
                         help="QUIC congestion control for datagrams: heliostat-steady (no shrinking on loss) or reno")
+    parser.add_argument("--quic-cert-lifetime", type=int, default=0, metavar="SECONDS",
+                        help="without --cert: how long each of QUIC's own certificates lasts (default 10 days; Chrome "
+                             "takes at most under 14 days). Shorter is for testing the replacement")
     parser.add_argument("--audio", action=argparse.BooleanOptionalAction, default=True,
                         help="send the desktop's sound (Opus, from PipeWire through its PulseAudio interface)")
     parser.add_argument("--audio-device", default="@DEFAULT_MONITOR@",
@@ -835,6 +843,8 @@ def main():
         parser.error("--codec hevc needs --encoder va")
     if bool(args.cert) != bool(args.key):
         parser.error("--cert and --key go together")
+    if args.quic_cert_lifetime and not 6 <= args.quic_cert_lifetime <= 13 * 86400:
+        parser.error("--quic-cert-lifetime must be from 6 seconds to 13 days")
     if not 0 < args.port < 65536:
         parser.error("--port must be from 1 to 65535")
     for name in ("bitrate", "min_bitrate", "audio_bitrate"):
@@ -863,7 +873,10 @@ def main():
             print("datagrams: aioquic not installed, video stays on the WebSocket", flush=True)
         else:
             # Same port number as the web server, on UDP: the page's own origin, so its security policy allows it.
-            app["datagrams"] = DatagramServer(args.bind, args.port, str(cert), key_file, args.quic_congestion)
+            # Self-signed HTTPS (no --cert): QUIC makes its own short-lived certificate, see DatagramServer.
+            app["datagrams"] = DatagramServer(args.bind, args.port, str(cert) if args.cert else None,
+                                              key_file if args.cert else None, args.quic_congestion,
+                                              args.quic_cert_lifetime)
 
             async def start_datagrams(_app):
                 await _app["datagrams"].start()

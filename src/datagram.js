@@ -23,8 +23,15 @@ const INPUT_BYTES = 1000;   // keep each input datagram under Chrome's datagram 
 const REORDER_MS = 60;
 const GIVE_UP_MS = 200;
 
-export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
-  const transport = new WebTransport(url);
+// certHashes: hex SHA-256 of the host's certificates, given by the host over the signed-in WebSocket when its QUIC
+// certificate is self-signed (Chrome does not accept those for WebTransport otherwise). Leave it out for a
+// certificate Chrome trusts.
+export async function openDatagrams({ url, certHashes, onFrame, onLost, onAudio }) {
+  const options = certHashes && certHashes.length ? {
+    serverCertificateHashes: certHashes.map((hex) => ({
+      algorithm: 'sha-256', value: Uint8Array.from(hex.match(/../g), (byte) => parseInt(byte, 16)) })),
+  } : undefined;
+  const transport = new WebTransport(url, options);
   await transport.ready;
   const writer = transport.datagrams.writable.getWriter();
   const stats = { packets: 0, framesIn: 0, recovered: 0, lost: 0, late: 0, bad: 0, open: true, inputSent: 0,
