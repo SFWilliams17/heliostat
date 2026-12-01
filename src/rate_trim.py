@@ -15,7 +15,9 @@ RateTrim corrects both. The figure the encoder is given is target x picture x pa
   control did inside the window. It only ever lowers the figure (0.5 to 1).
 
 Every change of the encoder's bitrate costs about a second of picture: the encoder sends almost nothing (0.5 Mbit/s)
-for a second after one. So the figure only moves when it is more than 15 percent off.
+for a second after one. So the figure only moves when it is more than 15 percent off, and the window after a change
+teaches the picture factor nothing: it holds that second, reads as a picture that spends far less than its budget,
+and would take back a correction just made (lowered for a flat picture, raised again, lowered again).
 
 While frame_gate.py is leaving frames out the trim learns nothing and changes nothing: the capture then delivers
 more frames than it would with all of them encoded, and each encoded frame costs more.
@@ -43,6 +45,7 @@ class RateTrim:
         self.frames = 0
         self.offered = 0
         self.windows = 0
+        self.settling = False   # the last window ended with a change: this one holds the encoder starting over
 
     @property
     def scale(self):
@@ -67,6 +70,7 @@ class RateTrim:
         self.windows += 1
         if hold:
             return None
+        settling, self.settling = self.settling, False
         if fps < MIN_FPS:
             self.fps_history.clear()
             self.pace = 1.0
@@ -74,11 +78,12 @@ class RateTrim:
             self.fps_history.append(fps)
             self.pace = min(PACE_LIMIT, max(1.0, self.nominal_fps / max(self.fps_history)))
             # The first window holds the encoder's start, when it spends about half its budget.
-            if self.windows > 1 and spent > 0:
+            if self.windows > 1 and spent > 0 and not settling:
                 wanted = min(self.picture * STEP[1], max(self.picture * STEP[0], 1 / spent))
                 self.picture = min(PICTURE_LIMITS[1], max(PICTURE_LIMITS[0], wanted))
         wanted = self.picture * self.pace
         if abs(wanted - self.applied) <= DEADBAND * self.applied:
             return None
         self.applied = wanted
+        self.settling = True
         return wanted

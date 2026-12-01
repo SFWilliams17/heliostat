@@ -132,6 +132,64 @@ class RateTrimTest(unittest.TestCase):
         run(trim, enc, 16000, [120] * 30)
         self.assertEqual(trim.picture, PICTURE_LIMITS[0])
 
+    def test_the_window_after_a_change_does_not_take_it_back(self):
+        # The encoder sends almost nothing for a second after its bitrate changes, so the window after a change
+        # reads as a picture that spends about half its budget. A flat picture, 1.3 times over, must be brought
+        # down once and left there.
+        trim, enc = RateTrim(NOMINAL), Encoder(1.3)
+        changes, restarted = [], True
+        for _ in range(12):
+            frames = int(NOMINAL * WINDOW_SECONDS)
+            for i in range(frames):
+                starved = restarted and i < frames // 2
+                trim.on_frame(enc.kbps * 125 / NOMINAL * (0.05 if starved else enc.overshoot), enc.kbps)
+            scale = trim.tick()
+            restarted = scale is not None
+            if restarted:
+                changes.append(round(scale, 2))
+                enc.kbps = 16000 * scale
+        self.assertEqual(changes, [0.8])
+
+    def test_a_figure_of_nothing_teaches_nothing(self):
+        trim = RateTrim(NOMINAL)
+        Encoder().window(trim, 120, start=True)
+        trim.tick()
+        for _ in range(240):
+            trim.on_frame(2000, 0)                            # the encoder was given 0 kbit/s: no budget to compare
+        self.assertIsNone(trim.tick())
+        self.assertEqual(trim.picture, 1.0)
+
+    def test_an_empty_window(self):
+        trim, enc = RateTrim(NOMINAL), Encoder()
+        run(trim, enc, 16000, [60] * 4)
+        self.assertAlmostEqual(trim.scale, 2.0)
+        self.assertEqual(trim.tick(), 1.0)                    # no frames at all: a still screen, back to the target
+        self.assertIsNone(trim.tick())
+
+    def test_an_encoder_far_under_its_figure_is_left_alone(self):
+        trim, enc = RateTrim(NOMINAL), Encoder(0.05)
+        run(trim, enc, 16000, [120] * 8)
+        self.assertEqual(trim.scale, 1.0)
+
+    def test_frames_faster_than_the_nominal_rate(self):
+        trim, enc = RateTrim(NOMINAL), Encoder()
+        run(trim, enc, 16000, [150] * 4)
+        self.assertEqual(trim.pace, 1.0)
+        self.assertEqual(trim.scale, 1.0)
+
+    def test_a_held_window_is_thrown_away_whole(self):
+        # While the gate leaves frames out nothing is learned, and nothing of that window leaks into the next.
+        trim, enc = RateTrim(NOMINAL), Encoder()
+        run(trim, enc, 16000, [120] * 3)
+        for _ in range(240):
+            trim.on_offered()
+        for _ in range(60):
+            trim.on_frame(enc.kbps * 125 / NOMINAL * 4, enc.kbps)
+        self.assertIsNone(trim.tick(hold=True))
+        self.assertEqual((trim.bytes, trim.budget, trim.frames, trim.offered), (0, 0.0, 0, 0))
+        run(trim, enc, 16000, [120] * 2)
+        self.assertEqual(trim.scale, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

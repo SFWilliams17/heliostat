@@ -99,6 +99,91 @@ class FrameGateTest(unittest.TestCase):
         hold(gate, 500, 20)
         self.assertEqual(gate.level_kbps, 1000)
 
+    def ramp(self, gate, target, t, top=16000):
+        """Flow control's ramp from target: 8 percent every half second. Returns the level changes."""
+        changes = []
+        while target < top:
+            target = min(top, int(target * 1.08 + 50))
+            t += 0.5
+            change = gate.update(target, t)
+            if change:
+                changes.append((change, target))
+        return changes
+
+    def test_a_ramp_from_a_low_level_doubles_it_each_time(self):
+        # After a deep cut the target passes the lowered level long before the link is known to carry the full
+        # bitrate. Each rise leaves the target at half the level, never at a sixteenth of it.
+        gate = FrameGate(16000)
+        hold(gate, 500, 3)
+        self.assertEqual(gate.level_kbps, 1000)
+        changes = self.ramp(gate, 500, 10.0)
+        self.assertEqual([level for level, _ in changes][-1], 16000)
+        self.assertEqual(len(changes), 4)
+        for level, target in changes:
+            self.assertLessEqual(level, target * 2)
+        self.assertFalse(gate.gating)
+
+    def test_a_target_that_stops_under_the_new_level_leaves_it_there(self):
+        # A link that carries 3500: the target passes the level of 2000 and then goes up and down under the new one.
+        gate = FrameGate(16000)
+        hold(gate, 1000, 3)
+        self.assertEqual(self.ramp(gate, 1000, 10.0, top=3500), [(4312, 2156)])
+        t, changes = 30.0, []
+        for _ in range(10):                                   # cut to 0.7, climb back, for a minute
+            changes += [gate.update(2450, t + i / 4) for i in range(8)]
+            changes += [c for c, _ in self.ramp(gate, 2450, t + 2, top=3500)]
+            t += 6
+        self.assertEqual([c for c in changes if c], [])
+
+    def test_the_cost_of_a_frame_follows_the_level(self):
+        # Frames cost the encoder's budget, 1/120 s of its level. Right after the level changes, the gate must
+        # let through what the target allows at the new cost, not at the cost it learned at the old level.
+        gate = FrameGate(16000)
+        hold(gate, 1000, 3)                                   # level 2000
+        cost = lambda _gap: gate.level_kbps / 120             # noqa: E731
+        stream(gate, 60, 2, cost, start=3)
+        self.assertEqual(gate.update(2100, 5.0), 4200)
+        sent, t = 0.0, 5.0
+        for i in range(30):                                   # the first half second at the new level
+            if gate.offer(t + i / 60):
+                sent += gate.level_kbps / 120
+                gate.on_encoded(gate.level_kbps / 120 * 125, key=False)
+        self.assertLess(sent / 0.5, 2100 * 1.25)
+
+    def test_a_still_screen_passes_every_repeat(self):
+        # The capture repeats a still screen every 200 ms while frames are being left out. Each repeat goes.
+        gate = FrameGate(16000)
+        stream(gate, 80, 1, 200)
+        gate.update(500, 1)
+        self.assertTrue(all(gate.offer(2 + i * 0.2) for i in range(20)))
+        self.assertEqual(gate.dropped, 0)
+
+    def test_a_target_of_nothing(self):
+        gate = FrameGate(16000)
+        stream(gate, 80, 1, 200)
+        self.assertIsNone(gate.update(0, 1))
+        self.assertEqual(hold(gate, 0, 2, start=1.25), [500])  # the level stops at the minimum
+        passed = sum(gate.offer(4 + i / 80) for i in range(80))
+        self.assertLessEqual(passed, 11)                      # only the frame every 100 ms that always goes
+        self.assertGreaterEqual(passed, 9)
+
+    def test_frames_of_no_size_and_no_frames_yet(self):
+        gate = FrameGate(16000)
+        gate.update(4000, 0)
+        self.assertIsNone(gate.rate)
+        self.assertTrue(all(gate.offer(i / 80) for i in range(80)))   # nothing known about a frame's cost: all go
+        gate.on_encoded(0, key=False)
+        self.assertIsNone(gate.rate)
+        self.assertTrue(gate.offer(1.0))
+
+    def test_a_long_gap_saves_up_no_more_than_the_burst(self):
+        gate = FrameGate(16000)
+        stream(gate, 80, 1, 200)
+        gate.update(4000, 1)                                  # 20 frames a second at 200 kbit a frame
+        gate.offer(1.0)
+        passed = sum(gate.offer(3600 + i / 80) for i in range(8))     # an hour later, 8 frames in 100 ms
+        self.assertLessEqual(passed, 4)
+
 
 if __name__ == "__main__":
     unittest.main()
