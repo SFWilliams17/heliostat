@@ -1,0 +1,5 @@
+[Unit]
+Description=Renew Heliostat's tailnet certificate
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/heliostat-cert

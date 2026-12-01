@@ -1,0 +1,11 @@
+#!/bin/sh
+# Fetch or renew this machine's Tailscale certificate; restart Heliostat if it changed.
+set -e
+dir="$HOME/.config/heliostat/tls"
+host=$(tailscale status --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+mkdir -p "$dir"
+before=$(sha256sum "$dir/tailnet.crt" 2>/dev/null || true)
+tailscale cert --cert-file "$dir/tailnet.crt" --key-file "$dir/tailnet.key" "$host"
+chmod 600 "$dir/tailnet.key"
+after=$(sha256sum "$dir/tailnet.crt")
+if [ "$before" != "$after" ] && systemctl --user is-active --quiet heliostat; then systemctl --user restart heliostat; fi

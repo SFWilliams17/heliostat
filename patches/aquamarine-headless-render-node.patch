@@ -1,0 +1,51 @@
+diff --git a/src/backend/Headless.cpp b/src/backend/Headless.cpp
+index 7062617..7b108f6 100644
+--- a/src/backend/Headless.cpp
++++ b/src/backend/Headless.cpp
+@@ -1,5 +1,6 @@
+ #include <aquamarine/backend/Headless.hpp>
+ #include <fcntl.h>
++#include <cstdlib>
+ #include <algorithm>
+ #include <ctime>
+ #include <sys/timerfd.h>
+@@ -14,6 +15,10 @@ using namespace Hyprutils::Math;
+ 
+ #define TIMESPEC_NSEC_PER_SEC 1000000000LL
+ 
++// Local patch: let the headless backend own a DRM render node so CBackend::start()
++// can build a GBM allocator without any KMS device. Set AQ_HEADLESS_RENDER_NODE=/dev/dri/renderD128.
++static int g_headlessRenderNodeFD = -1;
++
+ Aquamarine::CHeadlessOutput::CHeadlessOutput(const std::string& name_, Hyprutils::Memory::CWeakPointer<CHeadlessBackend> backend_) : backend(backend_) {
+     name = name_;
+ 
+@@ -113,6 +118,14 @@ eBackendType Aquamarine::CHeadlessBackend::type() {
+ }
+ 
+ bool Aquamarine::CHeadlessBackend::start() {
++    const char* node = getenv("AQ_HEADLESS_RENDER_NODE");
++    if (g_headlessRenderNodeFD < 0 && node && *node) {
++        g_headlessRenderNodeFD = open(node, O_RDWR | O_CLOEXEC);
++        if (g_headlessRenderNodeFD < 0)
++            backend->log(AQ_LOG_ERROR, std::format("headless: cannot open render node {}: {}", node, strerror(errno)));
++        else
++            backend->log(AQ_LOG_DEBUG, std::format("headless: using render node {} (fd {}) for the allocator", node, g_headlessRenderNodeFD));
++    }
+     return true;
+ }
+ 
+@@ -121,11 +134,11 @@ std::vector<SP<SPollFD>> Aquamarine::CHeadlessBackend::pollFDs() {
+ }
+ 
+ int Aquamarine::CHeadlessBackend::drmFD() {
+-    return -1;
++    return g_headlessRenderNodeFD;
+ }
+ 
+ int Aquamarine::CHeadlessBackend::drmRenderNodeFD() {
+-    return -1;
++    return g_headlessRenderNodeFD;
+ }
+ 
+ bool Aquamarine::CHeadlessBackend::dispatchEvents() {

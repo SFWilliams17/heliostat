@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Heliostat</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px/1.5 ui-monospace, Consolas, monospace; }
+  video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #meter { position: fixed; top: 8px; left: 8px; padding: 8px 10px; background: rgba(0, 0, 0, .75); white-space: pre; pointer-events: none; }
+  #controls { position: fixed; top: 8px; right: 8px; display: flex; gap: 6px; }
+  #controls button { font: inherit; padding: 4px 8px; }
+  :fullscreen #controls { display: none; }
+  video:focus { outline: none; }
+</style>
+</head>
+<body>
+<video id="video" autoplay muted playsinline></video>
+<div id="meter">connecting…</div>
+<div id="controls"></div>
+<script type="module">
+import { setupInput, setupLatencyTest } from './input.js';
+import { openDatagrams } from './datagram.js';
+import { createAudio } from './audio.js';
+// Frames arrive over a WebSocket, are decoded here with WebCodecs and handed straight to a <video> element through
+// a track generator. There is no jitter buffer in this path.
+const video = document.getElementById('video');
+const meter = document.getElementById('meter');
+window.heliostat = { state: 'connecting', host: null, frames: null, decoder: null, errors: 0 };
+
+if (!window.isSecureContext || !('VideoDecoder' in window) || !('MediaStreamTrackGenerator' in window)) {
+  meter.textContent = 'Needs a secure page (https or localhost) in Chrome: WebCodecs or the track generator is missing.';
+  throw new Error('unsupported');
+}
+
+const generator = new MediaStreamTrackGenerator({ kind: 'video' });
+const writer = generator.writable.getWriter();
+video.srcObject = new MediaStream([generator]);
+
+// Per-frame bookkeeping, keyed by the frame's timestamp in microseconds.
+const arrivedAt = new Map();
+const decodedAt = new Map();
+const window_ms = 5000;
+let log = [];
+let decodeQueueDrops = 0;
+let sinkDrops = 0;
+let needKey = true;
+
+// Connection health, for the meter and for tests (window.heliostat.net).
+const net = { drops: 0, reconnects: 0, gaps: [], lastArrival: 0, bytes: [], connectedAt: 0, failedTries: 0, window: {},
+  outages: [], frozenSince: 0 };
+window.heliostat.net = net;
+// Sound: ?audio=0 leaves it off.
+const audio = new URLSearchParams(location.search).get('audio') === '0' ? null : createAudio({ send: (m) => send(m) });
+if (audio) { window.heliostat.audio = audio.stats; window.heliostat.measureAudioDelay = audio.measureAudioDelay; }
+let ws = null;
+let dt = null;   // the WebTransport datagram session, when the host offers one (datagram.js)
+const send = (message) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(message)); };
+// Input goes as datagrams while a datagram session is open (datagram.js), else over the WebSocket.
+// ?input=websocket keeps it on the WebSocket, for comparison.
+const sendInput = (message) => {
+  if (dt && dt.stats.open && params.get('input') !== 'websocket') dt.sendInput(message); else send(message);
+};
+const hooks = { onDecoded: null, onPresented: null };
+// Round trip of a small message over the stream's own socket: window.heliostat.measureRoundTrip(50).
+window.heliostat.measureRoundTrip = async (count = 50) => {
+  window.heliostat.pongs = [];
+  for (let i = 0; i < count; i++) { send({ type: 'ping', t: performance.now() }); await new Promise((r) => setTimeout(r, 50)); }
+  await new Promise((r) => setTimeout(r, 300));
+  const v = [...window.heliostat.pongs].sort((a, b) => a - b);
+  if (!v.length) return { n: 0, sent: count }; // no answers, for example while reconnecting
+  return { n: v.length, min: +v[0].toFixed(2), p50: +v[Math.floor(v.length / 2)].toFixed(2), p95: +v[Math.floor(v.length * 0.95)].toFixed(2), max: +v[v.length - 1].toFixed(2) };
+};
+const askForKeyFrame = () => { needKey = true; send({ type: 'keyframe' }); };
+
+const decoder = new VideoDecoder({
+  output: (frame) => {
+    const now = performance.now();
+    decodedAt.set(frame.timestamp, now);
+    if (hooks.onDecoded) hooks.onDecoded(frame, now);
+    // The generator takes ownership of the frame. If it is backed up, drop this one: a newer frame is coming.
+    if (writer.desiredSize !== null && writer.desiredSize <= 0) { frame.close(); sinkDrops++; return; }
+    writer.write(frame).catch(() => {});
+  },
+  error: (e) => {
+    window.heliostat.errors++;
+    window.heliostat.state = 'decoder error: ' + e.message;
+    configure();
+    askForKeyFrame();
+  },
+});
+
+// The codec string comes from the stream's own sequence parameter set (profile, constraints, level), read from
+// the first key frame, so any H.264 profile or HEVC stream decodes. Annex B input, so no description.
+let codec = null;
+const hex = (b) => b.toString(16).padStart(2, '0');
+function codecFromKeyFrame(bytes) {
+  for (let i = 0; i + 4 < bytes.length; i++) {
+    if (bytes[i] !== 0 || bytes[i + 1] !== 0 || bytes[i + 2] !== 1) continue;
+    const nal = bytes[i + 3];
+    if ((nal & 0x9f) === 7) return `avc1.${hex(bytes[i + 4])}${hex(bytes[i + 5])}${hex(bytes[i + 6])}`;
+    if (nal === 0x42 && bytes[i + 4] === 0x01) return hevcCodec(bytes.subarray(i + 5));
+  }
+  return null;
+}
+// HEVC: the profile, tier and level at the start of the sequence parameter set, as Chrome's hvc1 string wants
+// (ISO/IEC 14496-15 annex E): hvc1.<profile>.<compatibility flags reversed>.<tier><level>.<constraint bytes>.
+function hevcCodec(sps) {
+  const b = [];
+  for (let i = 0, zeros = 0; i < sps.length && b.length < 13; i++) {
+    if (zeros >= 2 && sps[i] === 3) { zeros = 0; continue; }   // emulation prevention byte
+    zeros = sps[i] === 0 ? zeros + 1 : 0;
+    b.push(sps[i]);
+  }
+  if (b.length < 13) return null;
+  const space = ['', 'A', 'B', 'C'][b[1] >> 6];
+  const tier = (b[1] & 0x20) ? 'H' : 'L';
+  let compat = ((b[2] << 24) | (b[3] << 16) | (b[4] << 8) | b[5]) >>> 0;
+  let reversed = 0;
+  for (let k = 0; k < 32; k++) { reversed = ((reversed << 1) | (compat & 1)) >>> 0; compat >>>= 1; }
+  const constraints = b.slice(6, 12);
+  while (constraints.length && constraints[constraints.length - 1] === 0) constraints.pop();
+  return ['hvc1', space + (b[1] & 0x1f), reversed.toString(16).toUpperCase(), tier + b[12],
+    ...constraints.map((c) => c.toString(16).toUpperCase())].join('.');
+}
+// What this Chrome can decode, sent to the host when connecting so it can choose. Chrome decodes HEVC only with a
+// hardware decoder; without one the host sends H.264. ?codec=h264 asks for H.264 even where HEVC would work.
+let viewerCodecs = 'h264';
+const codecsChecked = new URLSearchParams(location.search).get('codec') === 'h264' ? Promise.resolve()
+  : VideoDecoder.isConfigSupported({ codec: 'hvc1.1.6.L150.B0' })
+  .then((r) => { if (r.supported) viewerCodecs = 'hevc,h264'; })
+  .catch(() => {})
+  .then(() => { window.heliostat.viewerCodecs = viewerCodecs; });
+function configure() {
+  if (codec) decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' });
+}
+
+// The connection reconnects by itself after a drop, waiting 0.5 s, 1 s, 2 s and then up to 5 s between tries.
+// A socket that has gone quiet for 3 s counts as dropped: the host reports every second, so silence means the
+// link is gone even if the socket has not noticed yet. After a few failed tries the page checks whether the
+// sign-in has expired and, if so, goes to the sign-in page.
+let lastMessageAt = 0;
+let retry = 0;
+let reconnectTimer = null;
+function connect() {
+  const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?codecs=${viewerCodecs}`);
+  sock.binaryType = 'arraybuffer';
+  ws = sock;
+  sock.onopen = () => {
+    if (sock !== ws) return;
+    window.heliostat.state = 'connected';
+    retry = 0; net.failedTries = 0;
+    lastMessageAt = net.connectedAt = performance.now();
+    net.lastArrival = 0;
+    needKey = true; // the host starts each connection with a key frame
+  };
+  sock.onclose = () => { if (sock === ws) dropped(); };
+  sock.onmessage = (event) => { if (sock === ws) onMessage(event); };
+}
+function dropped() {
+  if (reconnectTimer) return;
+  if (dt) { dt.close(); dt = null; }
+  if (retry === 0 && net.connectedAt) { net.drops++; net.frozenSince = net.lastArrival || performance.now(); }
+  else net.failedTries++;
+  ws = null;
+  retry++;
+  const wait = Math.min(5000, 500 * 2 ** (retry - 1));
+  window.heliostat.state = `connection lost, retrying in ${(wait / 1000).toFixed(1)} s`;
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+    if (net.failedTries >= 3) {
+      try {
+        const r = await fetch('/', { redirect: 'manual', cache: 'no-store' });
+        if (r.type === 'opaqueredirect') { location.href = '/login'; return; }
+      } catch { /* host unreachable: keep trying */ }
+    }
+    net.reconnects++;
+    window.heliostat.state = 'reconnecting';
+    connect();
+  }, wait);
+}
+setInterval(() => {
+  if (ws && ws.readyState === 1 && performance.now() - lastMessageAt > 3000) {
+    const stale = ws;
+    dropped();
+    try { stale.close(); } catch { /* already closing */ }
+  }
+}, 500);
+
+function onMessage(event) {
+  lastMessageAt = performance.now();
+  if (typeof event.data === 'string') {
+    const data = JSON.parse(event.data);
+    if (data.type === 'pong') { (window.heliostat.pongs ||= []).push(performance.now() - data.t); return; }
+    if (data.type === 'datagrams' && params.get('transport') !== 'websocket') {
+      // The host offers video as datagrams. ?transport=websocket keeps it on the WebSocket, for comparison.
+      openDatagrams({
+        url: `https://${location.host}/wt?token=${encodeURIComponent(data.token)}`,
+        onFrame: (id, key, timestamp, bytes) => handleFrame(key, timestamp, bytes),
+        onLost: () => { askForKeyFrame(); },
+        onAudio: (seq, timestamp, bytes, copy) => { if (audio) audio.onPacket(seq, timestamp, bytes, copy); },
+      }).then((session) => { dt = session; window.heliostat.datagram = session.stats; })
+        .catch((e) => { window.heliostat.datagramError = String(e); });
+      return;
+    }
+    if (data.type === 'host') {
+      window.heliostat.host = data;
+      if (data.probes && data.probes.length && window.heliostat.hostProbes) window.heliostat.hostProbes.push(...data.probes);
+    }
+    return;
+  }
+  const view = new DataView(event.data);
+  if (view.getUint8(0) === 2) {   // audio over the WebSocket: type 2, sequence number, timestamp, Opus
+    if (audio) audio.onPacket(view.getUint32(4, true), view.getFloat64(8, true), new Uint8Array(event.data, 16));
+    return;
+  }
+  const key = (view.getUint8(1) & 1) === 1;
+  // Acknowledge at once: the host uses these to see how far behind the link is (flow_control.py).
+  send({ type: 'ack', id: view.getUint32(4, true) });
+  handleFrame(key, view.getFloat64(8, true), new Uint8Array(event.data, 16));
+}
+
+// One encoded frame, from either the WebSocket or the datagram session.
+function handleFrame(key, rawTimestamp, bytes) {
+  const now = performance.now();
+  const timestamp = Math.round(rawTimestamp);
+  if (net.lastArrival) net.gaps.push([now, now - net.lastArrival]);
+  // First frame after a reconnect: how long the picture was frozen, from the last frame before the drop.
+  if (net.frozenSince) { net.outages.push(+(now - net.frozenSince).toFixed(0)); net.frozenSince = 0; }
+  net.lastArrival = now;
+  net.bytes.push([now, bytes.byteLength]);
+  if (needKey && !key) return;
+  needKey = false;
+  if (key) {
+    const found = codecFromKeyFrame(bytes.subarray(0, Math.min(256, bytes.byteLength)));
+    if (found && found !== codec) { codec = found; window.heliostat.codec = codec; configure(); }
+  }
+  if (!codec) { askForKeyFrame(); return; }
+  // If the decoder falls behind, its queue is delay. Start again from the next key frame instead.
+  if (decoder.decodeQueueSize > 3 && !key) { decodeQueueDrops++; askForKeyFrame(); return; }
+  arrivedAt.set(timestamp, now);
+  if (arrivedAt.size > 300) arrivedAt.delete(arrivedAt.keys().next().value);
+  if (decodedAt.size > 300) decodedAt.delete(decodedAt.keys().next().value);
+  decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data: bytes }));
+}
+
+// When a frame is handed to the compositor, and when it is expected on screen. The track generator carries the
+// frame's timestamp through as mediaTime, which links each callback to its arrival.
+function onFrame(now, meta) {
+  if (hooks.onPresented) hooks.onPresented(meta);
+  const timestamp = Math.round(meta.mediaTime * 1e6);
+  const arrived = arrivedAt.get(timestamp);
+  const decoded = decodedAt.get(timestamp);
+  if (arrived !== undefined) {
+    log.push({
+      at: now,
+      decode: decoded !== undefined ? decoded - arrived : NaN,
+      receiveToPresent: meta.presentationTime - arrived,
+      receiveToDisplay: meta.expectedDisplayTime - arrived,
+      presentToDisplay: meta.expectedDisplayTime - meta.presentationTime,
+      shown: meta.presentedFrames,
+    });
+  }
+  while (log.length && log[0].at < now - window_ms) log.shift();
+  video.requestVideoFrameCallback(onFrame);
+}
+video.requestVideoFrameCallback(onFrame);
+
+const controls = document.getElementById('controls');
+const params = new URLSearchParams(location.search);
+// ?noinput=1 leaves input off, to compare display timing with and without it.
+if (params.get('noinput') !== '1') setupInput({ video, send: sendInput, controls });
+setupLatencyTest({ video, send: sendInput, controls, hooks });
+codecsChecked.then(connect);
+
+function summarize(values) {
+  values = values.filter((v) => Number.isFinite(v));
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const pick = (q) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
+  const avg = sorted.reduce((a, b) => a + b, 0) / sorted.length;
+  return { avg: +avg.toFixed(2), p50: +pick(0.5).toFixed(2), p95: +pick(0.95).toFixed(2), max: +sorted[sorted.length - 1].toFixed(2) };
+}
+
+setInterval(() => {
+  const span = log.length > 1 ? (log[log.length - 1].at - log[0].at) / 1000 : 0;
+  window.heliostat.frames = {
+    count: log.length,
+    shownFps: span ? +((log[log.length - 1].shown - log[0].shown) / span).toFixed(1) : 0,
+    decode: summarize(log.map((f) => f.decode)),
+    receiveToPresent: summarize(log.map((f) => f.receiveToPresent)),
+    receiveToDisplay: summarize(log.map((f) => f.receiveToDisplay)),
+    presentToDisplay: summarize(log.map((f) => f.presentToDisplay)),
+    decodeQueueDrops, sinkDrops,
+  };
+  // Link figures over the same 5 s window. Gaps between frames only mean stalls while the screen keeps changing,
+  // as the test screen's clock does; a still desktop sends no frames at all.
+  const cutoff = performance.now() - window_ms;
+  net.gaps = net.gaps.filter((g) => g[0] >= cutoff);
+  net.bytes = net.bytes.filter((b) => b[0] >= cutoff);
+  const gapValues = net.gaps.map((g) => g[1]);
+  net.window = {
+    longestGapMs: gapValues.length ? +Math.max(...gapValues).toFixed(1) : null,
+    gapsOver100ms: gapValues.filter((g) => g > 100).length,
+    gapsOver250ms: gapValues.filter((g) => g > 250).length,
+    kbps: Math.round(net.bytes.reduce((a, b) => a + b[1], 0) * 8 / (window_ms / 1000) / 1000),
+  };
+  const h = window.heliostat;
+  const f = h.frames;
+  const line = (label, s) => s ? `${label} avg ${s.avg}  p95 ${s.p95}  max ${s.max} ms` : `${label} –`;
+  const sent = h.host && h.host.sent;
+  meter.textContent = [
+    `${h.state}  WebCodecs  ${video.videoWidth}x${video.videoHeight}  ${f.shownFps} fps shown`,
+    line('decode           ', f.decode),
+    line('receive → present', f.receiveToPresent),
+    line('receive → display', f.receiveToDisplay),
+    sent ? `host capture → sent avg ${sent.avg}  p95 ${sent.p95}  max ${sent.max} ms  (${h.host.capturedFps} fps captured)` : 'host –',
+    `${h.host ? h.host.transport : '–'}` + (h.datagram ? ` (packets ${h.datagram.packets}, rebuilt ${h.datagram.recovered}, frames lost ${h.datagram.lost})` : '') +
+      (h.datagramError ? `  datagrams unavailable: ${h.datagramError}` : ''),
+    `link ${net.window.kbps} kbit/s  longest gap ${net.window.longestGapMs ?? '–'} ms  drops ${net.drops}` +
+      (h.host && h.host.flow ? `  ack ${h.host.flow.ackMs} ms (floor ${h.host.flow.ackFloorMs})  queue ${h.host.flow.queueMs} ms  target ${h.host.flow.targetKbps} kbit/s  skipped ${h.host.droppedForQueue}` : ''),
+    h.audio ? `audio ${h.audio.state}  buffer ${h.audio.bufferedMs} ms (target ${h.audio.targetMs})  device ${h.audio.outputLatencyMs} ms  ` +
+      `underruns ${h.audio.underruns}  rebuilt ${h.audio.recovered}  skipped ${h.audio.skipped}` +
+      (h.audio.state === 'suspended' ? '  (click the page for sound)' : '') : 'audio off',
+  ].join('\n');
+}, 1000);
+</script>
+</body>
+</html>

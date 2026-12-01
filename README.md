@@ -1,0 +1,52 @@
+# Heliostat
+
+A remote desktop for Linux in a Chrome tab, built to feel local over the internet.
+
+The host captures a Wayland desktop through the desktop portal, encodes it on the GPU with GStreamer (VA-API, HEVC
+or H.264; x264 on the CPU as a fallback), and sends video, sound and input to the browser. The viewer installs
+nothing: it is a web page behind HTTPS and a password, decoding with WebCodecs.
+
+## How it works
+
+- **Capture:** `xdg-desktop-portal` screen cast into PipeWire (`portal_capture.py`), or GNOME's own interface
+  (`mutter_capture.py`). A frame is sent only when the screen changes, up to the display's refresh rate.
+- **Encode:** low-delay settings throughout: no B-frames, no look-ahead, constant bitrate, a key frame only when the
+  page asks for one. `rate_trim.py` corrects VA encoders' real output to the bitrate asked for.
+- **Transport:** WebTransport datagrams with forward error correction (`datagram_transport.py`, `datagram.js`), so
+  a lost packet costs at most one frame instead of stalling the stream. A WebSocket is the fallback.
+- **Flow control:** the page acknowledges every frame; the host watches for a queue building and lowers the
+  bitrate before delay grows (`flow_control.py`). With a VA encoder it does this by leaving frames out before the
+  encoder rather than restarting it (`frame_gate.py`).
+- **Input:** keyboard and mouse injected through Wayland's virtual keyboard and pointer protocols
+  (`wayland_input.py`), with Keyboard Lock and raw mouse movement through Pointer Lock in the page.
+- **Sound:** desktop audio as Opus, each packet also carrying an earlier one so a single loss is covered
+  (`audio_stream.py`, `audio.js`).
+
+## Requirements
+
+- Host: Linux with a Wayland compositor that offers the screen cast portal (developed on Hyprland, also works on
+  GNOME), PipeWire, GStreamer 1.26 with the `va` and `pipewire` plugins, Python 3 with PyGObject, `aiohttp`,
+  `aioquic`, `pywayland` and `xkbcommon`.
+- Viewer: desktop Chrome.
+
+`patches/aquamarine-headless-render-node.patch` lets Hyprland run headless on a GPU render node, for a host with no
+monitor attached.
+
+## Running it
+
+```sh
+cd src
+python3 sender_ws.py --set-password
+python3 sender_ws.py --encoder va --codec hevc --bitrate 16000
+```
+
+Then open `https://<host>:8082` in Chrome. Without `--cert` and `--key` the sender makes a self-signed certificate
+on first start. `deploy/` has systemd user units that run it as a service with a Tailscale certificate.
+`python3 sender_ws.py --help` lists every option.
+
+Tests: `python3 -m unittest discover -s src -p 'test_*.py'`.
+
+## Status
+
+A working prototype in Python. It streams a 1920x1080 desktop at up to 120 Hz, with GPU encoding at about 4 ms a
+frame on an AMD Radeon 780M.

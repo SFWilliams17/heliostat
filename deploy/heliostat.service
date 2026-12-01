@@ -1,0 +1,12 @@
+[Unit]
+Description=Heliostat sender
+After=graphical-session.target
+
+[Service]
+Environment=WAYLAND_DISPLAY=wayland-1
+WorkingDirectory=%h/heliostat/src
+ExecStart=/usr/bin/python3 %h/heliostat/src/sender_ws.py --port 8082 --bind 127.0.0.1 --encoder va --codec hevc --bitrate 16000 --wayland-display wayland-1 --cert %h/.config/heliostat/tls/tailnet.crt --key %h/.config/heliostat/tls/tailnet.key
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
