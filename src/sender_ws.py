@@ -59,6 +59,14 @@ HERE = pathlib.Path(__file__).parent
 HEADER = struct.Struct("<BBHId")   # WebSocket binary messages: type (1 video, 2 audio), flags, 0, id, timestamp us
 FLAG_KEY = 1
 MAX_PENDING_SENDS = 4
+# Key frames asked for by the page: at most one per interval, and a request made while one is already on its way
+# is the same request (the page reports a lost frame over the datagrams and over the WebSocket). The pipeline
+# repeats the screen every KEEPALIVE_MS, so a key frame asked for comes out within about that long; after
+# KEY_FRAME_WAIT without one the request counts as lost and the next one is passed on again.
+KEY_FRAME_INTERVAL = 0.1
+KEY_FRAME_WAIT = 1.5
+MAX_MESSAGE_BYTES = 65536   # the page sends small JSON only; anything longer closes its socket
+KEY_MAX = 0x2ff             # highest Linux evdev key or button code
 
 PIPELINE = (
     "pipewiresrc name=src {source} do-timestamp=true keepalive-time={keepalive} "
@@ -85,6 +93,14 @@ CONVERTERS = {"x264": "videoconvert n-threads=4", "va": "vapostproc"}
 CAPS = {"va": "video/x-raw(memory:VAMemory),format=NV12"}
 
 
+def _number(value, limit):
+    """A finite number from the page, no larger than limit either way; ValueError otherwise. JSON's true and false
+    are numbers to Python, and 1e999 parses to infinity."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not -limit <= value <= limit:
+        raise ValueError(f"not a number within {limit}: {value!r}")
+    return value
+
+
 class Session:
     """One viewer: a capture, a pipeline and a WebSocket."""
 
@@ -95,7 +111,11 @@ class Session:
         # session gives it, frames go out as datagrams with error correction instead of over the WebSocket.
         self.datagram_server = datagrams
         self.dt = None
-        self.last_key_request = 0.0
+        self.key_asked = 0.0        # when the encoder was last asked for a key frame on the page's behalf
+        self.key_due = False        # asked, and no key frame has come out of the encoder since
+        self.key_timer = None
+        self.bad_messages = 0
+        self.stopped = False
         self.lost_frames = 0
         self.loop = loop
         self.args = args
@@ -143,6 +163,7 @@ class Session:
 
     def start(self):
         args = self.args
+        size = None
         if args.capture == "portal":
             fd, serial, size = self.capture.start()
             print(f"capturing through the portal: PipeWire stream {serial}, size {size}", flush=True)
@@ -172,6 +193,7 @@ class Session:
             self.pipe.get_by_name("conv").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.on_offered)
         self.pipe.get_bus().add_signal_watch()
         self.pipe.get_bus().connect("message::error", self.on_error)
+        self.pipe.get_bus().connect("message::eos", self.on_eos)
         self.pipe.set_state(Gst.State.PLAYING)
         self.stats_timer = GLib.timeout_add(1000, self.report)
         if self.flow:
@@ -194,12 +216,22 @@ class Session:
                 print("input: pywayland or xkbcommon not installed, input is off", flush=True)
             else:
                 try:
-                    self.input = WaylandInput(args.wayland_display or None)
+                    # Pointer positions from the page are in the stream's pixels, so the virtual pointer needs the
+                    # captured screen's size (the portal gives it; without it, WaylandInput uses the output's mode).
+                    extent = tuple(int(v) for v in size) if size and len(size) == 2 else ()
+                    self.input = WaylandInput(args.wayland_display or None, *extent)
                     print("input: virtual pointer and keyboard ready", flush=True)
                 except Exception as error:  # the stream still works without input
                     print(f"input: not available: {error}", flush=True)
 
     def stop(self):
+        # The datagram session ends with the session it belongs to (event loop thread). Left open, it went on taking
+        # input and key frame requests after the WebSocket had closed, also after a sign-out, until the page closed
+        # it or QUIC timed out.
+        self.stopped = True
+        dt, self.dt = self.dt, None
+        if dt is not None:
+            dt.protocol.close()
         if self.stats_timer:
             GLib.source_remove(self.stats_timer)
             self.stats_timer = None
@@ -209,9 +241,16 @@ class Session:
         if self.trim_timer:
             GLib.source_remove(self.trim_timer)
             self.trim_timer = None
+        with self.lock:
+            key_timer, self.key_timer = self.key_timer, None
+        if key_timer:
+            GLib.source_remove(key_timer)
         if self.pipe:
             self.pipe.set_state(Gst.State.NULL)
+            # The watch holds the bus, and the bus two file descriptors, until it is removed.
+            self.pipe.get_bus().remove_signal_watch()
             self.pipe = None
+            self.sink = None
         if self.audio:
             self.audio.stop()
             self.audio = None
@@ -224,49 +263,112 @@ class Session:
         self.capture.stop()
 
     def request_key_frame(self):
-        if self.sink:
+        sink = self.sink  # stop() clears it from another thread
+        if sink:
             event = GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0)
-            self.sink.send_event(event)
+            sink.send_event(event)
+        return False
+
+    def want_key_frame(self):
+        """The page needs a key frame (any thread). Passed on to the encoder at most once per KEY_FRAME_INTERVAL,
+        so a page that keeps asking cannot turn the stream into key frames. A request that comes too soon is kept
+        and served when the interval ends, never dropped: the page asks again because the last one did not help."""
+        with self.lock:
+            now = time.monotonic()
+            if self.key_timer is not None or (self.key_due and now - self.key_asked < KEY_FRAME_WAIT):
+                return
+            wait = self.key_asked + KEY_FRAME_INTERVAL - now
+            if wait > 0:
+                self.key_timer = GLib.timeout_add(max(1, int(wait * 1000)), self.key_frame_timer)
+                return
+            self.key_asked, self.key_due = now, True
+        GLib.idle_add(self.request_key_frame)
+
+    def key_frame_timer(self):
+        with self.lock:
+            self.key_timer = None
+            self.key_asked, self.key_due = time.monotonic(), True
+        return self.request_key_frame()
 
     def handle(self, message):
+        """One JSON message from the page, off the WebSocket or an input datagram (event loop thread). The page is
+        signed in, but what it sends is still checked here: a wrong type or a value out of range is dropped, so it
+        can neither raise into the socket's loop (which would end the session) nor reach the compositor."""
+        try:
+            self.apply(message)
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as error:
+            self.bad_messages += 1
+            if self.bad_messages <= 5:
+                print(f"viewer: dropped a bad message: {type(error).__name__}: {error}", flush=True)
+
+    def apply(self, message):
+        if self.stopped:
+            return
         kind = message.get("type")
         if kind == "keyframe":
-            self.request_key_frame()
+            self.want_key_frame()
             return
         if kind == "ack":
             if self.flow:
+                frame_id = int(_number(message["id"], 0xffffffff))
                 with self.lock:
-                    self.flow.on_ack(int(message["id"]))
+                    self.flow.on_ack(frame_id)
             return
         if kind == "audioprobe":  # the audio delay test: play a click into the desktop's sound output
             GLib.idle_add(self.click)
             return
         if kind == "ping":  # round trip over the same socket as video and input
-            asyncio.ensure_future(self.ws.send_str(json.dumps({"type": "pong", "t": message.get("t")})))
+            sent = message.get("t")
+            self.send_json({"type": "pong", "t": sent if isinstance(sent, (int, float)) else None})
             return
         if not self.input:
             return
         if kind == "pointer":
             received = time.monotonic_ns()
-            self.input.move_to(message["x"], message["y"])
+            x, y = int(_number(message["x"], 1e6)), int(_number(message["y"], 1e6))
+            self.input.move_to(x, y)
             if message.get("probe"):
                 with self.lock:
-                    self.probe = {"x": int(message["x"]), "y": int(message["y"]), "received": received,
-                                  "injected": time.monotonic_ns()}
+                    self.probe = {"x": x, "y": y, "received": received, "injected": time.monotonic_ns()}
         elif kind == "move":
-            self.input.move_by(message["dx"], message["dy"])
+            self.input.move_by(_number(message["dx"], 1e5), _number(message["dy"], 1e5))
         elif kind == "button":
-            self.input.button(int(message["button"]), bool(message["down"]))
+            self.input.button(self.evdev_code(message["button"]), bool(message["down"]))
         elif kind == "wheel":
-            self.input.scroll(message.get("dx", 0), message.get("dy", 0))
+            self.input.scroll(_number(message.get("dx", 0), 1e5), _number(message.get("dy", 0), 1e5))
         elif kind == "key":
-            self.input.key(int(message["code"]), bool(message["down"]))
+            self.input.key(self.evdev_code(message["code"]), bool(message["down"]))
         elif kind == "release":
             self.input.release_all()
+
+    @staticmethod
+    def evdev_code(value):
+        """A Linux key or button code, 1 to KEY_MAX. Before codes were checked here, one too large for the Wayland
+        message raised with the key already noted as held; the virtual keyboard's connection was then never closed,
+        and the sender crashed a few sessions later."""
+        code = _number(value, KEY_MAX)
+        if code < 1 or code != int(code):
+            raise ValueError(f"not a key or button code: {value!r}")
+        return int(code)
+
+    def send_json(self, data):
+        """Queue one JSON message for the page, from any thread. A socket that has closed is not an error here."""
+        asyncio.run_coroutine_threadsafe(self.ws.send_str(json.dumps(data)), self.loop)
 
     def on_error(self, _bus, message):
         error, debug = message.parse_error()
         print("pipeline error:", error.message, debug, flush=True)
+        self.end("the host's capture or encoder stopped")
+
+    def on_eos(self, _bus, _message):
+        print("pipeline: the stream ended", flush=True)
+        self.end("the host's capture ended")
+
+    def end(self, reason):
+        """A pipeline that has stopped sends nothing more, and the page cannot tell that from a still screen: the
+        reports keep coming. Close the socket instead, with the reason: the page reconnects, which starts a new
+        capture and a new pipeline."""
+        asyncio.run_coroutine_threadsafe(self.ws.close(code=1011, message=reason.encode()), self.loop)
 
     def click(self):
         if audio_stream is None:
@@ -292,10 +394,14 @@ class Session:
 
     def on_sample(self, sink):
         sample = sink.emit("pull-sample")
+        if sample is None:  # the sink is stopping
+            return Gst.FlowReturn.OK
         buffer = sample.get_buffer()
         key = not buffer.has_flags(Gst.BufferFlags.DELTA_UNIT)
         self.record_stage(sink.get_static_pad("sink"), buffer, "sent")
         with self.lock:
+            if key:
+                self.key_due = False
             self.encoded_bytes += buffer.get_size()
             if self.trim_wanted and self.trim is None:
                 self.make_trim()
@@ -332,6 +438,8 @@ class Session:
 
         ok, info = buffer.map(Gst.MapFlags.READ)
         if not ok:
+            with self.lock:
+                self.pending -= 1  # counted above, and nothing will be sent
             return Gst.FlowReturn.OK
         try:
             frame = bytes(info.data)
@@ -356,6 +464,9 @@ class Session:
     # Datagram session events (called on the event loop thread)
 
     def attach_datagrams(self, session):
+        if self.stopped:  # the token was redeemed after its WebSocket had closed
+            session.protocol.close()
+            return
         self.dt = session
         print("datagrams: WebTransport session open, video now goes as datagrams", flush=True)
         GLib.idle_add(self.request_key_frame)
@@ -364,6 +475,19 @@ class Session:
         if self.dt is session:
             self.dt = None
             print("datagrams: session closed, video back on the WebSocket", flush=True)
+            if self.flow:
+                # Frames sent into a session that died are never acknowledged. Left as they are, the backlog
+                # they show never clears, every later frame is skipped for it, and nothing is sent that the
+                # page could acknowledge: the picture stays frozen for good.
+                with self.lock:
+                    self.flow.on_done(self.frame_id)
+            # Input in flight on the dead session never arrives, a key release included, and the page sends what
+            # follows over the WebSocket. Let go of what is held; a key still down comes back with its next repeat.
+            if self.input:
+                try:
+                    self.input.release_all()
+                except Exception as error:
+                    print(f"input: release failed: {error}", flush=True)
             GLib.idle_add(self.request_key_frame)
 
     def on_datagram_ack(self, frame_id):
@@ -381,12 +505,11 @@ class Session:
         with self.lock:
             self.lost_frames += 1
             if self.flow:
-                self.flow.on_ack(frame_id)
+                # Done with, but no delay sample: the page gives up 60 to 200 ms after the frame should have come,
+                # and that wait is its own timeout, not a queue. note_loss is how loss reaches the bitrate.
+                self.flow.on_done(frame_id)
                 self.flow.note_loss()
-        now = time.monotonic()
-        if now - self.last_key_request > 0.1:
-            self.last_key_request = now
-            GLib.idle_add(self.request_key_frame)
+        self.want_key_frame()
 
     def encoder_kbps(self, kbps):
         """The figure to give the encoder so it really sends kbps. Flow control and the stats work in what is sent;
@@ -425,13 +548,19 @@ class Session:
     def set_encoder_bitrate(self):
         """Give the encoder the corrected figure for its level. Called with the lock held."""
         self.given_kbps = self.encoder_kbps(self.level_kbps)
-        if self.pipe:
-            self.pipe.get_by_name("enc").set_property("bitrate", self.given_kbps)
+        pipe = self.pipe  # stop() clears it from another thread
+        if pipe:
+            pipe.get_by_name("enc").set_property("bitrate", self.given_kbps)
 
     def adapt(self):
         """Every quarter second: let flow control pick the bitrate."""
         level = None
         with self.lock:
+            # Frames lost whole on the datagram path are never acknowledged; flow control decides when silence
+            # means lost and not late (see give_up_stalled). The next frame out is then a key frame.
+            given_up = self.flow.give_up_stalled(time.monotonic()) if self.flow and self.dt is not None else 0
+            if given_up:
+                print(f"datagrams: {given_up} frames never acknowledged, given up as lost", flush=True)
             new = self.flow.tick() if self.flow else None
             if new:
                 self.target_kbps = new
@@ -446,9 +575,10 @@ class Session:
                 self.set_encoder_bitrate()
         if self.gate:
             # While frames are left out, the last frame of a burst may be one of them: repeat the screen sooner.
-            if keepalive != self.keepalive_ms and self.pipe:
+            pipe = self.pipe
+            if keepalive != self.keepalive_ms and pipe:
                 self.keepalive_ms = keepalive
-                self.pipe.get_by_name("src").set_property("keepalive-time", keepalive)
+                pipe.get_by_name("src").set_property("keepalive-time", keepalive)
             if level and self.args.log_bitrate:
                 print(f"bitrate: encoder level {level} kbit/s for a target of {self.target_kbps}", flush=True)
         return True
@@ -531,7 +661,8 @@ class Session:
     def record_stage(self, pad, buffer, stage):
         """Capture stamps each frame with the pipeline's running time; x264enc shifts timestamps, so the pad's
         segment turns a timestamp back into running time before comparing it with the clock."""
-        clock = self.pipe.get_clock() if self.pipe else None
+        pipe = self.pipe
+        clock = pipe.get_clock() if pipe else None
         segment_event = pad.get_sticky_event(Gst.EventType.SEGMENT, 0)
         if clock is None or segment_event is None or buffer.pts == Gst.CLOCK_TIME_NONE:
             return
@@ -539,7 +670,7 @@ class Session:
             return
         self.last_pts[stage] = buffer.pts
         stamped = segment_event.parse_segment().to_running_time(Gst.Format.TIME, buffer.pts)
-        elapsed = (clock.get_time() - self.pipe.get_base_time() - stamped) / 1e6
+        elapsed = (clock.get_time() - pipe.get_base_time() - stamped) / 1e6
         with self.lock:
             self.stage_ms.setdefault(stage, []).append(elapsed)
 
@@ -580,14 +711,14 @@ class Session:
                 "p95": round(samples[max(0, int(len(samples) * 0.95) - 1)], 2),
                 "max": round(samples[-1], 2),
             }
-        asyncio.run_coroutine_threadsafe(self.ws.send_str(json.dumps(stats)), self.loop)
+        self.send_json(stats)
         return True
 
 
 async def websocket(request):
     # heartbeat: a viewer that vanishes without closing (sleep, network gone) is noticed within about 10 s,
     # so its session stops and any held keys are released.
-    ws = web.WebSocketResponse(compress=False, max_msg_size=0, heartbeat=5)
+    ws = web.WebSocketResponse(compress=False, max_msg_size=MAX_MESSAGE_BYTES, heartbeat=5)
     await ws.prepare(request)
     transport = request.transport
     sock = transport.get_extra_info("socket") if transport else None
@@ -597,16 +728,36 @@ async def websocket(request):
     datagrams = request.app.get("datagrams")
     viewer_codecs = request.query.get("codecs", "h264").split(",")
     session = Session(ws, asyncio.get_running_loop(), request.app["args"], datagrams, viewer_codecs)
+    request.app["sessions"].add(session)
     try:
-        session.start()
+        try:
+            session.start()
+        except Exception as error:  # the portal refused, an encoder is missing, ...
+            # Close with the reason, so the page can show why there is no picture instead of only retrying.
+            print(f"session: could not start: {error}", flush=True)
+            await ws.close(code=1011, message=f"the host could not start the stream: {error}"
+                           .encode("ascii", "replace")[:120])
+            return ws
         if datagrams is not None:
             await ws.send_str(json.dumps({"type": "datagrams", "token": datagrams.issue_token(session)}))
         async for message in ws:
             if message.type == web.WSMsgType.TEXT:
-                session.handle(json.loads(message.data))
+                try:
+                    data = json.loads(message.data)
+                except ValueError:
+                    continue
+                session.handle(data)
     finally:
+        request.app["sessions"].discard(session)
         session.stop()
     return ws
+
+
+async def close_viewers(app):
+    """Shutting down (SIGTERM): close the viewers' sockets. The web server otherwise waits for each socket's handler
+    to end by itself, which it does only when the viewer leaves."""
+    for session in list(app["sessions"]):
+        await session.ws.close(code=1001, message=b"the host is shutting down")
 
 
 async def index(_request):
@@ -682,6 +833,13 @@ def main():
     args = parser.parse_args()
     if args.codec == "hevc" and args.encoder != "va":
         parser.error("--codec hevc needs --encoder va")
+    if bool(args.cert) != bool(args.key):
+        parser.error("--cert and --key go together")
+    if not 0 < args.port < 65536:
+        parser.error("--port must be from 1 to 65535")
+    for name in ("bitrate", "min_bitrate", "audio_bitrate"):
+        if getattr(args, name) <= 0:
+            parser.error(f"--{name.replace('_', '-')} must be more than 0")
     config_dir = pathlib.Path(args.config_dir)
     if args.set_password:
         web_auth.set_password(config_dir)
@@ -697,6 +855,8 @@ def main():
     threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
     app = web.Application()
     app["args"] = args
+    app["sessions"] = set()
+    app.on_shutdown.append(close_viewers)
     web_auth.install(app, auth, tls=ssl_context is not None)
     if ssl_context is not None and args.datagrams:
         if DatagramServer is None:

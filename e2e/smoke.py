@@ -1,0 +1,792 @@
+#!/usr/bin/env python3
+"""End-to-end smoke test: a real sender, the real viewer page in headless Chromium, video on both transports.
+
+How to run it
+-------------
+On a machine that can run the sender (a Wayland compositor whose screen cast portal answers without a person,
+PipeWire, GStreamer, the sender's Python modules) and has Chromium installed (`apt install chromium`):
+
+    python3 e2e/smoke.py                    every case this machine can run
+    python3 e2e/smoke.py --list             name the cases
+    python3 e2e/smoke.py x264-websocket     only the cases named
+    python3 e2e/smoke.py --keep             keep the sender's and Chromium's logs and say where they are
+    python3 e2e/smoke.py --src DIR          test the sender and page in DIR instead of ../src
+    python3 e2e/smoke.py --no-va            leave out the GPU encoder cases (see the warning below)
+
+It starts its own sender from ../src on a free port of 127.0.0.1, with its own --config-dir in a temporary
+directory and a password it makes up, so it needs nothing from a real setup and changes nothing in one. A sender
+already running on the machine can stay up. Whatever it starts is stopped, and the directory removed, when it
+ends. It prints PASS or FAIL for each check and exits 0 only if every check passed.
+
+Chromium is driven over the DevTools protocol. The sender runs with a certificate the test makes for itself,
+self-signed and valid for ten days. Chromium accepts it for HTTPS by its public key
+(--ignore-certificate-errors-spki-list). That flag does nothing for WebTransport (the QUIC handshake still fails
+with "certificate unknown", Chromium 156), so for WebTransport the test hands the page's `new WebTransport(url)`
+the certificate's hash as `serverCertificateHashes`, which Chrome takes for a certificate valid two weeks or less.
+That one option is the only thing the test adds to what the page does. If Chromium's sandbox cannot start where
+you run this, add --chromium-flag=--no-sandbox.
+
+Cases
+-----
+    x264-websocket          video over the WebSocket (the page opened with ?transport=websocket)
+    x264-webtransport       video over WebTransport datagrams
+    x264-webtransport-fails the host offers datagrams, the page cannot open them: video stays on the WebSocket
+    va-webtransport         as x264-webtransport with the GPU encoder (H.264), less its two reconnect checks;
+                            only with a render node in /dev/dri
+    va-hevc-fallback        the page is made to say it decodes HEVC, which headless Chromium cannot: after three
+                            decoder errors it must reconnect asking for H.264 and show a picture
+    va-hevc-stream          the GPU encoder's HEVC stream read by a scripted viewer, not a browser: headless
+                            Chromium has no HEVC decoder, so HEVC decoding in the page is not covered
+
+Each browser case checks, in order: the page asks for the password first; after signing in, frames arrive, decode
+and are presented; the transport is the one expected; the page's acknowledgements reach the host's flow control;
+a key frame request from the page brings a key frame; a decoder error is recovered from (a new decoder, a new key
+frame), also when the page's first key frame request after it is lost; a pointer move made in the page moves the
+host's pointer (checked with hyprctl where there is one) and shows up in the video; then, per case, either the
+host ends the datagram session when the page's socket closes, the page reconnects, a datagram session that opens
+late for a socket already gone is closed by the page, and the datagram session closing by itself puts video
+back on the WebSocket, or the sender restarting is followed by a reconnect; and the sender, told to stop with
+the viewer connected, stops promptly and tells the page why.
+
+Not covered: sound, the keyboard, HEVC decoding in a browser, more than one viewer, a slow or lossy network.
+
+Warning for the GPU encoder cases: with a VA encoder the capture hands over DMA-BUFs, and Hyprland 0.55.2 has
+crashed in its own screen sharing code (CScreenshareFrame::copyDmabuf) when one such capture started soon after
+another ended. It did so twice in about ten runs of these cases, and twice before this test existed. A compositor
+crash ends the desktop session of the machine the test runs on, so use --no-va on a desktop you care about. For
+the same reason the reconnect checks, which start and stop captures quickly, run with x264 only. When a case
+fails because the capture could not start, the sender's own words for it are printed under the case.
+"""
+import argparse
+import asyncio
+import base64
+import contextlib
+import glob
+import json
+import os
+import pathlib
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+import aiohttp
+
+SRC = pathlib.Path(__file__).resolve().parent.parent / "src"
+CHROMIUM_NAMES = ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable")
+
+CASES = {
+    "x264-websocket": {"sender": ["--encoder", "x264"], "query": "?transport=websocket", "transport": "websocket",
+                       "then": "restart"},
+    "x264-webtransport": {"sender": ["--encoder", "x264"], "query": "", "transport": "datagram",
+                          "then": "close-datagrams", "reconnects": True},
+    "x264-webtransport-fails": {"sender": ["--encoder", "x264"], "query": "?e2e=no-webtransport",
+                                "transport": "websocket", "short": True},
+    "va-webtransport": {"sender": ["--encoder", "va"], "query": "", "transport": "datagram", "va": True,
+                        "then": "close-datagrams"},
+    "va-hevc-fallback": {"sender": ["--encoder", "va", "--codec", "hevc"], "query": "?e2e=claim-hevc",
+                         "transport": "datagram", "va": True, "short": True, "hevc_fallback": True},
+    "va-hevc-stream": {"sender": ["--encoder", "va", "--codec", "hevc"], "va": True, "scripted": True},
+}
+
+# Loaded into the page before its own scripts. It counts what the page does (frames given to the decoder, frames
+# decoded, key frame requests, acknowledgements) and lets the test break things on purpose: put junk in place of
+# the next key frame, lose key frame requests, make WebTransport unavailable. The page's own code is untouched;
+# its WebTransport gets the test certificate's hash (CERT_SHA256 is filled in at launch), see the top of this file.
+PAGE_SCRIPT = r"""
+(() => {
+  const certificate = Uint8Array.from('CERT_SHA256'.match(/../g), (byte) => parseInt(byte, 16));
+  const t = window.__e2e = { sockets: [], transports: [], keyRequests: 0, loseKeyRequests: 0, acks: 0,
+    decoded: { key: 0, delta: 0 }, outputs: 0, decoders: 0, junkNextKey: false, keepTransports: false,
+    slowTransports: 0 };
+  const Socket = window.WebSocket;
+  // The test's own messages to the host go out here, past the counting and the losing below.
+  t.send = (message) => Socket.prototype.send.call(t.sockets.at(-1), JSON.stringify(message));
+  window.WebSocket = class extends Socket {
+    constructor(...args) { super(...args); t.sockets.push(this); }
+    send(data) {
+      if (typeof data === 'string' && data.includes('"keyframe"')) {
+        t.keyRequests++;
+        if (t.loseKeyRequests > 0) { t.loseKeyRequests--; return; }
+      } else if (typeof data === 'string' && data.includes('"ack"')) t.acks++;
+      super.send(data);
+    }
+  };
+  const Decoder = window.VideoDecoder;
+  const claimHevc = new URLSearchParams(location.search).get('e2e') === 'claim-hevc';
+  if (Decoder) window.VideoDecoder = class extends Decoder {
+    static isConfigSupported(config) {
+      if (claimHevc && config.codec.startsWith('hvc1')) return Promise.resolve({ supported: true, config });
+      return Decoder.isConfigSupported(config);
+    }
+    constructor(init) {
+      super({ output: (frame) => { t.outputs++; init.output(frame); }, error: init.error });
+      t.decoders++;
+    }
+    decode(chunk) {
+      t.decoded[chunk.type]++;
+      if (chunk.type === 'key' && t.junkNextKey) {
+        t.junkNextKey = false;
+        chunk = new EncodedVideoChunk({ type: 'key', timestamp: chunk.timestamp,
+          data: new Uint8Array(chunk.byteLength).fill(0x55) });
+      }
+      super.decode(chunk);
+    }
+  };
+  const Transport = window.WebTransport;
+  if (new URLSearchParams(location.search).get('e2e') === 'no-webtransport') {
+    window.WebTransport = class { constructor() { throw new Error('made unavailable by the test'); } };
+  } else if (Transport) {
+    window.WebTransport = class extends Transport {
+      constructor(url, options = {}) {
+        super(url, { ...options, serverCertificateHashes: [{ algorithm: 'sha-256', value: certificate }] });
+        this.e2eEnded = false;
+        this.e2eCloses = 0;
+        this.closed.then(() => { this.e2eEnded = true; }, () => { this.e2eEnded = true; });
+        // slowTransports makes a session take that many ms longer to open, as on a slow link.
+        const slow = t.slowTransports;
+        this.e2eReady = slow ? super.ready.then(() => new Promise((done) => setTimeout(done, slow))) : null;
+        t.transports.push(this);
+      }
+      get ready() { return this.e2eReady || super.ready; }
+      // While keepTransports is set the page cannot close its session, so only the host can end it.
+      close(...args) { this.e2eCloses++; if (!t.keepTransports) super.close(...args); }
+    };
+  }
+})();
+"""
+
+SNAPSHOT = r"""
+(() => {
+  const h = window.heliostat || {}, t = window.__e2e || { decoded: {} }, v = document.getElementById('video');
+  const meter = document.getElementById('meter');
+  return { path: location.pathname, state: h.state || null, codec: h.codec || null, errors: h.errors || 0,
+    transport: h.host ? h.host.transport : null, flow: h.host && h.host.flow ? h.host.flow : null,
+    shown: h.frames ? h.frames.count : 0, width: v ? v.videoWidth : 0, height: v ? v.videoHeight : 0,
+    outputs: t.outputs || 0, keys: t.decoded.key || 0, deltas: t.decoded.delta || 0,
+    keyRequests: t.keyRequests || 0, acks: t.acks || 0, decoders: t.decoders || 0,
+    datagram: h.datagram || null, datagramError: h.datagramError || null,
+    transports: t.transports ? t.transports.length : 0,
+    drops: h.net ? h.net.drops : 0, reconnects: h.net ? h.net.reconnects : 0,
+    meter: meter ? meter.textContent : '' };
+})()
+"""
+
+
+class Failed(Exception):
+    """A check that the rest of its case depends on did not pass."""
+
+
+class Results:
+    def __init__(self):
+        self.passed = self.failed = self.skipped = 0
+
+    def check(self, name, ok, detail=""):
+        if ok:
+            self.passed += 1
+        else:
+            self.failed += 1
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}{('  (' + str(detail) + ')') if detail else ''}", flush=True)
+        return ok
+
+    def need(self, name, ok, detail=""):
+        if not self.check(name, ok, detail):
+            raise Failed(name)
+
+    def skip(self, name, why):
+        self.skipped += 1
+        print(f"  SKIP  {name}  ({why})", flush=True)
+
+
+def free_port():
+    """A port number free on 127.0.0.1 for TCP and UDP both: the web server and WebTransport share the number."""
+    for _ in range(50):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+            tcp.bind(("127.0.0.1", 0))
+            port = tcp.getsockname()[1]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                try:
+                    udp.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+                return port
+    raise RuntimeError("no free port found")
+
+
+def wayland_display():
+    """The compositor socket for input injection: $WAYLAND_DISPLAY, or the first one in the runtime directory."""
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return os.environ["WAYLAND_DISPLAY"]
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    found = sorted(p for p in glob.glob(f"{runtime}/wayland-*") if not p.endswith(".lock"))
+    return os.path.basename(found[0]) if found else ""
+
+
+def have_va():
+    if not glob.glob("/dev/dri/renderD*") or not shutil.which("gst-inspect-1.0"):
+        return False
+    return all(subprocess.run(["gst-inspect-1.0", element], capture_output=True).returncode == 0
+               for element in ("vah264enc", "vah265enc", "vapostproc"))
+
+
+def make_certificate(work):
+    """A self-signed certificate for 127.0.0.1 of the kind Chrome takes by hash for WebTransport: ECDSA P-256,
+    valid for under two weeks. Returns (certificate file, key file, hex sha-256 of the certificate)."""
+    cert, key = work / "e2e.crt", work / "e2e.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                    "-days", "10", "-subj", "/CN=Heliostat e2e", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+    der = subprocess.run(["openssl", "x509", "-in", str(cert), "-outform", "der"],
+                         check=True, capture_output=True).stdout
+    digest = subprocess.run(["openssl", "dgst", "-sha256", "-binary"], input=der,
+                            check=True, capture_output=True).stdout
+    return cert, key, digest.hex()
+
+
+def spki_hash(cert):
+    """base64(sha256(the certificate's public key)), the form Chromium's flag takes."""
+    public = subprocess.run(["openssl", "x509", "-in", str(cert), "-pubkey", "-noout"],
+                            check=True, capture_output=True).stdout
+    der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "der"], input=public,
+                         check=True, capture_output=True).stdout
+    digest = subprocess.run(["openssl", "dgst", "-sha256", "-binary"], input=der,
+                            check=True, capture_output=True).stdout
+    return base64.b64encode(digest).decode()
+
+
+class Sender:
+    """The sender under test, as a child process with its own config directory and log."""
+
+    def __init__(self, work, port, display, cert, key):
+        self.work, self.port, self.display, self.cert, self.key = work, port, display, cert, key
+        self.config = work / "config"
+        self.url = f"https://127.0.0.1:{port}"
+        self.process = None
+        self.log_path = None
+        self.runs = 0
+
+    def set_password(self, password):
+        subprocess.run([sys.executable, str(SRC / "sender_ws.py"), "--set-password", "--config-dir", str(self.config)],
+                       input=password + "\n", text=True, check=True, capture_output=True, cwd=SRC)
+
+    async def start(self, arguments):
+        self.runs += 1
+        self.log_path = self.work / f"sender-{self.runs}.log"
+        command = [sys.executable, "-X", "faulthandler", str(SRC / "sender_ws.py"), "--port", str(self.port),
+                   "--bind", "127.0.0.1", "--config-dir", str(self.config), "--cert", str(self.cert),
+                   "--key", str(self.key), "--bitrate", "3000", *arguments]
+        if self.display:
+            command += ["--wayland-display", self.display]
+        with open(self.log_path, "wb") as log:
+            self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=SRC,
+                                            stdin=subprocess.DEVNULL)
+        deadline = time.monotonic() + 20
+        while "listening on" not in self.log():
+            if self.process.poll() is not None or time.monotonic() > deadline:
+                raise Failed(f"the sender did not start:\n{self.log()[-2000:]}")
+            await asyncio.sleep(0.1)
+
+    def log(self):
+        try:
+            return self.log_path.read_text(errors="replace")
+        except OSError:
+            return ""
+
+    def trouble(self):
+        """What the sender said went wrong in its last run, if anything."""
+        return [line[:300] for line in self.log().splitlines()
+                if line.startswith(("session: could not start", "pipeline error"))][-3:]
+
+    async def stop(self, limit=10.0):
+        """SIGTERM, then wait. Returns (seconds it took or None if it had to be killed, exit status)."""
+        if self.process is None or self.process.poll() is not None:
+            return 0.0, self.process.returncode if self.process else None
+        started = time.monotonic()
+        self.process.send_signal(signal.SIGTERM)
+        while self.process.poll() is None and time.monotonic() - started < limit:
+            await asyncio.sleep(0.05)
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+            return None, self.process.returncode
+        return time.monotonic() - started, self.process.returncode
+
+    def kill(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+
+
+class Browser:
+    """Headless Chromium and one tab of it, driven over the DevTools protocol."""
+
+    def __init__(self, work, binary, spki, cert_sha256, extra_flags):
+        self.page_script = PAGE_SCRIPT.replace("CERT_SHA256", cert_sha256)
+        self.profile = work / "chromium"
+        self.log_path = work / "chromium.log"
+        self.command = [binary, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={self.profile}",
+                        f"--ignore-certificate-errors-spki-list={spki}", "--no-first-run",
+                        "--no-default-browser-check", "--disable-gpu", "--mute-audio", "--window-size=1280,720",
+                        "--disable-background-networking", "--disable-component-update", "--disable-sync",
+                        *extra_flags, "about:blank"]
+        self.process = self.http = self.ws = self.pump_task = None
+        self.next_id = 0
+        self.waiting = {}
+        self.page_errors = []
+
+    async def start(self):
+        with open(self.log_path, "wb") as log:
+            # Its own process group, so its helper processes can be stopped with it.
+            self.process = subprocess.Popen(self.command, stdout=log, stderr=subprocess.STDOUT,
+                                            stdin=subprocess.DEVNULL, start_new_session=True)
+        port_file = self.profile / "DevToolsActivePort"
+        deadline = time.monotonic() + 30
+        while not port_file.exists() or not port_file.read_text().strip():
+            if self.process.poll() is not None or time.monotonic() > deadline:
+                raise Failed(f"Chromium did not start:\n{self.log_path.read_text(errors='replace')[-2000:]}")
+            await asyncio.sleep(0.1)
+        port = int(port_file.read_text().split()[0])
+        self.http = aiohttp.ClientSession()
+        async with self.http.get(f"http://127.0.0.1:{port}/json/list") as response:
+            targets = await response.json()
+        target = next(t for t in targets if t.get("type") == "page")
+        self.ws = await self.http.ws_connect(target["webSocketDebuggerUrl"], max_msg_size=0)
+        self.pump_task = asyncio.create_task(self.pump())
+        for method in ("Page.enable", "Runtime.enable", "Network.enable"):
+            await self.call(method)
+        await self.call("Page.addScriptToEvaluateOnNewDocument", source=self.page_script)
+
+    async def pump(self):
+        async for message in self.ws:
+            if message.type != aiohttp.WSMsgType.TEXT:
+                continue
+            data = json.loads(message.data)
+            if "id" in data:
+                future = self.waiting.pop(data["id"], None)
+                if future is not None and not future.done():
+                    future.set_result(data)
+            elif data.get("method") == "Runtime.exceptionThrown":
+                details = data["params"]["exceptionDetails"]
+                text = (details.get("exception") or {}).get("description") or details.get("text", "")
+                self.page_errors.append(text.splitlines()[0] if text else "exception")
+
+    async def call(self, method, **params):
+        self.next_id += 1
+        future = asyncio.get_running_loop().create_future()
+        self.waiting[self.next_id] = future
+        await self.ws.send_str(json.dumps({"id": self.next_id, "method": method, "params": params}))
+        reply = await asyncio.wait_for(future, 30)
+        if "error" in reply:
+            raise RuntimeError(f"{method}: {reply['error']}")
+        return reply["result"]
+
+    async def js(self, expression):
+        result = await self.call("Runtime.evaluate", expression=expression, awaitPromise=True, returnByValue=True)
+        if "exceptionDetails" in result:
+            raise RuntimeError(f"page script failed: {result['exceptionDetails']}")
+        return result["result"].get("value")
+
+    async def snapshot(self):
+        try:
+            return await self.js(SNAPSHOT)
+        except RuntimeError:  # between two documents
+            return {}
+
+    async def until(self, test, seconds):
+        """Poll the page until test(snapshot) is true. Returns (ok, last snapshot)."""
+        deadline = time.monotonic() + seconds
+        while True:
+            shot = await self.snapshot()
+            try:
+                if shot and test(shot):
+                    return True, shot
+            except (KeyError, TypeError):
+                pass
+            if time.monotonic() > deadline:
+                return False, shot
+            await asyncio.sleep(0.1)
+
+    async def stop(self):
+        if self.ws is not None and not self.ws.closed:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.call("Browser.close"), 5)
+        if self.pump_task is not None:
+            self.pump_task.cancel()
+        if self.http is not None:
+            await self.http.close()
+        if self.process is not None:
+            for _ in range(50):
+                if self.process.poll() is not None:
+                    break
+                await asyncio.sleep(0.1)
+            self.kill()
+
+    def kill(self):
+        if self.process is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.process.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                self.process.wait(timeout=5)
+
+
+def brief(shot):
+    """The part of a snapshot worth printing when a check fails."""
+    keep = ("path", "state", "codec", "errors", "transport", "outputs", "keys", "deltas", "shown", "width",
+            "keyRequests", "decoders", "transports", "datagram", "datagramError")
+    return {k: shot.get(k) for k in keep} if shot else "no page"
+
+
+def cursor_position():
+    """The compositor's pointer position from hyprctl, or None where there is no Hyprland to ask."""
+    if not shutil.which("hyprctl"):
+        return None
+    for command in (["hyprctl", "cursorpos"], ["hyprctl", "-i", "0", "cursorpos"]):
+        try:
+            out = subprocess.run(command, capture_output=True, text=True, timeout=5).stdout.strip()
+            x, y = (int(v) for v in out.split(","))
+            return x, y
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
+async def without_sign_in(results, sender):
+    """What a visitor who has not signed in gets, checked without the browser."""
+    connector = aiohttp.TCPConnector(ssl=False)
+    async with aiohttp.ClientSession(connector=connector) as http:
+        async with http.get(sender.url + "/", allow_redirects=False) as response:
+            results.check("without sign-in the page redirects to /login",
+                          response.status == 302 and response.headers.get("Location") == "/login", response.status)
+        try:
+            ws = await http.ws_connect(sender.url.replace("https", "wss") + "/ws", origin=sender.url)
+            await ws.close()
+            results.check("without sign-in the stream's socket is refused", False, "it opened")
+        except aiohttp.WSServerHandshakeError as error:
+            results.check("without sign-in the stream's socket is refused", error.status == 401, error.status)
+
+
+async def sign_in(results, browser, sender, password, query):
+    await browser.call("Network.clearBrowserCookies")
+    await browser.call("Page.navigate", url=sender.url + "/" + query)
+    ok, shot = await browser.until(lambda s: s["path"] == "/login", 15)
+    results.need("the page asks for the password first", ok, "" if ok else brief(shot))
+    await browser.js("(() => { document.querySelector('input[name=password]').value = " + json.dumps(password) +
+                     "; document.querySelector('form').submit(); })()")
+    ok, shot = await browser.until(lambda s: s["path"] == "/", 15)
+    results.need("the password signs in", ok, "" if ok else brief(shot))
+    if query:  # signing in lands on the plain page; open it again with the case's switches
+        await browser.call("Page.navigate", url=sender.url + "/" + query)
+
+
+async def key_frame_round_trip(results, browser):
+    _, before = await browser.until(lambda s: True, 1)
+    await browser.js("window.__e2e.send({ type: 'keyframe' })")
+    ok, shot = await browser.until(lambda s: s["keys"] > before["keys"] and s["outputs"] > before["outputs"], 5)
+    results.check("a key frame request from the page brings a key frame", ok,
+                  f"key frames decoded {before['keys']} -> {shot.get('keys')}")
+
+
+async def decoder_recovery(results, browser, lose_request):
+    name = ("a decoder error is recovered from when the key frame request after it is lost" if lose_request
+            else "a decoder error is recovered from")
+    _, before = await browser.until(lambda s: True, 1)
+    await browser.js(f"(() => {{ const t = window.__e2e; t.junkNextKey = true; t.loseKeyRequests = {int(lose_request)};"
+                     " t.send({ type: 'keyframe' }); })()")
+    ok, shot = await browser.until(lambda s: s["errors"] > before["errors"], 5)
+    if not ok:
+        results.check(name, False, f"the junk key frame did not make the decoder fail: {brief(shot)}")
+        return
+    after_error = shot["outputs"]
+    started = time.monotonic()
+    ok, shot = await browser.until(
+        lambda s: s["decoders"] > before["decoders"] and s["outputs"] >= after_error + 10 and s["state"] == "connected",
+        10)
+    results.check(name, ok, f"decoding again after {time.monotonic() - started:.1f} s, "
+                            f"{shot.get('keyRequests', 0) - before['keyRequests']} key frame requests"
+                  if ok else brief(shot))
+
+
+async def pointer_round_trip(results, browser, shot):
+    # A point in the stream, and where that is in the page (the video is letterboxed: object-fit contain).
+    target = (shot["width"] // 3, shot["height"] // 3)
+    where = await browser.js(
+        "(() => { const v = document.getElementById('video'), r = v.getBoundingClientRect();"
+        " const s = Math.min(r.width / v.videoWidth, r.height / v.videoHeight);"
+        f" return [r.left + (r.width - v.videoWidth * s) / 2 + {target[0]} * s,"
+        f" r.top + (r.height - v.videoHeight * s) / 2 + {target[1]} * s]; }})()")
+    if cursor_position() is None:
+        results.skip("a pointer move in the page moves the host's pointer", "no hyprctl here to ask where it is")
+    else:
+        # Move away first, so that reaching the target is this move's doing.
+        await browser.call("Input.dispatchMouseEvent", type="mouseMoved", x=where[0] + 40, y=where[1] + 40)
+        await asyncio.sleep(0.3)
+        await browser.call("Input.dispatchMouseEvent", type="mouseMoved", x=where[0], y=where[1])
+        position = None
+        for _ in range(30):
+            position = cursor_position()
+            if position and abs(position[0] - target[0]) <= 2 and abs(position[1] - target[1]) <= 2:
+                break
+            await asyncio.sleep(0.1)
+        results.check("a pointer move in the page moves the host's pointer",
+                      bool(position) and abs(position[0] - target[0]) <= 2 and abs(position[1] - target[1]) <= 2,
+                      f"asked for {target}, the host's pointer is at {position}")
+    # The page's own test: move the host's pointer and watch the video for the cursor at the new place. This needs
+    # a dark screen at its two spots, so a miss is reported but does not fail the run.
+    outcome = await browser.js("window.heliostat.measureInputDelay(3).then((r) => r.summary)")
+    found = outcome["trials"] - outcome["missed"]
+    if found:
+        results.check("a pointer move from the page shows up in the video", True,
+                      f"{found} of {outcome['trials']} seen, "
+                      f"input to display {outcome['inputToDisplay']['p50']:.0f} ms")
+    else:
+        results.skip("a pointer move from the page shows up in the video",
+                     "the cursor was not seen at the test's spot; it needs a dark screen there")
+
+
+async def browser_case(results, name, case, browser, sender, password):
+    await sender.start(case["sender"])
+    await without_sign_in(results, sender)
+    browser.page_errors.clear()
+    await sign_in(results, browser, sender, password, case["query"])
+
+    ok, shot = await browser.until(lambda s: s["outputs"] >= 10 and s["width"] > 0, 30)
+    results.need("video frames arrive and decode", ok,
+                 f"{shot['width']}x{shot['height']} {shot['codec']}" if ok else brief(shot))
+    if case.get("hevc_fallback"):
+        results.check("after HEVC failed to decode, the page asked for H.264 and got it",
+                      shot["errors"] >= 3 and shot["codec"].startswith("avc1") and shot["reconnects"] >= 1,
+                      f"{shot['errors']} decoder errors, then {shot['codec']}")
+    ok, shot = await browser.until(lambda s: s["shown"] > 0, 10)
+    results.check("decoded frames are presented by the video element", ok, brief(shot) if not ok else "")
+
+    wanted = case["transport"]
+    ok, shot = await browser.until(
+        lambda s: s["transport"] == wanted and (wanted != "datagram" or s["datagram"]["framesIn"] > 0), 15)
+    detail = f"{shot['datagram']['framesIn']} frames from datagrams" if ok and wanted == "datagram" else ""
+    results.need(f"the host sends video over the {wanted} path", ok, detail if ok else brief(shot))
+    if case["query"] == "?e2e=no-webtransport":
+        results.check("the page says that datagrams are unavailable",
+                      bool(shot["datagramError"]) and "datagrams unavailable" in shot["meter"], shot["datagramError"])
+
+    ok, shot = await browser.until(lambda s: s["flow"]["ackMs"] is not None and s["flow"]["unacked"] < 30
+                                   and not s["flow"]["skipping"], 10)
+    results.check("the page's acknowledgements reach the host's flow control", ok,
+                  f"ack {shot['flow']['ackMs']} ms, {shot['flow']['unacked']} frames unacknowledged"
+                  if shot.get("flow") else brief(shot))
+
+    await key_frame_round_trip(results, browser)
+    if not case.get("short"):
+        await decoder_recovery(results, browser, lose_request=False)
+        await decoder_recovery(results, browser, lose_request=True)
+        await pointer_round_trip(results, browser, shot)
+
+    if case.get("reconnects"):
+        # The page's WebSocket closes while the page is kept from closing its datagram session: the host must end it.
+        _, before = await browser.until(lambda s: True, 1)
+        await browser.js("(() => { const t = window.__e2e; t.keepTransports = true; t.old = t.transports.at(-1);"
+                         " t.sockets.at(-1).close(); })()")
+        ended = False
+        for _ in range(50):
+            ended = await browser.js("window.__e2e.old.e2eEnded")
+            if ended:
+                break
+            await asyncio.sleep(0.1)
+        results.check("when the page's socket closes, the host ends its datagram session", ended)
+        await browser.js("window.__e2e.keepTransports = false")
+        ok, shot = await browser.until(
+            lambda s: s["state"] == "connected" and s["transports"] > before["transports"]
+            and s["datagram"]["open"] and s["datagram"]["framesIn"] >= 10 and s["transport"] == "datagram", 20)
+        results.need("the page reconnects and is back on datagrams", ok, "" if ok else brief(shot))
+
+        # A datagram session that takes 1.5 s to open, and the socket that offered it dropping meanwhile: when it
+        # does open it belongs to a socket that is gone, and the page must close it instead of using it.
+        count = shot["transports"]
+        await browser.js("(() => { const t = window.__e2e; t.slowTransports = 1500; t.sockets.at(-1).close(); })()")
+        ok, shot = await browser.until(lambda s: s["transports"] == count + 1, 10)
+        await browser.js("window.__e2e.sockets.at(-1).close()")
+        ok, shot = await browser.until(
+            lambda s: s["state"] == "connected" and s["transports"] == count + 2 and s["datagram"]["open"]
+            and s["datagram"]["framesIn"] >= 10 and s["transport"] == "datagram", 20)
+        closes = await browser.js(f"window.__e2e.transports[{count}].e2eCloses")
+        await browser.js("window.__e2e.slowTransports = 0")
+        results.check("a datagram session that opens after its socket dropped is closed, not used",
+                      ok and closes >= 1, f"closed by the page {closes} times" if ok else brief(shot))
+
+    if case.get("then") == "close-datagrams":
+        _, before = await browser.until(lambda s: True, 1)
+        await browser.js("window.__e2e.transports.at(-1).close()")
+        ok, shot = await browser.until(
+            lambda s: s["transport"] == "websocket" and s["outputs"] >= before["outputs"] + 30
+            and not s["flow"]["skipping"], 15)
+        results.check("when the datagram session closes, video carries on over the WebSocket", ok,
+                      brief(shot) if not ok else "")
+    elif case.get("then") == "restart":
+        _, before = await browser.until(lambda s: True, 1)
+        await sender.stop()
+        ok, shot = await browser.until(lambda s: (s["state"] or "").startswith("connection lost"), 10)
+        results.check("the page notices that the sender has gone", ok, shot.get("state"))
+        await sender.start(case["sender"])
+        ok, shot = await browser.until(
+            lambda s: s["state"] == "connected" and s["reconnects"] > before["reconnects"]
+            and s["outputs"] >= before["outputs"] + 10, 30)
+        results.check("after the sender restarts the page reconnects and decodes again", ok,
+                      f"{shot.get('reconnects')} reconnects" if ok else brief(shot))
+
+    seconds, status = await sender.stop()
+    results.check("the sender stops promptly with a viewer connected",
+                  seconds is not None and seconds < 5 and status == 0,
+                  f"{seconds:.1f} s, exit status {status}" if seconds is not None else "had to be killed")
+    ok, shot = await browser.until(lambda s: "shutting down" in (s["state"] or ""), 5)
+    results.check("the page shows why the connection ended", ok, shot.get("state"))
+    results.check("no script error in the page", not browser.page_errors, "; ".join(browser.page_errors[:3]))
+    log = sender.log()
+    results.check("no traceback or crash in the sender's log", "Traceback" not in log and "Fatal Python" not in log,
+                  "see the log" if "Traceback" in log or "Fatal Python" in log else "")
+
+
+def nal_types(frame, hevc):
+    """The NAL unit types in an Annex B access unit, in order."""
+    types, i = [], 0
+    while (i := frame.find(b"\x00\x00\x01", i)) != -1 and i + 3 < len(frame):
+        types.append((frame[i + 3] >> 1) & 0x3f if hevc else frame[i + 3] & 0x1f)
+        i += 3
+    return types
+
+
+async def scripted_case(results, name, case, sender, password):
+    """A viewer in Python: sign in, read frames off the WebSocket, acknowledge them, read the stream's headers."""
+    await sender.start(case["sender"])
+    jar = aiohttp.CookieJar(unsafe=True)
+    async with aiohttp.ClientSession(cookie_jar=jar, connector=aiohttp.TCPConnector(ssl=False)) as http:
+        async with http.post(sender.url + "/login", data={"password": password}, allow_redirects=False) as response:
+            results.need("the password signs in", response.status == 302, response.status)
+        ws = await http.ws_connect(sender.url.replace("https", "wss") + "/ws?codecs=hevc,h264", origin=sender.url,
+                                   max_msg_size=0)
+        frames, first_key, reports = 0, None, []
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            try:
+                message = await asyncio.wait_for(ws.receive(), 5)
+            except asyncio.TimeoutError:
+                break
+            if message.type == aiohttp.WSMsgType.BINARY and message.data[0] == 1:
+                frames += 1
+                if first_key is None and message.data[1] & 1:
+                    first_key = message.data[16:]
+                await ws.send_str(json.dumps({"type": "ack", "id": int.from_bytes(message.data[4:8], "little")}))
+            elif message.type == aiohttp.WSMsgType.TEXT:
+                data = json.loads(message.data)
+                if data.get("type") == "host":
+                    reports.append(data)
+            elif message.type != aiohttp.WSMsgType.BINARY:
+                break
+        await ws.close()
+    results.need("HEVC frames arrive over the WebSocket", frames >= 10 and first_key is not None, f"{frames} frames")
+    types = nal_types(first_key[:4096], hevc=True)
+    results.check("the first key frame carries HEVC parameter sets (VPS, SPS, PPS) and an IDR picture",
+                  all(t in types for t in (32, 33, 34)) and any(t in (19, 20) for t in types), f"NAL types {types[:8]}")
+    flow = reports[-1].get("flow") if reports else None
+    results.check("the acknowledgements reach the host's flow control",
+                  bool(flow) and flow["ackMs"] is not None and flow["unacked"] < 30, flow)
+    seconds, status = await sender.stop()
+    results.check("the sender stops promptly", seconds is not None and seconds < 5 and status == 0,
+                  f"{seconds:.1f} s, exit status {status}" if seconds is not None else "had to be killed")
+    log = sender.log()
+    results.check("no traceback or crash in the sender's log", "Traceback" not in log and "Fatal Python" not in log)
+
+
+async def run(args):
+    results = Results()
+    names = args.cases or list(CASES)
+    va = have_va()
+    chromium = args.chromium or next((shutil.which(n) for n in CHROMIUM_NAMES if shutil.which(n)), None)
+    work = pathlib.Path(tempfile.mkdtemp(prefix="heliostat-e2e-"))
+    password = secrets.token_urlsafe(18)   # a test password for this run only; never printed
+    cert, key, cert_sha256 = make_certificate(work)
+    sender = Sender(work, free_port(), args.wayland_display or wayland_display(), cert, key)
+    browser = None
+    print(f"sender from {SRC} on {sender.url}, Wayland display {sender.display or '(none: input off)'}", flush=True)
+    try:
+        sender.set_password(password)
+        for name in names:
+            case = CASES[name]
+            print(f"{name}", flush=True)
+            if case.get("va") and (args.no_va or not va):
+                results.skip(name, "--no-va" if args.no_va
+                             else "no render node in /dev/dri, or no VA encoder in GStreamer")
+                continue
+            if not case.get("scripted") and chromium is None:
+                results.check("Chromium is installed", False, "none of " + ", ".join(CHROMIUM_NAMES))
+                continue
+            try:
+                if case.get("scripted"):
+                    await scripted_case(results, name, case, sender, password)
+                    continue
+                if browser is None:
+                    browser = Browser(work, chromium, spki_hash(cert), cert_sha256, args.chromium_flag)
+                    await browser.start()
+                await browser_case(results, name, case, browser, sender, password)
+            except Failed:
+                print(f"  (the rest of {name} was left out)", flush=True)
+                for line in sender.trouble():
+                    print(f"  sender: {line}", flush=True)
+            except Exception as error:  # a broken test step is a failure of the run, not a crash of it
+                results.check(f"{name} ran to its end", False, f"{type(error).__name__}: {error}")
+            finally:
+                await sender.stop()
+    finally:
+        if browser is not None:
+            with contextlib.suppress(Exception):
+                await browser.stop()
+            browser.kill()
+        sender.kill()
+        if args.keep:
+            print(f"logs kept in {work}", flush=True)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+    print(f"{results.passed} passed, {results.failed} failed, {results.skipped} skipped", flush=True)
+    return 0 if results.failed == 0 and results.passed > 0 else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Heliostat end-to-end smoke test; see the top of this file.")
+    parser.add_argument("cases", nargs="*", metavar="case", help="cases to run (default: all)")
+    parser.add_argument("--list", action="store_true", help="name the cases and exit")
+    parser.add_argument("--keep", action="store_true", help="keep the temporary directory with the logs")
+    parser.add_argument("--chromium", default="", help="Chromium binary (default: the first found on PATH)")
+    parser.add_argument("--chromium-flag", action="append", default=[], metavar="FLAG",
+                        help="extra flag for Chromium, for example --chromium-flag=--no-sandbox")
+    parser.add_argument("--no-va", action="store_true", help="leave out the cases that use the GPU encoder")
+    parser.add_argument("--src", default="", help="directory with sender_ws.py and the page (default: ../src)")
+    parser.add_argument("--wayland-display", default="",
+                        help="compositor socket for input (default: $WAYLAND_DISPLAY, else the first one found)")
+    args = parser.parse_args()
+    if args.list:
+        print("\n".join(CASES))
+        return 0
+    if args.src:
+        global SRC
+        SRC = pathlib.Path(args.src).resolve()
+    unknown = [name for name in args.cases if name not in CASES]
+    if unknown:
+        parser.error(f"no such case: {', '.join(unknown)} (--list names them)")
+
+    async def guarded():
+        # SIGTERM ends the run the same way Ctrl+C does, so the cleanup still happens.
+        task = asyncio.current_task()
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+        return await run(args)
+
+    try:
+        return asyncio.run(guarded())
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        print("interrupted; everything started was stopped", flush=True)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

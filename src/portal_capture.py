@@ -6,6 +6,7 @@ them. Which screen is shared is decided by the portal's picker. On a headless de
 xdg-desktop-portal-hyprland's `custom_picker_binary` to a script that picks the first screen.
 """
 import itertools
+import os
 
 from gi.repository import Gio, GLib
 
@@ -42,20 +43,36 @@ class PortalCapture:
         def on_response(_bus, _sender, _path, _iface, _signal, params):
             outcome["code"], outcome["results"] = params.unpack()
 
+        def on_timeout(_data=None):
+            outcome["late"] = True
+            return False
+
         loop.push_thread_default()
         try:
             sub = self.bus.signal_subscribe(PORTAL, "org.freedesktop.portal.Request", "Response", request_path,
                                             None, Gio.DBusSignalFlags.NONE, on_response)
-            self.bus.call_sync(PORTAL, PATH, SCREENCAST, method, build_args(token), None,
-                               Gio.DBusCallFlags.NONE, -1, None)
-            deadline = GLib.get_monotonic_time() + timeout_s * 1_000_000
-            while "code" not in outcome and GLib.get_monotonic_time() < deadline:
-                loop.iteration(True)
-            self.bus.signal_unsubscribe(sub)
+            try:
+                self.bus.call_sync(PORTAL, PATH, SCREENCAST, method, build_args(token), None,
+                                   Gio.DBusCallFlags.NONE, -1, None)
+                # iteration(True) sleeps until something on this context fires, so the time limit has to be a
+                # source on it too: a check of the clock between iterations is never reached if no answer comes.
+                timer = GLib.timeout_source_new(int(timeout_s * 1000))
+                timer.set_callback(on_timeout)
+                timer.attach(loop)
+                while "code" not in outcome and "late" not in outcome:
+                    loop.iteration(True)
+                timer.destroy()
+            finally:
+                self.bus.signal_unsubscribe(sub)
         finally:
             loop.pop_thread_default()
         if "code" not in outcome:
-            raise PortalError(f"{method}: no answer from the portal")
+            try:  # withdraw the request, so a picker left on the screen goes away
+                self.bus.call_sync(PORTAL, request_path, "org.freedesktop.portal.Request", "Close", None, None,
+                                   Gio.DBusCallFlags.NONE, 2000, None)
+            except GLib.Error:
+                pass
+            raise PortalError(f"{method}: no answer from the portal in {timeout_s:g} s")
         if outcome["code"] != 0:
             raise PortalError(f"{method}: portal answered code {outcome['code']} (1 = refused, 2 = failed)")
         return outcome["results"]
@@ -97,6 +114,13 @@ class PortalCapture:
             except GLib.Error:
                 pass
             self.session = None
+        if self.fd is not None:
+            # pipewiresrc works on its own copy of the descriptor; this one is ours to close.
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
 
 
 if __name__ == "__main__":

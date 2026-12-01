@@ -70,24 +70,67 @@ window.heliostat.measureRoundTrip = async (count = 50) => {
   if (!v.length) return { n: 0, sent: count }; // no answers, for example while reconnecting
   return { n: v.length, min: +v[0].toFixed(2), p50: +v[Math.floor(v.length / 2)].toFixed(2), p95: +v[Math.floor(v.length * 0.95)].toFixed(2), max: +v[v.length - 1].toFixed(2) };
 };
-const askForKeyFrame = () => { needKey = true; send({ type: 'keyframe' }); };
+// While waiting for a key frame, ask again every KEY_RETRY_MS: the request or the key frame can be lost on the
+// way, and without a new one every later frame is dropped here while the page still acknowledges them, so nothing
+// else would notice.
+const KEY_RETRY_MS = 1000;
+let keyAskedAt = 0;
+const askForKeyFrame = () => { needKey = true; keyAskedAt = performance.now(); send({ type: 'keyframe' }); };
 
-const decoder = new VideoDecoder({
-  output: (frame) => {
-    const now = performance.now();
-    decodedAt.set(frame.timestamp, now);
-    if (hooks.onDecoded) hooks.onDecoded(frame, now);
-    // The generator takes ownership of the frame. If it is backed up, drop this one: a newer frame is coming.
-    if (writer.desiredSize !== null && writer.desiredSize <= 0) { frame.close(); sinkDrops++; return; }
-    writer.write(frame).catch(() => {});
-  },
-  error: (e) => {
-    window.heliostat.errors++;
-    window.heliostat.state = 'decoder error: ' + e.message;
-    configure();
-    askForKeyFrame();
-  },
-});
+// A VideoDecoder that reports an error is closed for good, so each error gets a new decoder, which starts from
+// the next key frame. If errors keep coming with no frame decoded in between, the wait before the next try
+// doubles (0.25 s up to 4 s): a stream this browser cannot decode must not become a stream of key frames.
+// After HEVC_TRIES such errors on an HEVC stream the page reconnects asking for H.264 instead.
+const HEVC_TRIES = 3;
+let decoder = null;
+let decoderFailures = 0;   // errors since the last decoded frame
+let decoderTimer = null;
+function newDecoder() {
+  const made = new VideoDecoder({
+    output: (frame) => {
+      if (made !== decoder) { frame.close(); return; }
+      const now = performance.now();
+      if (decoderFailures) {
+        decoderFailures = 0;
+        if (window.heliostat.state.startsWith('decoder error')) window.heliostat.state = 'connected';
+      }
+      decodedAt.set(frame.timestamp, now);
+      if (hooks.onDecoded) hooks.onDecoded(frame, now);
+      // The generator takes ownership of the frame. If it is backed up, drop this one: a newer frame is coming.
+      if (writer.desiredSize !== null && writer.desiredSize <= 0) { frame.close(); sinkDrops++; return; }
+      writer.write(frame).catch(() => { try { frame.close(); } catch { /* the generator closed it */ } });
+    },
+    error: (e) => { if (made === decoder) decoderFailed(e); },
+  });
+  decoder = made;
+  configure();
+}
+function decoderFailed(e) {
+  const failed = decoder;
+  decoder = null;   // frames are dropped until the new decoder is made
+  needKey = true;
+  try { if (failed && failed.state !== 'closed') failed.close(); } catch { /* closed already */ }
+  window.heliostat.errors++;
+  decoderFailures++;
+  window.heliostat.state = 'decoder error: ' + e.message;
+  if (decoderFailures >= HEVC_TRIES && codec && codec.startsWith('hvc1') && viewerCodecs !== 'h264') {
+    // This Chrome said it can decode HEVC and cannot decode this stream. The host chooses the codec when the
+    // socket opens, so reconnect listing H.264 only.
+    viewerCodecs = window.heliostat.viewerCodecs = 'h264';
+    decoderFailures = 0;
+    codec = null;   // read again from the first key frame of the new connection
+    newDecoder();
+    if (ws) {
+      const old = ws;
+      dropped('HEVC does not decode here, asking for H.264');
+      try { old.close(); } catch { /* already closing */ }
+    }
+    return;
+  }
+  if (decoderTimer) return;
+  const wait = decoderFailures === 1 ? 0 : Math.min(4000, 125 * 2 ** (decoderFailures - 1));
+  decoderTimer = setTimeout(() => { decoderTimer = null; newDecoder(); askForKeyFrame(); }, wait);
+}
 
 // The codec string comes from the stream's own sequence parameter set (profile, constraints, level), read from
 // the first key frame, so any H.264 profile or HEVC stream decodes. Annex B input, so no description.
@@ -131,14 +174,23 @@ const codecsChecked = new URLSearchParams(location.search).get('codec') === 'h26
   .catch(() => {})
   .then(() => { window.heliostat.viewerCodecs = viewerCodecs; });
 function configure() {
-  if (codec) decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' });
+  if (!codec || !decoder) return;
+  try { decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' }); }
+  catch (e) { decoderFailed(e); }
 }
+newDecoder();
 
 // The connection reconnects by itself after a drop, waiting 0.5 s, 1 s, 2 s and then up to 5 s between tries.
+// The wait starts again from 0.5 s only once a video frame has arrived: a host that accepts the socket and then
+// cannot start its capture closes it again at once, and must not be asked twice a second for ever.
 // A socket that has gone quiet for 3 s counts as dropped: the host reports every second, so silence means the
-// link is gone even if the socket has not noticed yet. After a few failed tries the page checks whether the
-// sign-in has expired and, if so, goes to the sign-in page.
+// link is gone even if the socket has not noticed yet. Before the host's first message the limit is START_WAIT_MS:
+// the host starts its capture first, which can wait on the desktop portal (a screen picker on the host), and it
+// sends nothing until that is done. After a few failed tries the page checks whether the sign-in has expired
+// and, if so, goes to the sign-in page.
+const START_WAIT_MS = 70000;
 let lastMessageAt = 0;
+let heardFromHost = false;
 let retry = 0;
 let reconnectTimer = null;
 function connect() {
@@ -148,23 +200,26 @@ function connect() {
   sock.onopen = () => {
     if (sock !== ws) return;
     window.heliostat.state = 'connected';
-    retry = 0; net.failedTries = 0;
     lastMessageAt = net.connectedAt = performance.now();
+    heardFromHost = false;
     net.lastArrival = 0;
     needKey = true; // the host starts each connection with a key frame
+    keyAskedAt = lastMessageAt;
   };
-  sock.onclose = () => { if (sock === ws) dropped(); };
+  sock.onclose = (event) => { if (sock === ws) dropped(event.reason); };
   sock.onmessage = (event) => { if (sock === ws) onMessage(event); };
 }
-function dropped() {
+// `reason` is what the host said when it closed the socket (its capture or encoder failed, it is shutting down).
+function dropped(reason) {
   if (reconnectTimer) return;
   if (dt) { dt.close(); dt = null; }
   if (retry === 0 && net.connectedAt) { net.drops++; net.frozenSince = net.lastArrival || performance.now(); }
   else net.failedTries++;
   ws = null;
   retry++;
+  net.closeReason = reason || '';
   const wait = Math.min(5000, 500 * 2 ** (retry - 1));
-  window.heliostat.state = `connection lost, retrying in ${(wait / 1000).toFixed(1)} s`;
+  window.heliostat.state = `connection lost${reason ? ` (${reason})` : ''}, retrying in ${(wait / 1000).toFixed(1)} s`;
   reconnectTimer = setTimeout(async () => {
     reconnectTimer = null;
     if (net.failedTries >= 3) {
@@ -179,7 +234,7 @@ function dropped() {
   }, wait);
 }
 setInterval(() => {
-  if (ws && ws.readyState === 1 && performance.now() - lastMessageAt > 3000) {
+  if (ws && ws.readyState === 1 && performance.now() - lastMessageAt > (heardFromHost ? 3000 : START_WAIT_MS)) {
     const stale = ws;
     dropped();
     try { stale.close(); } catch { /* already closing */ }
@@ -188,17 +243,26 @@ setInterval(() => {
 
 function onMessage(event) {
   lastMessageAt = performance.now();
+  heardFromHost = true;
   if (typeof event.data === 'string') {
-    const data = JSON.parse(event.data);
+    let data;
+    try { data = JSON.parse(event.data); } catch { return; }
     if (data.type === 'pong') { (window.heliostat.pongs ||= []).push(performance.now() - data.t); return; }
     if (data.type === 'datagrams' && params.get('transport') !== 'websocket') {
       // The host offers video as datagrams. ?transport=websocket keeps it on the WebSocket, for comparison.
+      const offeredOn = ws;
       openDatagrams({
         url: `https://${location.host}/wt?token=${encodeURIComponent(data.token)}`,
         onFrame: (id, key, timestamp, bytes) => handleFrame(key, timestamp, bytes),
         onLost: () => { askForKeyFrame(); },
         onAudio: (seq, timestamp, bytes, copy) => { if (audio) audio.onPacket(seq, timestamp, bytes, copy); },
-      }).then((session) => { dt = session; window.heliostat.datagram = session.stats; })
+      }).then((session) => {
+        // The WebSocket may have dropped while this was opening. A session that belongs to an old socket must
+        // not take the place of the current one: input would go to a host session that has ended.
+        if (offeredOn !== ws) { session.close(); return; }
+        if (dt) dt.close();
+        dt = session; window.heliostat.datagram = session.stats;
+      })
         .catch((e) => { window.heliostat.datagramError = String(e); });
       return;
     }
@@ -228,19 +292,26 @@ function handleFrame(key, rawTimestamp, bytes) {
   if (net.frozenSince) { net.outages.push(+(now - net.frozenSince).toFixed(0)); net.frozenSince = 0; }
   net.lastArrival = now;
   net.bytes.push([now, bytes.byteLength]);
-  if (needKey && !key) return;
+  if (retry) { retry = 0; net.failedTries = 0; }
+  if (!decoder) return;   // between a decoder error and the decoder that replaces it
+  if (needKey && !key) {
+    if (now - keyAskedAt > KEY_RETRY_MS) askForKeyFrame();
+    return;
+  }
   needKey = false;
   if (key) {
     const found = codecFromKeyFrame(bytes.subarray(0, Math.min(256, bytes.byteLength)));
     if (found && found !== codec) { codec = found; window.heliostat.codec = codec; configure(); }
   }
-  if (!codec) { askForKeyFrame(); return; }
+  // A key frame this page cannot read the codec from: wait for the next one (asked for again as above).
+  if (!codec || !decoder) { needKey = true; return; }
   // If the decoder falls behind, its queue is delay. Start again from the next key frame instead.
   if (decoder.decodeQueueSize > 3 && !key) { decodeQueueDrops++; askForKeyFrame(); return; }
   arrivedAt.set(timestamp, now);
   if (arrivedAt.size > 300) arrivedAt.delete(arrivedAt.keys().next().value);
   if (decodedAt.size > 300) decodedAt.delete(decodedAt.keys().next().value);
-  decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data: bytes }));
+  try { decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data: bytes })); }
+  catch (e) { decoderFailed(e); }
 }
 
 // When a frame is handed to the compositor, and when it is expected on screen. The track generator carries the

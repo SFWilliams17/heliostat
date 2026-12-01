@@ -2,9 +2,9 @@
 
 A remote desktop for Linux in a Chrome tab, built to feel local over the internet.
 
-The host captures a Wayland desktop through the desktop portal, encodes it on the GPU with GStreamer (VA-API, HEVC
-or H.264; x264 on the CPU as a fallback), and sends video, sound and input to the browser. The viewer installs
-nothing: it is a web page behind HTTPS and a password, decoding with WebCodecs.
+The host captures a Wayland desktop through the desktop portal, encodes it on the GPU with GStreamer (VA-API, HEVC or
+H.264; or x264 on the CPU, chosen with `--encoder`), and sends video, sound and input to the browser. The viewer
+installs nothing: it is a web page behind HTTPS and a password, decoding with WebCodecs.
 
 ## How it works
 
@@ -12,8 +12,9 @@ nothing: it is a web page behind HTTPS and a password, decoding with WebCodecs.
   (`mutter_capture.py`). A frame is sent only when the screen changes, up to the display's refresh rate.
 - **Encode:** low-delay settings throughout: no B-frames, no look-ahead, constant bitrate, a key frame only when the
   page asks for one. `rate_trim.py` corrects VA encoders' real output to the bitrate asked for.
-- **Transport:** WebTransport datagrams with forward error correction (`datagram_transport.py`, `datagram.js`), so
-  a lost packet costs at most one frame instead of stalling the stream. A WebSocket is the fallback.
+- **Transport:** WebTransport datagrams with forward error correction (`datagram_transport.py`, `datagram.js`), so a
+  lost packet is usually rebuilt, and a frame that cannot be costs a key frame instead of stalling the stream. A
+  WebSocket is the fallback.
 - **Flow control:** the page acknowledges every frame; the host watches for a queue building and lowers the
   bitrate before delay grows (`flow_control.py`). With a VA encoder it does this by leaving frames out before the
   encoder rather than restarting it (`frame_gate.py`).
@@ -40,11 +41,14 @@ python3 sender_ws.py --set-password
 python3 sender_ws.py --encoder va --codec hevc --bitrate 16000
 ```
 
-Then open `https://<host>:8082` in Chrome. Without `--cert` and `--key` the sender makes a self-signed certificate
-on first start. `deploy/` has systemd user units that run it as a service with a Tailscale certificate.
-`python3 sender_ws.py --help` lists every option.
+Then open `https://<host>:8082` in Chrome. Without `--cert` and `--key` the sender makes a self-signed certificate on
+first start. Chrome does not open WebTransport to a self-signed certificate, so with it video stays on the WebSocket;
+the datagram path needs a certificate Chrome trusts. `deploy/` has systemd user units that run it as a service with a
+Tailscale certificate. `python3 sender_ws.py --help` lists every option.
 
-Tests: `python3 -m unittest discover -s src -p 'test_*.py'`.
+Tests: `python3 -m unittest discover -s src -p 'test_*.py'`. End to end, with headless Chromium against a sender it
+starts itself (needs `chromium`): `python3 e2e/smoke.py`. `--no-va` leaves out the GPU cases; read the warning at
+the top of that file before running them on a desktop you use.
 
 ## Status
 
