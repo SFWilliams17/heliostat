@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
 
-const HEADER = 24, PAYLOAD = 1000;
+const HEADER = 25, PAYLOAD = 1000, BLOCK_DATA = 24;
 const KIND_DATA = 2, KIND_PARITY = 3, KIND_ACK = 4, KIND_LOST = 5, KIND_INPUT = 6, KIND_INPUT_ACK = 7, KIND_DONE = 8;
 const KIND_AUDIO = 9;
 
@@ -79,28 +79,57 @@ globalThis.WebTransport = FakeTransport;
 const source = readFileSync(new URL('./datagram.js', import.meta.url));
 const { openDatagrams } = await import('data:text/javascript;base64,' + source.toString('base64'));
 
-// The host's packetizer, as datagram_transport.py's packetize() (the cross-check compares the two byte for byte).
-function packetize(id, frame, key, timestamp, groupSize = 5) {
+// GF(256), polynomial 0x11d, the slow and obvious way: a separate implementation from datagram.js's tables.
+function gfMul(a, b) {
+  let out = 0;
+  for (; b; b >>= 1) {
+    if (b & 1) out ^= a;
+    a <<= 1;
+    if (a & 0x100) a ^= 0x11d;
+  }
+  return out;
+}
+const gfInv = (a) => { for (let x = 1; x < 256; x++) if (gfMul(a, x) === 1) return x; throw new Error('no inverse'); };
+// The Cauchy matrix 1 / (r ^ (32 + j)), scaled so row 0 and column 0 are all ones, as datagram_transport.py's COEF.
+const coef = (r, j) => {
+  const cauchy = (x, y) => gfInv(x ^ (32 + y));
+  const row0 = gfMul(cauchy(r, 0), gfInv(cauchy(0, 0)));
+  return gfMul(gfMul(cauchy(r, j), gfInv(cauchy(0, j))), gfInv(row0));
+};
+const COEF = Array.from({ length: 8 }, (_, r) => Array.from({ length: BLOCK_DATA }, (__, j) => coef(r, j)));
+const tables = new Map();
+const timesTable = (c) => {
+  if (!tables.has(c)) tables.set(c, Uint8Array.from({ length: 256 }, (_, x) => gfMul(c, x)));
+  return tables.get(c);
+};
+
+// The host's packetizer, as datagram_transport.py's packetize() (the cross-check compares the two byte for byte):
+// data packet i in block i % blocks, parity row r of block b at index r * blocks + b.
+function packetize(id, frame, key, timestamp, rows = null) {
   const dataCount = Math.max(1, Math.ceil(frame.length / PAYLOAD));
-  const groups = Math.max(1, Math.ceil(dataCount / groupSize));
+  const blocks = Math.ceil(dataCount / BLOCK_DATA);
+  const k = Math.ceil(dataCount / blocks);
+  if (rows === null) rows = Math.ceil(k / 5) + (key ? 2 : 1);
   const header = (kind, index) => {
     const b = Buffer.alloc(HEADER);
     b.writeUInt8(kind, 0); b.writeUInt8(key ? 1 : 0, 1); b.writeUInt32LE(id, 2); b.writeUInt16LE(index, 6);
-    b.writeUInt16LE(dataCount, 8); b.writeUInt16LE(groups, 10); b.writeUInt32LE(frame.length, 12);
-    b.writeDoubleLE(timestamp, 16);
+    b.writeUInt16LE(dataCount, 8); b.writeUInt16LE(blocks, 10); b.writeUInt32LE(frame.length, 12);
+    b.writeDoubleLE(timestamp, 16); b.writeUInt8(rows, 24);
     return b;
   };
   const packets = [];
   for (let i = 0; i < dataCount; i++) {
     packets.push(Buffer.concat([header(KIND_DATA, i), frame.subarray(i * PAYLOAD, (i + 1) * PAYLOAD)]));
   }
-  for (let g = 0; g < groups; g++) {
-    const parity = Buffer.alloc(PAYLOAD);
-    for (let i = g; i < dataCount; i += groups) {
-      const chunk = frame.subarray(i * PAYLOAD, (i + 1) * PAYLOAD);
-      for (let j = 0; j < chunk.length; j++) parity[j] ^= chunk[j];
+  for (let r = 0; r < rows; r++) {
+    for (let b = 0; b < blocks; b++) {
+      const parity = Buffer.alloc(PAYLOAD);
+      for (let i = b, j = 0; i < dataCount; i += blocks, j++) {
+        const chunk = frame.subarray(i * PAYLOAD, (i + 1) * PAYLOAD), times = timesTable(COEF[r][j]);
+        for (let x = 0; x < chunk.length; x++) parity[x] ^= times[chunk[x]];
+      }
+      packets.push(Buffer.concat([header(KIND_PARITY, r * blocks + b), parity]));
     }
-    packets.push(Buffer.concat([header(KIND_PARITY, g), parity]));
   }
   return packets;
 }
@@ -108,6 +137,8 @@ function packetize(id, frame, key, timestamp, groupSize = 5) {
 // A frame's packets without the data packets at these indexes.
 const without = (packets, ...indexes) => packets
   .filter((p) => !(p[0] === KIND_DATA && indexes.includes(p.readUInt16LE(6))));
+const shape = (packets) => ({ dataCount: packets[0].readUInt16LE(8), blocks: packets[0].readUInt16LE(10),
+  rows: packets[0][24] });
 
 let seed = 7;
 function randomBytes(size) {
@@ -176,20 +207,47 @@ test('any one lost packet of a frame is rebuilt, the last short one included', a
   }
 });
 
-test('one loss in every group at once is rebuilt', async () => {
-  const s = await open();
-  const frame = randomBytes(23456);          // 24 data packets in 5 groups
-  await s.feed(without(packetize(1, frame, true, 0), 10, 11, 12, 13, 14));
-  assert.ok(s.got.frames[0].bytes.equals(frame));
-  assert.equal(s.stats.recovered, 5);
-  await s.end();
+test('any losses up to the parity count of a frame of one block are rebuilt', async () => {
+  // Every combination, data and parity, for frames of up to 13 packets.
+  const combinations = (n, r, from = 0) => (r === 0 ? [[]] : Array.from({ length: n - from }, (_, x) => from + x)
+    .flatMap((first) => combinations(n, r - 1, first + 1).map((rest) => [first, ...rest])));
+  for (const size of [1, PAYLOAD + 1, 3 * PAYLOAD + 17, 5 * PAYLOAD, 10 * PAYLOAD]) {
+    const frame = randomBytes(size);
+    const packets = packetize(1, frame, false, 0);
+    const { dataCount, blocks, rows } = shape(packets);
+    assert.equal(blocks, 1);
+    for (const lost of combinations(packets.length, rows)) {
+      const s = await open();
+      await s.feed(packets.filter((_, i) => !lost.includes(i)));
+      assert.equal(s.got.frames.length, 1, `${size} bytes, packets ${lost} lost`);
+      assert.ok(s.got.frames[0].bytes.equals(frame), `${size} bytes, packets ${lost} lost`);
+      assert.equal(s.stats.recovered, lost.filter((i) => i < dataCount).length);
+      await s.end();
+    }
+  }
 });
 
-test('two losses in one group: the frame is given up once a later frame has been whole for 60 ms', async () => {
+test('a burst of losses is spread over the blocks and rebuilt', async () => {
+  // 60 data packets in 3 blocks of 20, 5 parity rows: a burst of up to 3 * (5 - 1) = 12 in a row anywhere leaves
+  // each block at most 5 short, whether it falls in the data, the parity, or across the two.
+  const frame = randomBytes(60000);
+  const packets = packetize(1, frame, false, 0);
+  assert.deepEqual(shape(packets), { dataCount: 60, blocks: 3, rows: 5 });
+  for (const start of [0, 10, 50, 55, 70]) {
+    const s = await open();
+    await s.feed(packets.filter((_, i) => i < start || i >= start + 12));
+    assert.equal(s.got.frames.length, 1, `burst from packet ${start}`);
+    assert.ok(s.got.frames[0].bytes.equals(frame), `burst from packet ${start}`);
+    assert.equal(s.stats.recovered, Math.max(0, Math.min(60, start + 12) - start));
+    await s.end();
+  }
+});
+
+test('more losses than parity in a block: the frame is given up once a later one is whole for 60 ms', async () => {
   const s = await open();
-  const frames = [1, 2, 3, 4].map(() => randomBytes(7000));
+  const frames = [1, 2, 3, 4].map(() => randomBytes(7000));   // 7 data packets and 3 parity in one block
   await s.feed(packetize(1, frames[0], true, 0));
-  await s.feed(without(packetize(2, frames[1], false, 0), 0, 2), packetize(3, frames[2], false, 0));
+  await s.feed(without(packetize(2, frames[1], false, 0), 0, 2, 4, 6), packetize(3, frames[2], false, 0));
   await advance(50);
   await s.feed(packetize(4, frames[3], false, 0));
   assert.deepEqual(s.got.frames.map((f) => f.id), [1], 'later frames wait for the missing one');
@@ -203,7 +261,7 @@ test('two losses in one group: the frame is given up once a later frame has been
   // What is left of frame 2 arrives after all: too late, and not handed on.
   const late = s.stats.late;
   await s.feed(packetize(2, frames[1], false, 0));
-  assert.equal(s.stats.late - late, 9);
+  assert.equal(s.stats.late - late, 10);
   assert.deepEqual(s.got.frames.map((f) => f.id), [1, 3, 4]);
   await s.end();
 });
@@ -225,9 +283,9 @@ test('a frame that stays incomplete is given up 200 ms after its first packet', 
 test('a frame lost whole is given up even when no later frame completes', async () => {
   const s = await open();
   await s.feed(packetize(1, randomBytes(500), true, 0));
-  // Frame 2: nothing arrives. Frames 3 to 6: each short of two packets of one group.
+  // Frame 2: nothing arrives. Frames 3 to 6: each short of four data packets, with three parity packets.
   for (let id = 3; id <= 6; id++) {
-    await s.feed(without(packetize(id, randomBytes(7000), false, 0), 0, 2));
+    await s.feed(without(packetize(id, randomBytes(7000), false, 0), 0, 2, 4, 6));
     await advance(8);
   }
   await advance(150);
@@ -260,10 +318,13 @@ test('duplicated and reordered packets: every frame once, in order', async () =>
 test('datagrams that do not fit the layout are left out and the session carries on', async () => {
   const s = await open();
   const good = randomBytes(2500);
-  const [d0, d1, d2, parity] = packetize(1, good, true, 0);
+  const [d0, d1, d2, parity] = packetize(1, good, true, 0);   // and two more parity packets: 3 rows, 1 block
+  assert.deepEqual(shape([d0]), { dataCount: 3, blocks: 1, rows: 3 });
   const patched = (packet, offset, bytes, value) => {
     const b = Buffer.from(packet);
-    if (bytes === 2) b.writeUInt16LE(value, offset); else b.writeUInt32LE(value, offset);
+    if (bytes === 1) b.writeUInt8(value, offset);
+    else if (bytes === 2) b.writeUInt16LE(value, offset);
+    else b.writeUInt32LE(value, offset);
     return b;
   };
   const bad = [
@@ -273,9 +334,13 @@ test('datagrams that do not fit the layout are left out and the session carries 
     patched(parity, 8, 2, 0),                               // no data packets
     patched(patched(parity, 8, 2, 0), 12, 4, 0xffffffff),   // no data packets, 4 GB long
     patched(d0, 6, 2, 3),                                   // index past the last packet
-    patched(parity, 6, 2, 1),                               // parity for a group that does not exist
-    patched(d0, 10, 2, 0),                                  // no groups
-    patched(d0, 10, 2, 4),                                  // more groups than data packets
+    patched(parity, 6, 2, 3),                               // parity for a row that does not exist
+    patched(d0, 10, 2, 0),                                  // no blocks
+    patched(d0, 10, 2, 4),                                  // more blocks than data packets
+    patched(d0, 24, 1, 0),                                  // no parity rows
+    patched(d0, 24, 1, 33),                                 // more parity rows than there are coefficients for
+    patched(patched(d0, 8, 2, 65), 12, 4, 65000),           // a block of 65 data packets, past the coefficients
+    patched(d1, 24, 1, 4),                                  // parity rows that disagree with the frame's first packet
     patched(d0, 12, 4, 3500),                               // length that needs more packets than it says
     patched(d0, 12, 4, 1500),                               // length that needs fewer
     Buffer.concat([d2, Buffer.alloc(100)]),                 // last packet longer than what is left of the frame
@@ -349,7 +414,7 @@ test('frames before the first one seen are late, not waited for', async () => {
   const late = s.stats.late;
   await s.feed(packetize(9, randomBytes(100), false, 0));
   assert.deepEqual(s.got.frames.map((f) => f.id), [10]);
-  assert.equal(s.stats.late - late, 2);
+  assert.equal(s.stats.late - late, 3);   // one data packet, two parity
   await s.end();
 });
 

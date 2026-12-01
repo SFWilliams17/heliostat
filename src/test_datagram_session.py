@@ -268,7 +268,7 @@ class SessionTest(SessionCase):
         frames = {n + 1: rng.randbytes(size) for n, size in enumerate(sizes)}
         expected = 0
         for frame_id, frame in frames.items():
-            expected += len(dt.packetize(frame_id, frame, False, 0.0))
+            expected += len(dt.packetize(frame_id, frame, frame_id == 1, 0.0))   # a key frame has more parity
             owner.session.send_frame(frame_id, frame, frame_id == 1, frame_id * 1000.0)
             # One frame at a time: a burst of much over 100 packets overflows this client's socket buffer.
             self.assertTrue(await until(lambda: len(client.datagrams) >= expected), "datagrams missing on a clean link")
@@ -286,7 +286,7 @@ class SessionTest(SessionCase):
             owner.session.send_packet(bytes([9]) + bytes(1300))  # as an audio packet at a very high bitrate would be
         frame = random.Random(3).randbytes(3000)
         owner.session.send_frame(1, frame, True, 0.0)
-        self.assertTrue(await until(lambda: len(client.frames().get(1, ())) == 4, 1.0),
+        self.assertTrue(await until(lambda: len(client.frames().get(1, ())) == 6, 1.0),   # 3 data, 3 parity
                         "video stopped behind a datagram that cannot be sent")
         self.assertEqual(dt.reassemble(client.frames()[1]), frame)
         self.assertEqual(owner.session.oversize, 1)
@@ -415,7 +415,7 @@ class SessionTest(SessionCase):
                 rebuilt += sum(1 for p in packets if p[0] == dt.KIND_DATA) < dt.HEADER.unpack_from(packets[0])[4]
         self.assertGreater(relay.dropped, 50)
         self.assertGreater(rebuilt, 20)
-        self.assertGreater(whole / len(frames), 0.9)
+        self.assertGreater(whole / len(frames), 0.98)   # the XOR code this replaced lost 3 to 3.5% of these
         self.assertEqual(owner.count("detach"), 0)
 
     async def test_reordered_packets_still_make_whole_frames(self):

@@ -1,20 +1,50 @@
 #!/usr/bin/env python3
-"""Tests for the datagram packetizer and its XOR error correction. Run: python3 test_datagram_fec.py
+"""Tests for the datagram packetizer and its Reed-Solomon error correction. Run: python3 test_datagram_fec.py
 Needs aioquic only because datagram_transport.py imports it; the tests do not open a network connection."""
+import itertools
 import random
 import unittest
 
-from datagram_transport import HEADER, KIND_DATA, KIND_PARITY, PAYLOAD, packetize, reassemble
+from datagram_transport import (BLOCK_DATA, COEF, HEADER, KIND_DATA, KIND_PARITY, MAX_BLOCK_DATA, MAX_DATAGRAM,
+                                MAX_PARITY_ROWS, PAYLOAD, _invert, frame_packets, gf_mul, packetize, parity_rows,
+                                reassemble)
 
 
 def frame(size, seed=1):
     return random.Random(seed).randbytes(size)
 
 
+def shape(packets):
+    """(data packets, blocks, parity rows) from a frame's first packet."""
+    h = HEADER.unpack_from(packets[0])
+    return h[4], h[5], h[8]
+
+
+def block_of(packet):
+    """The block a packet belongs to: data i and parity row * blocks + block both give index % blocks."""
+    h = HEADER.unpack_from(packet)
+    return h[3] % h[5]
+
+
+def gf_mul_slow(a, b):
+    """GF(256) product by shifts, independent of the tables under test."""
+    out = 0
+    while b:
+        if b & 1:
+            out ^= a
+        a <<= 1
+        if a & 0x100:
+            a ^= 0x11D
+        b >>= 1
+    return out
+
+
 class FecTest(unittest.TestCase):
-    def test_sizes_fit_chrome(self):
-        for p in packetize(1, frame(25000), True, 0.0):
-            self.assertLessEqual(len(p), 1211)  # Chrome's datagrams.maxDatagramSize seen over a Tailscale link
+    def test_sizes_fit(self):
+        for size in (25000, 300000):
+            for key in (False, True):
+                for p in packetize(1, frame(size), key, 0.0):
+                    self.assertLessEqual(len(p), MAX_DATAGRAM)   # what aioquic can send (datagram_transport.py)
 
     def test_no_loss(self):
         f = frame(12345)
@@ -23,99 +53,162 @@ class FecTest(unittest.TestCase):
     def test_small_frame(self):
         f = frame(40)
         packets = packetize(1, f, False, 0.0)
-        self.assertEqual(len(packets), 2)  # one data, one parity
-        self.assertEqual(reassemble(packets[1:]), f)  # data lost, rebuilt from parity alone
+        self.assertEqual(len(packets), 3)  # one data, two parity
+        self.assertEqual(reassemble(packets[2:]), f)  # the data and a parity packet lost, rebuilt from the other
 
-    def test_one_loss_per_group_is_rebuilt(self):
-        f = frame(23456)
-        packets = packetize(1, f, False, 0.0)
-        data = [p for p in packets if p[0] == KIND_DATA]
-        groups = HEADER.unpack_from(data[0])[5]
-        lost = set(range(groups))  # data packets 0..groups-1 are each in a different group
-        kept = [p for p in packets if not (p[0] == KIND_DATA and HEADER.unpack_from(p)[3] in lost)]
-        self.assertEqual(reassemble(kept), f)
+    def test_field(self):
+        for a in range(256):
+            for b in range(256):
+                self.assertEqual(gf_mul(a, b), gf_mul_slow(a, b), (a, b))
 
-    def test_burst_is_spread_over_groups(self):
-        f = frame(30000)  # 30 data packets, 6 groups
-        packets = packetize(1, f, True, 0.0)
-        data_count, groups = HEADER.unpack_from(packets[0])[4:6]
-        burst = set(range(10, 10 + groups))  # consecutive losses, one per group thanks to interleaving
-        kept = [p for p in packets if not (p[0] == KIND_DATA and HEADER.unpack_from(p)[3] in burst)]
-        self.assertEqual(reassemble(kept), f)
+    def test_coefficients_first_row_and_column_are_ones(self):
+        # Row 0 is then a plain XOR, and column 0 needs no multiply in any row.
+        self.assertEqual(COEF[0], [1] * MAX_BLOCK_DATA)
+        self.assertEqual([row[0] for row in COEF], [1] * MAX_PARITY_ROWS)
 
-    def test_two_losses_in_one_group_fail(self):
-        f = frame(30000)
-        packets = packetize(1, f, False, 0.0)
-        groups = HEADER.unpack_from(packets[0])[5]
-        kept = [p for p in packets if not (p[0] == KIND_DATA and HEADER.unpack_from(p)[3] in (0, groups))]
-        self.assertIsNone(reassemble(kept))
+    def test_every_square_piece_of_the_coefficients_is_invertible(self):
+        # What makes any k of a block's packets enough. Cauchy matrices have it by construction; checked here for
+        # every entry, every 2 x 2 piece of the part in use (up to 7 rows and 24 columns), and random larger pieces.
+        def det_nonzero(rows, cols):
+            m = [[COEF[r][c] for c in cols] for r in rows]
+            inverse = _invert(m)
+            product = [[0] * len(m) for _ in m]
+            for i in range(len(m)):
+                for j in range(len(m)):
+                    for x in range(len(m)):
+                        product[i][j] ^= gf_mul(m[i][x], inverse[x][j])
+            return product == [[int(i == j) for j in range(len(m))] for i in range(len(m))]
+        self.assertTrue(all(all(row) for row in COEF))
+        for rows in itertools.combinations(range(7), 2):
+            for cols in itertools.combinations(range(BLOCK_DATA), 2):
+                self.assertTrue(det_nonzero(rows, cols), (rows, cols))
+        rng = random.Random(9)
+        for _ in range(3000):
+            n = rng.randint(3, 7)
+            rows, cols = sorted(rng.sample(range(7), n)), sorted(rng.sample(range(BLOCK_DATA), n))
+            self.assertTrue(det_nonzero(rows, cols), (rows, cols))
 
-    def test_last_packet_rebuilt_to_right_length(self):
-        f = frame(PAYLOAD * 3 + 17)
-        packets = packetize(1, f, False, 0.0)
-        data_count = HEADER.unpack_from(packets[0])[4]
-        kept = [p for p in packets if not (p[0] == KIND_DATA and HEADER.unpack_from(p)[3] == data_count - 1)]
-        self.assertEqual(reassemble(kept), f)
+    def test_parity_is_the_reed_solomon_sum_of_its_block(self):
+        for size in (0, 1, 999, PAYLOAD, 3 * PAYLOAD + 17, 12345, 30000, 61000):
+            f = frame(size, seed=size)
+            packets = packetize(1, f, False, 0.0)
+            data_count, blocks, rows = shape(packets)
+            data = [p[HEADER.size:] for p in packets if p[0] == KIND_DATA]
+            parity = [p[HEADER.size:] for p in packets if p[0] == KIND_PARITY]
+            self.assertEqual(len(parity), blocks * rows)
+            for r in range(rows):
+                for b in range(blocks):
+                    want = bytearray(PAYLOAD)
+                    for j, chunk in enumerate(data[b::blocks]):
+                        for x, byte in enumerate(chunk):
+                            want[x] ^= gf_mul_slow(COEF[r][j], byte)
+                    self.assertEqual(parity[r * blocks + b], bytes(want), f"{size} bytes, row {r}, block {b}")
 
-    def test_random_loss_recovery_rate(self):
-        rng = random.Random(3)
-        ok = total = 0
-        for n in range(300):
-            f = frame(rng.randint(800, 40000), seed=n)
-            kept = [p for p in packetize(n, f, False, 0.0) if rng.random() > 0.03]  # 3% loss
-            total += 1
-            ok += reassemble(kept) == f if kept else 0
-        self.assertGreater(ok / total, 0.9)
+    def test_parity_rows(self):
+        # A fifth of the block plus one, and one more for a key frame.
+        self.assertEqual([parity_rows(k, False) for k in (1, 5, 6, 17, 20, 24)], [2, 2, 3, 5, 5, 6])
+        self.assertEqual([parity_rows(k, True) for k in (1, 5, 6, 17, 20, 24)], [3, 3, 4, 6, 6, 7])
+
+    def test_sizes_at_the_edges(self):
+        # (frame bytes, data packets, blocks, parity rows)
+        for size, data_count, blocks, rows in (
+                (0, 1, 1, 2), (1, 1, 1, 2), (PAYLOAD, 1, 1, 2), (PAYLOAD + 1, 2, 1, 2), (5 * PAYLOAD, 5, 1, 2),
+                (5 * PAYLOAD + 1, 6, 1, 3), (24 * PAYLOAD, 24, 1, 6), (24 * PAYLOAD + 1, 25, 2, 4),
+                (48 * PAYLOAD + 1, 49, 3, 5), (100 * PAYLOAD, 100, 5, 5), (230 * PAYLOAD, 230, 10, 6)):
+            f = frame(size)
+            packets = packetize(1, f, False, 0.0)
+            self.assertEqual([p[0] for p in packets], [KIND_DATA] * data_count + [KIND_PARITY] * (blocks * rows),
+                             size)
+            self.assertEqual(shape(packets), (data_count, blocks, rows), size)
+            self.assertEqual(HEADER.unpack_from(packets[0])[6], size)
+            self.assertEqual(reassemble(packets), f)
 
     def test_packet_layout(self):
         f = frame(PAYLOAD * 2 + 300)
         packets = packetize(0xFFFFFFFF, f, True, 1234567.5)
-        self.assertEqual([len(p) - HEADER.size for p in packets], [PAYLOAD, PAYLOAD, 300, PAYLOAD])
+        self.assertEqual([len(p) - HEADER.size for p in packets], [PAYLOAD, PAYLOAD, 300] + [PAYLOAD] * 3)
         for i, p in enumerate(packets[:3]):
-            self.assertEqual(HEADER.unpack_from(p), (KIND_DATA, 1, 0xFFFFFFFF, i, 3, 1, len(f), 1234567.5))
+            self.assertEqual(HEADER.unpack_from(p), (KIND_DATA, 1, 0xFFFFFFFF, i, 3, 1, len(f), 1234567.5, 3))
             self.assertEqual(p[HEADER.size:], f[i * PAYLOAD:(i + 1) * PAYLOAD])
-        self.assertEqual(HEADER.unpack_from(packets[3]), (KIND_PARITY, 1, 0xFFFFFFFF, 0, 3, 1, len(f), 1234567.5))
+        for r, p in enumerate(packets[3:]):
+            self.assertEqual(HEADER.unpack_from(p), (KIND_PARITY, 1, 0xFFFFFFFF, r, 3, 1, len(f), 1234567.5, 3))
+        self.assertEqual(HEADER.size, 25)
         self.assertEqual(HEADER.unpack_from(packetize(1, f, False, 0.0)[0])[1], 0)
 
-    def test_sizes_at_the_edges(self):
-        # (frame bytes, data packets, parity packets)
-        for size, data_count, groups in ((0, 1, 1), (1, 1, 1), (PAYLOAD - 1, 1, 1), (PAYLOAD, 1, 1),
-                                         (PAYLOAD + 1, 2, 1), (5 * PAYLOAD, 5, 1), (5 * PAYLOAD + 1, 6, 2),
-                                         (10 * PAYLOAD, 10, 2), (10 * PAYLOAD + 1, 11, 3)):
+    def test_interleaving(self):
+        # Data packet i is in block i % blocks, parity packet p in block p % blocks: packets in a row are in
+        # different blocks, in the data and in the parity.
+        packets = packetize(1, frame(100 * PAYLOAD), False, 0.0)
+        data_count, blocks, rows = shape(packets)
+        self.assertEqual(blocks, 5)
+        self.assertEqual([block_of(p) for p in packets], [i % 5 for i in range(100)] + [p % 5 for p in range(25)])
+
+    def test_key_frames_get_one_more_parity_row(self):
+        for size in (500, 17000, 230000):
+            normal, key = packetize(1, frame(size), False, 0.0), packetize(1, frame(size), True, 0.0)
+            self.assertEqual(shape(key)[2], shape(normal)[2] + 1)
+
+    def test_any_losses_up_to_the_parity_rows_of_a_block_are_rebuilt(self):
+        # Every combination for one-block frames small enough to try them all.
+        for size in (0, 1, PAYLOAD + 1, 3 * PAYLOAD + 17, 5 * PAYLOAD, 7 * PAYLOAD):
+            f = frame(size, seed=size)
+            packets = packetize(1, f, False, 0.0)
+            rows = shape(packets)[2]
+            for lost in itertools.combinations(range(len(packets)), rows):
+                kept = [p for i, p in enumerate(packets) if i not in lost]
+                self.assertEqual(reassemble(kept), f, f"{size} bytes, packets {lost} lost")
+
+    def test_random_losses_up_to_the_parity_rows_in_every_block(self):
+        rng = random.Random(4)
+        for size in (17000, 23456, 33000, 49000, 100000, 230000):
+            f = frame(size, seed=size)
+            for key in (False, True):
+                packets = packetize(1, f, key, 0.0)
+                data_count, blocks, rows = shape(packets)
+                for _ in range(4):
+                    lost = set()
+                    for b in range(blocks):
+                        lost |= set(rng.sample([i for i, p in enumerate(packets) if block_of(p) == b], rows))
+                    kept = [p for i, p in enumerate(packets) if i not in lost]
+                    self.assertEqual(reassemble(kept), f, (size, key, sorted(lost)))
+                    # One more in any block is one too many.
+                    b = rng.randrange(blocks)
+                    extra = next(i for i, p in enumerate(packets) if i not in lost and block_of(p) == b)
+                    self.assertIsNone(reassemble([p for i, p in enumerate(packets) if i not in lost and i != extra]))
+
+    def test_every_burst_up_to_the_spread_is_rebuilt(self):
+        # A burst of up to max(rows, blocks * (rows - 1)) packets in a row leaves no block more than rows short,
+        # wherever it falls: in the data, in the parity, or across the two.
+        for size in (17000, 33000, 60000, 100000, 230000):
+            f = frame(size, seed=size)
+            packets = packetize(1, f, False, 0.0)
+            data_count, blocks, rows = shape(packets)
+            burst = max(rows, blocks * (rows - 1))
+            for start in range(len(packets) - burst + 1):
+                kept = packets[:start] + packets[start + burst:]
+                self.assertEqual(reassemble(kept), f, f"{size} bytes, {burst} lost from {start}")
+
+    def test_last_packet_rebuilt_to_right_length(self):
+        for size in (PAYLOAD * 3 + 17, PAYLOAD * 30 + 1):
             f = frame(size)
             packets = packetize(1, f, False, 0.0)
-            self.assertEqual([p[0] for p in packets], [KIND_DATA] * data_count + [KIND_PARITY] * groups, size)
-            self.assertEqual(HEADER.unpack_from(packets[0])[4:7], (data_count, groups, size))
-            self.assertEqual(reassemble(packets), f)
+            data_count = shape(packets)[0]
+            kept = [p for p in packets if not (p[0] == KIND_DATA and HEADER.unpack_from(p)[3] == data_count - 1)]
+            self.assertEqual(reassemble(kept), f)
 
-    def test_parity_is_the_xor_of_its_group(self):
-        for size in (0, 1, 999, PAYLOAD, 3 * PAYLOAD + 17, 12345, 30000):
-            f = frame(size, seed=size)
-            packets = packetize(1, f, False, 0.0)
-            data = [p[HEADER.size:] for p in packets if p[0] == KIND_DATA]
-            parity = [p[HEADER.size:] for p in packets if p[0] == KIND_PARITY]
-            for g, got in enumerate(parity):
-                want = bytearray(PAYLOAD)
-                for chunk in data[g::len(parity)]:
-                    for j, b in enumerate(chunk):
-                        want[j] ^= b
-                self.assertEqual(got, bytes(want), f"{size} bytes, group {g}")
-
-    def test_no_group_is_larger_than_asked(self):
-        for data_count in range(1, 200):
-            for group_size in (1, 2, 5, 7):
-                groups = HEADER.unpack_from(packetize(1, bytes(data_count * PAYLOAD), False, 0.0, group_size)[0])[5]
-                self.assertLessEqual(len(range(0, data_count, groups)), group_size, (data_count, group_size))
-
-    def test_any_single_loss_is_rebuilt(self):
-        for size in (0, 1, PAYLOAD, PAYLOAD + 1, 3 * PAYLOAD + 17, 5 * PAYLOAD, 10 * PAYLOAD, 12345):
-            f = frame(size, seed=size)
-            packets = packetize(1, f, False, 0.0)
-            for lost in range(len(packets)):
-                self.assertEqual(reassemble(packets[:lost] + packets[lost + 1:]), f, f"{size} bytes, packet {lost}")
+    def test_random_loss_recovery_rate(self):
+        # At 3% random loss: the XOR code this replaced lost 3.7% of 17 kB frames; this should lose next to none.
+        rng = random.Random(3)
+        ok = total = 0
+        for n in range(300):
+            f = frame(rng.randint(800, 40000), seed=n)
+            kept = [p for p in packetize(n, f, False, 0.0) if rng.random() > 0.03]
+            total += 1
+            ok += reassemble(kept) == f if kept else 0
+        self.assertGreaterEqual(ok / total, 0.995)
 
     def test_duplicates_and_any_order(self):
-        f = frame(23456)
+        f = frame(53456)
         packets = packetize(1, f, False, 0.0) * 2
         random.Random(5).shuffle(packets)
         self.assertEqual(reassemble(packets), f)
@@ -123,10 +216,24 @@ class FecTest(unittest.TestCase):
     def test_nothing_arrived(self):
         self.assertIsNone(reassemble([]))
 
+    def test_data_first_then_parity(self):
+        f = frame(30000)
+        data, parity = frame_packets(1, f, False, 0.0)
+        self.assertEqual(data + parity, packetize(1, f, False, 0.0))
+        self.assertEqual({p[0] for p in data}, {KIND_DATA})
+        self.assertEqual({p[0] for p in parity}, {KIND_PARITY})
+
+    def test_a_layout_that_does_not_fit_is_refused(self):
+        for block_data, rows in ((MAX_BLOCK_DATA + 1, 2), (24, 0), (24, MAX_PARITY_ROWS + 1)):
+            with self.assertRaises(ValueError):
+                packetize(1, frame(65 * PAYLOAD), False, 0.0, block_data, rows)
+
     def test_largest_frame(self):
         f = bytes(0xFFFF * PAYLOAD)  # the packet count is a u16
         packets = packetize(1, f, True, 0.0)
-        self.assertEqual(HEADER.unpack_from(packets[-1])[3:7], (0xFFFF // 5 - 1, 0xFFFF, 0xFFFF // 5, len(f)))
+        data_count, blocks, rows = shape(packets)
+        self.assertEqual((data_count, blocks, rows), (0xFFFF, 2731, 7))
+        self.assertEqual(HEADER.unpack_from(packets[-1])[3], blocks * rows - 1)
         self.assertEqual(reassemble(packets), f)
 
 

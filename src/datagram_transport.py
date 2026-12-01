@@ -8,20 +8,28 @@ Pieces:
 - `DatagramServer`: a QUIC server on the same port number as the web server, but UDP, accepting WebTransport
   sessions at `/wt?token=...`. The token is handed to an already signed-in page over its WebSocket, so the cookie
   sign-in still guards the stream (WebTransport does not send cookies).
-- `packetize()`: splits one encoded frame into datagrams and adds XOR parity packets. Packets are spread over
-  interleaved groups (packet i is in group i % groups), so a burst of consecutive losses lands in different groups;
-  each group's parity rebuilds one missing packet of that group.
+- `packetize()`: splits one encoded frame into datagrams and adds Reed-Solomon parity packets. The data packets are
+  dealt into interleaved blocks of at most BLOCK_DATA (data packet i is in block i % blocks), and each block gets
+  `parity_rows()` parity packets. Any k of a block's k data and m parity packets rebuild it, so a block survives
+  any m losses, and a burst of consecutive losses is spread over the blocks.
+
+The code: systematic Reed-Solomon over GF(256) (polynomial 0x11d) with a Cauchy matrix. Parity row r of a block is
+the sum over its data packets j of COEF[r][j] * data[j], byte by byte, with the last data packet padded with zeros.
+COEF is the Cauchy matrix 1 / (r ^ (MAX_PARITY_ROWS + j)), scaled so that its first row and first column are all
+ones: every square piece of it is still invertible, which is what lets any k packets rebuild a block, and row 0 is
+the plain XOR of the block. datagram.js builds the same matrix.
 
 Datagram layout (little-endian), every packet:
     u8  kind         2 = frame data, 3 = parity
     u8  flags        bit 0 = key frame
     u32 frame id
-    u16 index        data: 0..data_count-1; parity: group number
+    u16 index        data: 0..data_count-1; parity: row * blocks + block, 0..blocks * parity rows - 1
     u16 data count   data packets in this frame
-    u16 groups       parity packets in this frame (one per group)
+    u16 blocks       Reed-Solomon blocks in this frame; data packet i is in block i % blocks, as its i // blocks-th
     u32 frame length bytes in the whole frame
     f64 timestamp    microseconds, as on the WebSocket
-    ... payload      up to PAYLOAD bytes (data), or the XOR of its group's payloads padded to PAYLOAD (parity)
+    u8  parity rows  parity packets per block
+    ... payload      up to PAYLOAD bytes (data), or PAYLOAD bytes of parity
 Datagrams from the page: u8 kind 4 = acknowledgement (u32 frame id), 5 = frame given up (u32 frame id),
 8 = done with every frame up to this one (u32 frame id; repeated every 100 ms, in case an acknowledgement was lost),
 6 = input (UTF-8 JSON after the kind byte; input_datagrams.py has the format).
@@ -83,9 +91,14 @@ class SteadyWindow(QuicCongestionControl):
 
 register_congestion_control("heliostat-steady", SteadyWindow)
 
-HEADER = struct.Struct("<BBIHHHId")
+HEADER = struct.Struct("<BBIHHHIdB")
 PAYLOAD = 1000          # bytes of frame per datagram; with headers this stays under Chrome's datagram size limit
-GROUP_SIZE = 5          # data packets per parity packet (20% overhead)
+# Data packets per Reed-Solomon block, at most. Encoding costs about one pass over the frame per parity row, and the
+# rows a block needs grow with its size, so larger blocks would cost more time on the event loop for little gain.
+BLOCK_DATA = 24
+# What the page accepts, and the size of the coefficient matrix (MAX_PARITY_ROWS + MAX_BLOCK_DATA <= 256).
+MAX_BLOCK_DATA = 64
+MAX_PARITY_ROWS = 32
 # The largest datagram handed to QUIC. aioquic puts at most 1200 bytes in a UDP packet and never splits a datagram
 # or gives one up: one that cannot fit stays at the head of its queue, and nothing behind it is ever sent. 1150 fits
 # whatever the connection id length (1200 less 23 of packet header, 16 of encryption tag, 3 of frame header and up
@@ -96,24 +109,110 @@ INPUT_ACK = struct.Struct("<BIII")
 TOKEN_SECONDS = 30
 
 
-def packetize(frame_id, frame, key, timestamp_us, group_size=GROUP_SIZE):
-    """Split one encoded frame into data datagrams plus interleaved XOR parity datagrams."""
+def _galois():
+    """Powers and logarithms of 2 in GF(256) with the polynomial 0x11d. EXP is doubled so EXP[LOG[a] + LOG[b]]
+    needs no modulo."""
+    exp, log = [0] * 510, [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = exp[i + 255] = x
+        log[x] = i
+        x <<= 1
+        if x & 0x100:
+            x ^= 0x11D
+    return exp, log
+
+
+EXP, LOG = _galois()
+
+
+def gf_mul(a, b):
+    return EXP[LOG[a] + LOG[b]] if a and b else 0
+
+
+def gf_inv(a):
+    return EXP[255 - LOG[a]]
+
+
+def _coefficients():
+    cauchy = [[gf_inv(r ^ (MAX_PARITY_ROWS + j)) for j in range(MAX_BLOCK_DATA)] for r in range(MAX_PARITY_ROWS)]
+    columns = [gf_inv(c) for c in cauchy[0]]
+    scaled = [[gf_mul(c, columns[j]) for j, c in enumerate(row)] for row in cauchy]   # row 0 all ones
+    return [[gf_mul(c, gf_inv(row[0])) for c in row] for row in scaled]                # column 0 all ones
+
+
+COEF = _coefficients()
+# MUL[c] is the table for bytes.translate that multiplies every byte by c: the multiply runs in C, not byte by byte.
+MUL = [bytes(256)] + [bytes([0] + [EXP[LOG[c] + LOG[x]] for x in range(1, 256)]) for c in range(1, 256)]
+
+
+def parity_rows(block_data, key):
+    """Parity packets per block for blocks of up to block_data data packets.
+
+    A fifth of the block plus one, so a block of 24 has 6 (25%) and one of 17 has 5 (29%); a key frame gets one
+    more, since losing it costs another key frame and they are rare enough that the bytes do not matter. At 3% random
+    loss under 0.05% of frames of 17 to 500 kB cannot be rebuilt (key frames of 130 to 230 kB: under 0.003%),
+    against 3.7% to 71% with one XOR parity per five packets. Without the plus one it would be up to 0.4%."""
+    return -(-block_data // 5) + (2 if key else 1)
+
+
+def packetize(frame_id, frame, key, timestamp_us, block_data=BLOCK_DATA, rows=None):
+    """Split one encoded frame into data datagrams plus Reed-Solomon parity datagrams (rows: parity per block,
+    parity_rows() by default)."""
+    return [p for part in frame_packets(frame_id, frame, key, timestamp_us, block_data, rows) for p in part]
+
+
+def frame_packets(frame_id, frame, key, timestamp_us, block_data=BLOCK_DATA, rows=None):
+    """As packetize(), in two lists: the data packets, then the parity packets. Working out the parity takes about
+    1.7 ms for a 230 kB key frame, and the data can be on its way meanwhile."""
     data_count = max(1, -(-len(frame) // PAYLOAD))
-    groups = max(1, -(-data_count // group_size))
+    blocks = -(-data_count // block_data)
+    k = -(-data_count // blocks)                # data packets in the largest block
+    if rows is None:
+        rows = parity_rows(k, key)
+    if not (k <= MAX_BLOCK_DATA and 1 <= rows <= MAX_PARITY_ROWS and blocks * rows <= 0xFFFF):
+        raise ValueError(f"{data_count} data packets in {blocks} blocks with {rows} parity rows do not fit the layout")
     flags = 1 if key else 0
-    chunks = [frame[i * PAYLOAD:(i + 1) * PAYLOAD] for i in range(data_count)]
+
+    def header(kind, index):
+        return HEADER.pack(kind, flags, frame_id, index, data_count, blocks, len(frame), timestamp_us, rows)
+    yield [header(KIND_DATA, i) + frame[i * PAYLOAD:(i + 1) * PAYLOAD] for i in range(data_count)]
+    # This runs on the event loop thread, so the arithmetic is on whole slices, never byte by byte. Packets j * blocks
+    # to j * blocks + blocks - 1, the j-th of every block, are one contiguous slice of the frame, and they all take
+    # the same coefficient in a given row. So each row costs one bytes.translate (the multiply) and one
+    # int.from_bytes per slice, and the sum is an integer XOR. The frame is padded with zeros to whole slices: a
+    # block with one packet fewer than the largest, and the short last packet, count as zeros, as the page takes them.
+    width = blocks * PAYLOAD
+    padded = frame.ljust(k * width, b"\0")
+    sums = [0] * rows
+    for j in range(k):
+        piece = padded[j * width:(j + 1) * width]
+        plain = int.from_bytes(piece, "big")
+        for r in range(rows):
+            c = COEF[r][j]
+            sums[r] ^= plain if c == 1 else int.from_bytes(piece.translate(MUL[c]), "big")
     packets = []
-    for i, chunk in enumerate(chunks):
-        packets.append(HEADER.pack(KIND_DATA, flags, frame_id, i, data_count, groups, len(frame), timestamp_us) + chunk)
-    for g in range(groups):
-        # XOR as whole numbers: this runs on the event loop thread, and a byte-by-byte loop took 0.9 ms for a 17 kB
-        # frame and 28 ms for a 500 kB key frame (0.03 ms and 1 ms this way).
-        parity = 0
-        for chunk in chunks[g::groups]:
-            parity ^= int.from_bytes(chunk.ljust(PAYLOAD, b"\0"), "big")  # only a frame's last chunk is short
-        packets.append(HEADER.pack(KIND_PARITY, flags, frame_id, g, data_count, groups, len(frame), timestamp_us)
-                       + parity.to_bytes(PAYLOAD, "big"))
-    return packets
+    for r, total in enumerate(sums):
+        parity = total.to_bytes(width, "big")
+        for b in range(blocks):
+            packets.append(header(KIND_PARITY, r * blocks + b) + parity[b * PAYLOAD:(b + 1) * PAYLOAD])
+    yield packets
+
+
+def _invert(matrix):
+    """Inverse of a square matrix over GF(256), by Gauss-Jordan elimination."""
+    n = len(matrix)
+    rows = [list(row) + [int(i == j) for j in range(n)] for i, row in enumerate(matrix)]
+    for col in range(n):
+        pivot = next(r for r in range(col, n) if rows[r][col])  # always there: COEF's square pieces are invertible
+        rows[col], rows[pivot] = rows[pivot], rows[col]
+        scale = gf_inv(rows[col][col])
+        rows[col] = [gf_mul(v, scale) for v in rows[col]]
+        for r in range(n):
+            factor = rows[r][col]
+            if r != col and factor:
+                rows[r] = [v ^ gf_mul(factor, w) for v, w in zip(rows[r], rows[col])]
+    return [row[n:] for row in rows]
 
 
 def reassemble(packets):
@@ -121,26 +220,38 @@ def reassemble(packets):
     Returns the frame bytes, or None if too much was lost."""
     data, parity, meta = {}, {}, None
     for p in packets:
-        kind, flags, frame_id, index, data_count, groups, length, ts = HEADER.unpack_from(p)
-        meta = (data_count, groups, length)
+        kind, flags, frame_id, index, data_count, blocks, length, ts, rows = HEADER.unpack_from(p)
+        if meta is None:
+            meta = (data_count, blocks, length, rows)
         (data if kind == KIND_DATA else parity)[index] = p[HEADER.size:]
     if meta is None:
         return None
-    data_count, groups, length = meta
-    for g in range(groups):
-        members = list(range(g, data_count, groups))
-        missing = [i for i in members if i not in data]
+    data_count, blocks, length, rows = meta
+    for b in range(blocks):
+        members = range(b, data_count, blocks)          # members[j] is the block's j-th data packet
+        missing = [j for j, i in enumerate(members) if i not in data]
         if not missing:
             continue
-        if len(missing) > 1 or g not in parity:
+        have = [r for r in range(rows) if r * blocks + b in parity][:len(missing)]
+        if len(have) < len(missing):
             return None
-        rebuilt = bytearray(parity[g])
-        for i in members:
-            if i in data:
-                for j, b in enumerate(data[i]):
-                    rebuilt[j] ^= b
-        size = PAYLOAD if missing[0] < data_count - 1 else length - (data_count - 1) * PAYLOAD
-        data[missing[0]] = bytes(rebuilt[:size])
+        # Each parity row less the packets that arrived leaves a sum of the missing ones; solve for them.
+        sums = []
+        for r in have:
+            total = int.from_bytes(parity[r * blocks + b], "big")
+            for j, i in enumerate(members):
+                if i in data:
+                    chunk = data[i].ljust(PAYLOAD, b"\0")
+                    total ^= int.from_bytes(chunk.translate(MUL[COEF[r][j]]), "big")
+            sums.append(total.to_bytes(PAYLOAD, "big"))
+        inverse = _invert([[COEF[r][j] for j in missing] for r in have])
+        for y, j in enumerate(missing):
+            total = 0
+            for x, s in enumerate(sums):
+                total ^= int.from_bytes(s.translate(MUL[inverse[y][x]]), "big")
+            rebuilt = total.to_bytes(PAYLOAD, "big")
+            i = members[j]
+            data[i] = rebuilt[:length - (data_count - 1) * PAYLOAD] if i == data_count - 1 else rebuilt
     return b"".join(data[i] for i in range(data_count))
 
 
@@ -175,10 +286,11 @@ class DatagramSession:
             return
         try:
             self.last_frame = frame_id
-            for packet in packetize(frame_id, frame, key, timestamp_us):
-                self.protocol.h3.send_datagram(self.stream_id, packet)
-                self.sent_packets += 1
-            self.protocol.transmit()
+            for part in frame_packets(frame_id, frame, key, timestamp_us):   # data, then parity
+                for packet in part:
+                    self.protocol.h3.send_datagram(self.stream_id, packet)
+                    self.sent_packets += 1
+                self.protocol.transmit()
         except Exception as error:  # connection gone between the check and the send
             print(f"datagrams: send failed: {error}", flush=True)
             self.end()

@@ -1,8 +1,10 @@
 // Heliostat: receive video as WebTransport datagrams, rebuild lost packets, hand frames on in order.
 //
-// The host splits each frame into datagrams plus XOR parity packets (datagram_transport.py has the layout). Here:
-// - Each datagram is filed under its frame. A frame is complete when all its data packets are in, or when each
-//   group is missing at most one packet and that group's parity packet arrived (the missing one is rebuilt).
+// The host splits each frame into datagrams plus Reed-Solomon parity packets, in interleaved blocks
+// (datagram_transport.py has the layout and the code). Here:
+// - Each datagram is filed under its frame. A frame is complete when every block has as many packets in, data and
+//   parity together, as it has data packets: any of them rebuild the block, and the missing data is worked out
+//   only then.
 // - Frames are handed on in order. A frame still incomplete when a later one is complete and 60 ms have passed, or
 //   200 ms after its first packet (a later frame's first packet, if none of its own came), is given up: the host is
 //   told, and the page waits for the next key frame.
@@ -10,8 +12,9 @@
 // Input goes the other way as datagrams too (sendInput): see input_datagrams.py for the format. Each one carries the
 // pointer's latest state and every key, button and wheel event not yet acknowledged, and is sent again every
 // RESEND_MS until the host has applied everything, so a lost datagram is covered by the next.
-const HEADER = 24;
+const HEADER = 25;
 const PAYLOAD = 1000;
+const MAX_BLOCK_DATA = 64, MAX_PARITY_ROWS = 32;   // as datagram_transport.py
 const KIND_DATA = 2, KIND_PARITY = 3, KIND_ACK = 4, KIND_LOST = 5, KIND_INPUT = 6, KIND_INPUT_ACK = 7, KIND_DONE = 8;
 const KIND_AUDIO = 9;   // layout in audio_stream.py: this packet plus a copy of the one two before it
 // Acknowledgements are datagrams too and can be lost; this often, tell the host every frame up to the last one
@@ -22,6 +25,67 @@ const INPUT_BYTES = 1000;   // keep each input datagram under Chrome's datagram 
 // Jitter delivers frames out of order; wait this long after a later frame completes before giving one up.
 const REORDER_MS = 60;
 const GIVE_UP_MS = 200;
+
+// GF(256) with the polynomial 0x11d: MUL[a << 8 | b] is a times b. COEF[r * MAX_BLOCK_DATA + j] is the coefficient
+// of a block's j-th data packet in its parity row r, built exactly as datagram_transport.py builds it.
+const MUL = new Uint8Array(65536);
+const COEF = new Uint8Array(MAX_PARITY_ROWS * MAX_BLOCK_DATA);
+{
+  const exp = new Uint8Array(510), log = new Uint8Array(256);
+  for (let i = 0, x = 1; i < 255; i++) {
+    exp[i] = exp[i + 255] = x;
+    log[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11d;
+  }
+  const mul = (a, b) => (a && b ? exp[log[a] + log[b]] : 0);
+  const inv = (a) => exp[255 - log[a]];
+  for (let a = 1; a < 256; a++) for (let b = 1; b < 256; b++) MUL[a << 8 | b] = mul(a, b);
+  const cauchy = (r, j) => inv(r ^ (MAX_PARITY_ROWS + j));
+  for (let r = 0; r < MAX_PARITY_ROWS; r++) {
+    // Scaled so row 0 is all ones (each column by 1 / its row-0 entry), then column 0 (each row by its new first).
+    const first = mul(cauchy(r, 0), inv(cauchy(0, 0)));
+    for (let j = 0; j < MAX_BLOCK_DATA; j++) {
+      COEF[r * MAX_BLOCK_DATA + j] = mul(mul(cauchy(r, j), inv(cauchy(0, j))), inv(first));
+    }
+  }
+}
+
+// out ^= c * d, byte by byte (d may be shorter than out: the rest counts as zeros).
+function mulAdd(out, d, c) {
+  if (c === 1) { for (let i = 0; i < d.length; i++) out[i] ^= d[i]; return; }
+  if (c === 0) return;
+  const row = c << 8;
+  for (let i = 0; i < d.length; i++) out[i] ^= MUL[row | d[i]];
+}
+
+// The inverse of an n x n matrix over GF(256) (rows of a flat array), by Gauss-Jordan elimination.
+function invert(m, n) {
+  // Rows of the matrix and of the identity side by side, 2n wide.
+  const w = 2 * n, a = new Uint8Array(n * w);
+  for (let i = 0; i < n; i++) { a.set(m.subarray(i * n, i * n + n), i * w); a[i * w + n + i] = 1; }
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    while (pivot < n && !a[pivot * w + col]) pivot++;
+    if (pivot === n) return null;   // cannot happen: every square piece of COEF is invertible
+    if (pivot !== col) {
+      const row = a.slice(pivot * w, pivot * w + w);
+      a.copyWithin(pivot * w, col * w, col * w + w);
+      a.set(row, col * w);
+    }
+    let scale = 1;
+    while (MUL[a[col * w + col] << 8 | scale] !== 1) scale++;   // 1 / pivot
+    for (let k = 0; k < w; k++) a[col * w + k] = MUL[scale << 8 | a[col * w + k]];
+    for (let r = 0; r < n; r++) {
+      const f = a[r * w + col];
+      if (r === col || !f) continue;
+      for (let k = 0; k < w; k++) a[r * w + k] ^= MUL[f << 8 | a[col * w + k]];
+    }
+  }
+  const out = new Uint8Array(n * n);
+  for (let i = 0; i < n; i++) out.set(a.subarray(i * w + n, i * w + w), i * n);
+  return out;
+}
 
 // certHashes: hex SHA-256 of the host's certificates, given by the host over the signed-in WebSocket when its QUIC
 // certificate is self-signed (Chrome does not accept those for WebTransport otherwise). Leave it out for a
@@ -92,36 +156,46 @@ export async function openDatagrams({ url, certHashes, onFrame, onLost, onAudio 
   }, RESEND_MS / 2);
 
   function rebuild(f) {
-    // All data present, or rebuild one missing packet per group from its parity.
-    for (let g = 0; g < f.groups; g++) {
-      let missing = -1, count = 0;
-      for (let i = g; i < f.dataCount; i += f.groups) if (!f.data[i]) { missing = i; count++; }
-      if (count === 0) continue;
-      if (count > 1 || !f.parity[g]) return null;
-      const out = new Uint8Array(f.parity[g]);
-      for (let i = g; i < f.dataCount; i += f.groups) {
-        if (i === missing) continue;
-        const d = f.data[i];
-        for (let j = 0; j < d.length; j++) out[j] ^= d[j];
+    // Block b holds data packets b, b + blocks, b + 2 * blocks... (its j-th is b + j * blocks) and parity packets
+    // b + r * blocks. Each parity row less the data that arrived leaves a sum of the missing data packets; as many
+    // rows as packets are missing make a system that COEF's invertible pieces solve.
+    const { dataCount: n, blocks } = f;
+    for (let b = 0; b < blocks; b++) {
+      const missing = [];
+      for (let i = b, j = 0; i < n; i += blocks, j++) if (!f.data[i]) missing.push(j);
+      const e = missing.length;
+      if (e === 0) continue;
+      const rows = [];
+      for (let r = 0; r < f.rows && rows.length < e; r++) if (f.parity[r * blocks + b]) rows.push(r);
+      if (rows.length < e) return null;   // cannot happen: the frame is only rebuilt once every block has enough
+      const sums = rows.map((r) => {
+        const s = Uint8Array.from(f.parity[r * blocks + b]);
+        for (let i = b, j = 0; i < n; i += blocks, j++) {
+          if (f.data[i]) mulAdd(s, f.data[i], COEF[r * MAX_BLOCK_DATA + j]);
+        }
+        return s;
+      });
+      const m = new Uint8Array(e * e);
+      for (let x = 0; x < e; x++) {
+        for (let y = 0; y < e; y++) m[x * e + y] = COEF[rows[x] * MAX_BLOCK_DATA + missing[y]];
       }
-      const size = missing < f.dataCount - 1 ? PAYLOAD : f.length - (f.dataCount - 1) * PAYLOAD;
-      f.data[missing] = out.subarray(0, size);
-      stats.recovered++;
+      const inverse = invert(m, e);
+      if (!inverse) return null;
+      for (let y = 0; y < e; y++) {
+        const out = new Uint8Array(PAYLOAD);
+        for (let x = 0; x < e; x++) mulAdd(out, sums[x], inverse[y * e + x]);
+        const i = b + missing[y] * blocks;
+        f.data[i] = i < n - 1 ? out : out.subarray(0, f.length - (n - 1) * PAYLOAD);
+        stats.recovered++;
+      }
     }
     const bytes = new Uint8Array(f.length);
-    for (let i = 0; i < f.dataCount; i++) bytes.set(f.data[i], i * PAYLOAD);
+    for (let i = 0; i < n; i++) bytes.set(f.data[i], i * PAYLOAD);
     return bytes;
   }
 
-  function ready(f) {
-    if (f.have === f.dataCount) return true;
-    for (let g = 0; g < f.groups; g++) {
-      let count = 0;
-      for (let i = g; i < f.dataCount; i += f.groups) if (!f.data[i]) count++;
-      if (count > 1 || (count === 1 && !f.parity[g])) return false;
-    }
-    return true;
-  }
+  // Data packets in block b: those at b, b + blocks, ... below dataCount.
+  const blockSize = (f, b) => Math.floor((f.dataCount - 1 - b) / f.blocks) + 1;
 
   function flush() {
     const now = performance.now();
@@ -199,25 +273,36 @@ export async function openDatagrams({ url, certHashes, onFrame, onLost, onAudio 
         if (kind !== KIND_DATA && kind !== KIND_PARITY) continue;
         if (value.byteLength < HEADER) { stats.bad++; continue; }
         const id = v.getUint32(2, true), index = v.getUint16(6, true);
-        const dataCount = v.getUint16(8, true), groups = v.getUint16(10, true), length = v.getUint32(12, true);
+        const dataCount = v.getUint16(8, true), blocks = v.getUint16(10, true), length = v.getUint32(12, true);
+        const rows = v.getUint8(24);
         const payload = value.subarray(HEADER);
         // The last data packet holds what is left over; every other data packet, and every parity packet, is full.
         const lastSize = length - (dataCount - 1) * PAYLOAD;
         const size = kind === KIND_DATA && index === dataCount - 1 ? lastSize : PAYLOAD;
-        if (dataCount < 1 || groups < 1 || groups > dataCount || lastSize > PAYLOAD
-            || lastSize < (dataCount > 1 ? 1 : 0) || index >= (kind === KIND_DATA ? dataCount : groups)
-            || payload.length !== size) { stats.bad++; continue; }
+        if (dataCount < 1 || blocks < 1 || blocks > dataCount || Math.ceil(dataCount / blocks) > MAX_BLOCK_DATA
+            || rows < 1 || rows > MAX_PARITY_ROWS || lastSize > PAYLOAD || lastSize < (dataCount > 1 ? 1 : 0)
+            || index >= (kind === KIND_DATA ? dataCount : blocks * rows) || payload.length !== size) {
+          stats.bad++;
+          continue;
+        }
         if (next === null) next = id;
         if (id < next || complete.has(id)) { stats.late++; continue; }
         let f = frames.get(id);
         if (!f) {
-          f = { key: (v.getUint8(1) & 1) === 1, dataCount, groups, length, timestamp: v.getFloat64(16, true),
-            data: [], parity: [], have: 0, firstAt: performance.now() };
+          // got[b]: packets in for block b, data and parity; short: blocks with fewer in than their data packets.
+          f = { key: (v.getUint8(1) & 1) === 1, dataCount, blocks, rows, length, timestamp: v.getFloat64(16, true),
+            data: [], parity: [], got: new Uint16Array(blocks), short: blocks, firstAt: performance.now() };
           frames.set(id, f);
-        } else if (f.dataCount !== dataCount || f.groups !== groups || f.length !== length) { stats.bad++; continue; }
-        if (kind === KIND_DATA) { if (!f.data[index]) { f.data[index] = payload; f.have++; } }
-        else f.parity[index] = payload;
-        if (ready(f)) {
+        } else if (f.dataCount !== dataCount || f.blocks !== blocks || f.length !== length || f.rows !== rows) {
+          stats.bad++;
+          continue;
+        }
+        const list = kind === KIND_DATA ? f.data : f.parity;
+        if (list[index]) continue;   // a duplicate
+        list[index] = payload;
+        const b = index % blocks;
+        if (++f.got[b] === blockSize(f, b)) f.short--;
+        if (f.short === 0) {
           const bytes = rebuild(f);
           frames.delete(id);
           if (bytes) {

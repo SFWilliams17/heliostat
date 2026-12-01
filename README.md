@@ -12,9 +12,9 @@ installs nothing: it is a web page behind HTTPS and a password, decoding with We
   (`mutter_capture.py`). A frame is sent only when the screen changes, up to the display's refresh rate.
 - **Encode:** low-delay settings throughout: no B-frames, no look-ahead, constant bitrate, a key frame only when the
   page asks for one. `rate_trim.py` corrects VA encoders' real output to the bitrate asked for.
-- **Transport:** WebTransport datagrams with forward error correction (`datagram_transport.py`, `datagram.js`), so a
-  lost packet is usually rebuilt, and a frame that cannot be costs a key frame instead of stalling the stream. A
-  WebSocket is the fallback.
+- **Transport:** WebTransport datagrams with Reed-Solomon forward error correction in interleaved blocks
+  (`datagram_transport.py`, `datagram.js`): a block survives as many lost packets as it has parity (25 to 30% extra),
+  and a frame that cannot be rebuilt costs a key frame instead of stalling the stream. A WebSocket is the fallback.
 - **Flow control:** the page acknowledges every frame; the host watches for a queue building and lowers the
   bitrate before delay grows (`flow_control.py`). With a VA encoder it does this by leaving frames out before the
   encoder rather than restarting it (`frame_gate.py`).

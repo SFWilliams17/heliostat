@@ -80,13 +80,23 @@ def vectors():
     for size in (0, 1, dt.PAYLOAD - 1, dt.PAYLOAD, dt.PAYLOAD + 1, 5 * dt.PAYLOAD, 5 * dt.PAYLOAD + 1, 23456, 65000):
         add(size)
     add(1, drop=[0])                        # the only data packet lost
+    add(1, drop=[0, 1])                     # and the first parity packet: rebuilt from the second
     add(dt.PAYLOAD * 3 + 17, drop=[3])      # the last, short packet lost
-    add(dt.PAYLOAD * 3 + 17, drop=[0])      # a full packet lost while the short one is in its group
+    add(dt.PAYLOAD * 3 + 17, drop=[0, 3])   # a full packet and the short one, from the two parity packets
     add(dt.PAYLOAD * 10, drop=[9])          # the last packet lost when it is a full one
-    add(23456, drop=[10, 11, 12, 13, 14])   # a burst: one in each of the five groups
-    add(23456, drop=[24, 25, 26, 27, 28])   # every parity packet lost
-    add(30000, drop=[0, 6], whole=False)    # two in one group: cannot be rebuilt
-    add(30000, drop=[0, 30], whole=False)   # one data packet and its group's parity
+    # 24 data packets, one block, 6 parity rows (packets 24 to 29)
+    add(23456, drop=[10, 11, 12, 13, 14, 15])           # a burst of six
+    add(23456, drop=[0, 5, 23, 24, 27, 29])             # data and parity, six in all
+    add(23456, drop=list(range(24, 30)))                # every parity packet lost
+    add(23456, drop=[1, 2, 3, 4, 5, 6, 7], whole=False)  # seven: one too many
+    # 30 data packets in 2 blocks of 15, 4 parity rows: block 0 is data 0, 2, ..., 28 and parity 30, 32, 34, 36
+    add(30000, drop=[0, 2, 4, 6, 1, 3, 5, 7])           # four in each block
+    add(30000, drop=[0, 2, 4, 6, 8], whole=False)       # five in block 0
+    add(30000, drop=[0, 30, 32, 34, 36], whole=False)   # one data packet of block 0 and all its parity
+    add(30000, drop=[0, 31, 33, 35, 37])                # one of block 0, all of block 1's parity
+    # 230 data packets in 10 blocks of 23, 7 parity rows (a key frame the size of a real one)
+    add(230000, key=True, drop=list(range(100, 170)))   # a burst of 70: seven from each block
+    add(230000, key=True, drop=list(range(100, 171)), whole=False)
     add(7777, key=True)
     return frames
 
