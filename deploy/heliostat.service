@@ -7,6 +7,18 @@ Environment=WAYLAND_DISPLAY=wayland-1
 WorkingDirectory=%h/heliostat/src
 ExecStart=/usr/bin/python3 %h/heliostat/src/sender_ws.py --port 8082 --bind 127.0.0.1 --encoder va --codec hevc --bitrate 16000 --wayland-display wayland-1 --cert %h/.config/heliostat/tls/tailnet.crt --key %h/.config/heliostat/tls/tailnet.key
 Restart=on-failure
+# A start at boot can come before the certificate or the compositor is there. Without a pause, five failures in a
+# second stop the unit for good; with it the sender keeps trying and comes up when they do.
+RestartSec=5
+# The sender needs the desktop's sockets, the GPU, the network and its own files. None of these take any of that
+# away: no gaining privileges through setuid programs, private files by default, and no system calls it has no use for.
+NoNewPrivileges=yes
+UMask=0077
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=default.target

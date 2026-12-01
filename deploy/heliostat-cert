@@ -1,11 +1,35 @@
 #!/bin/sh
 # Fetch or renew this machine's Tailscale certificate; restart Heliostat if it changed.
-set -e
+set -eu
+umask 077
+: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
+export XDG_RUNTIME_DIR
 dir="$HOME/.config/heliostat/tls"
-host=$(tailscale status --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+host=$(tailscale status --json | python3 -c 'import json, sys; print((json.load(sys.stdin).get("Self") or {}).get("DNSName", "").rstrip("."))') || host=""
+if [ -z "$host" ]; then
+    echo "heliostat-cert: Tailscale gave no name for this machine (is it running and signed in?)" >&2
+    exit 1
+fi
 mkdir -p "$dir"
-before=$(sha256sum "$dir/tailnet.crt" 2>/dev/null || true)
-tailscale cert --cert-file "$dir/tailnet.crt" --key-file "$dir/tailnet.key" "$host"
-chmod 600 "$dir/tailnet.key"
-after=$(sha256sum "$dir/tailnet.crt")
-if [ "$before" != "$after" ] && systemctl --user is-active --quiet heliostat; then systemctl --user restart heliostat; fi
+
+# Fetch into a scratch directory and check that certificate and key belong together before they replace the pair
+# in use. Written straight over it, a fetch that stops halfway leaves a pair the sender cannot start with.
+rm -rf "$dir"/new.*
+new=$(mktemp -d "$dir/new.XXXXXX")
+trap 'rm -rf "$new"' EXIT
+tailscale cert --cert-file "$new/tailnet.crt" --key-file "$new/tailnet.key" "$host"
+python3 -c 'import ssl, sys; ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(sys.argv[1], sys.argv[2])' \
+    "$new/tailnet.crt" "$new/tailnet.key"
+
+# restart-pending is there from before the new pair goes in until the sender has been restarted, so a run that is
+# cut short in between is finished by the next one. Without it the next run sees nothing new and the sender keeps
+# the old certificate until it expires.
+if ! cmp -s "$new/tailnet.crt" "$dir/tailnet.crt" || ! cmp -s "$new/tailnet.key" "$dir/tailnet.key"; then
+    : > "$dir/restart-pending"
+    mv -f "$new/tailnet.key" "$dir/tailnet.key"
+    mv -f "$new/tailnet.crt" "$dir/tailnet.crt"
+fi
+if [ -e "$dir/restart-pending" ]; then
+    systemctl --user try-restart heliostat
+    rm -f "$dir/restart-pending"
+fi

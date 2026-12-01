@@ -2,4 +2,7 @@
 Description=Renew Heliostat's tailnet certificate
 [Service]
 Type=oneshot
+# A oneshot has no start timeout by default: a fetch that hangs would stay "starting" and the timer would never run
+# it again.
+TimeoutStartSec=5min
 ExecStart=%h/.local/bin/heliostat-cert
