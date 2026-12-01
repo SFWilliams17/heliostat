@@ -7,7 +7,7 @@ import unittest
 
 from datagram_transport import (BLOCK_DATA, COEF, HEADER, KIND_DATA, KIND_PARITY, MAX_BLOCK_DATA, MAX_DATAGRAM,
                                 MAX_PARITY_ROWS, PAYLOAD, _invert, frame_packets, gf_mul, packetize, parity_rows,
-                                reassemble)
+                                reassemble, split)
 
 
 def frame(size, seed=1):
@@ -53,8 +53,28 @@ class FecTest(unittest.TestCase):
     def test_small_frame(self):
         f = frame(40)
         packets = packetize(1, f, False, 0.0)
-        self.assertEqual(len(packets), 3)  # one data, two parity
-        self.assertEqual(reassemble(packets[2:]), f)  # the data and a parity packet lost, rebuilt from the other
+        self.assertEqual([len(p) - HEADER.size for p in packets], [20] * 4)  # two halves, two parity of a half each
+        self.assertEqual(reassemble(packets[2:]), f)  # both data packets lost, rebuilt from the parity
+        self.assertEqual(reassemble(packets[1:3]), f)
+
+    def test_split(self):
+        # (frame bytes, data packets, bytes in each but the last, bytes in the last)
+        for length, want in ((0, (1, 0, 0)), (1, (1, 1, 1)), (2, (2, 1, 1)), (3, (2, 2, 1)), (999, (2, 500, 499)),
+                             (1000, (2, 500, 500)), (1001, (2, 501, 500)), (2000, (2, 1000, 1000)),
+                             (2001, (3, 667, 667)), (5000, (5, 1000, 1000)), (24001, (25, 961, 937))):
+            self.assertEqual(split(length), want, length)
+        # Every length the u16 packet count allows: at most PAYLOAD a packet, as few packets as that allows (two
+        # from 2 bytes up), and a last packet of 1 to size bytes. Checked for every length up to 1 MB, and around
+        # each multiple of PAYLOAD beyond.
+        lengths = itertools.chain(range(1_000_001), *(range(n * PAYLOAD - 3, n * PAYLOAD + 4)
+                                                      for n in range(1000, 0xFFFF + 1)))
+        for length in lengths:
+            count, size, last = split(length)
+            if length > 0xFFFF * PAYLOAD:
+                continue
+            self.assertEqual(count, max(-(-length // PAYLOAD), min(length, 2), 1), length)
+            self.assertTrue(size <= PAYLOAD and (count - 1) * size + last == length, length)
+            self.assertTrue((1 if length else 0) <= last <= size, length)
 
     def test_field(self):
         for a in range(256):
@@ -98,7 +118,7 @@ class FecTest(unittest.TestCase):
             self.assertEqual(len(parity), blocks * rows)
             for r in range(rows):
                 for b in range(blocks):
-                    want = bytearray(PAYLOAD)
+                    want = bytearray(max(len(chunk) for chunk in data[b::blocks]))   # the longest in the block
                     for j, chunk in enumerate(data[b::blocks]):
                         for x, byte in enumerate(chunk):
                             want[x] ^= gf_mul_slow(COEF[r][j], byte)
@@ -112,7 +132,8 @@ class FecTest(unittest.TestCase):
     def test_sizes_at_the_edges(self):
         # (frame bytes, data packets, blocks, parity rows)
         for size, data_count, blocks, rows in (
-                (0, 1, 1, 2), (1, 1, 1, 2), (PAYLOAD, 1, 1, 2), (PAYLOAD + 1, 2, 1, 2), (5 * PAYLOAD, 5, 1, 2),
+                (0, 1, 1, 2), (1, 1, 1, 2), (2, 2, 1, 2), (PAYLOAD, 2, 1, 2), (PAYLOAD + 1, 2, 1, 2),
+                (2 * PAYLOAD + 1, 3, 1, 2), (5 * PAYLOAD, 5, 1, 2),
                 (5 * PAYLOAD + 1, 6, 1, 3), (24 * PAYLOAD, 24, 1, 6), (24 * PAYLOAD + 1, 25, 2, 4),
                 (48 * PAYLOAD + 1, 49, 3, 5), (100 * PAYLOAD, 100, 5, 5), (230 * PAYLOAD, 230, 10, 6)):
             f = frame(size)
@@ -124,16 +145,23 @@ class FecTest(unittest.TestCase):
             self.assertEqual(reassemble(packets), f)
 
     def test_packet_layout(self):
-        f = frame(PAYLOAD * 2 + 300)
+        f = frame(PAYLOAD * 2 + 300)    # cut evenly: 767, 767 and 766 bytes; parity as long as the longest
         packets = packetize(0xFFFFFFFF, f, True, 1234567.5)
-        self.assertEqual([len(p) - HEADER.size for p in packets], [PAYLOAD, PAYLOAD, 300] + [PAYLOAD] * 3)
+        self.assertEqual([len(p) - HEADER.size for p in packets], [767, 767, 766] + [767] * 3)
         for i, p in enumerate(packets[:3]):
             self.assertEqual(HEADER.unpack_from(p), (KIND_DATA, 1, 0xFFFFFFFF, i, 3, 1, len(f), 1234567.5, 3))
-            self.assertEqual(p[HEADER.size:], f[i * PAYLOAD:(i + 1) * PAYLOAD])
+            self.assertEqual(p[HEADER.size:], f[i * 767:(i + 1) * 767])
         for r, p in enumerate(packets[3:]):
             self.assertEqual(HEADER.unpack_from(p), (KIND_PARITY, 1, 0xFFFFFFFF, r, 3, 1, len(f), 1234567.5, 3))
         self.assertEqual(HEADER.size, 25)
         self.assertEqual(HEADER.unpack_from(packetize(1, f, False, 0.0)[0])[1], 0)
+
+    def test_a_block_of_only_the_last_packet_has_parity_as_short_as_it(self):
+        f = frame(PAYLOAD * 2 + 300)
+        packets = packetize(1, f, False, 0.0, block_data=1, rows=2)    # three blocks of one packet each
+        self.assertEqual(shape(packets), (3, 3, 2))
+        self.assertEqual([len(p) - HEADER.size for p in packets[3:]], [767, 767, 766] * 2)
+        self.assertEqual(reassemble(packets[3:]), f)                     # every data packet lost
 
     def test_interleaving(self):
         # Data packet i is in block i % blocks, parity packet p in block p % blocks: packets in a row are in

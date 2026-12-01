@@ -29,7 +29,12 @@ Datagram layout (little-endian), every packet:
     u32 frame length bytes in the whole frame
     f64 timestamp    microseconds, as on the WebSocket
     u8  parity rows  parity packets per block
-    ... payload      up to PAYLOAD bytes (data), or PAYLOAD bytes of parity
+    ... payload      data: size = ceil(frame length / data count) bytes (at most PAYLOAD; split() picks the count),
+                     the last packet the rest, frame length - (data count - 1) * size, which is 1 to size bytes
+                     (0 only for an empty frame).
+                     parity: as long as the longest data packet of its block, so size, except in a block whose
+                     only data packet is the last (block = data count - 1), where it is that packet's length.
+                     Shorter data packets count as padded with zeros, which is why the parity can stop there.
 Datagrams from the page: u8 kind 4 = acknowledgement (u32 frame id), 5 = frame given up (u32 frame id),
 8 = done with every frame up to this one (u32 frame id; repeated every 100 ms, in case an acknowledgement was lost),
 6 = input (UTF-8 JSON after the kind byte; input_datagrams.py has the format).
@@ -156,6 +161,26 @@ def parity_rows(block_data, key):
     return -(-block_data // 5) + (2 if key else 1)
 
 
+def split(length):
+    """How a frame of this many bytes is cut: (data packets, bytes in each but the last, bytes in the last).
+
+    As few packets of at most PAYLOAD as will hold it, all the same size but the last, which is the same or
+    shorter. Parity packets are never longer than the longest data packet of their block, so cutting evenly, rather
+    than into full packets and a short remainder, keeps them short for frames of a few packets. And a frame of 2 to
+    1000 bytes goes as two halves: its two parity packets are then halves too (twice the frame on the wire as
+    parity, not four times), and any two of its four packets still rebuild it."""
+    data_count = max(-(-length // PAYLOAD), min(length, 2), 1)
+    size = -(-length // data_count)
+    return data_count, size, length - (data_count - 1) * size
+
+
+def parity_size(data_count, size, last, block):
+    """Bytes in a parity packet of this block: as long as the block's longest data packet. That is `size`, except
+    for a block whose only data packet is the frame's last (block == data_count - 1), which is that packet's length.
+    Bytes past the longest are zeros in every data packet of the block, so they would be zeros in the parity too."""
+    return last if block == data_count - 1 else size
+
+
 def packetize(frame_id, frame, key, timestamp_us, block_data=BLOCK_DATA, rows=None):
     """Split one encoded frame into data datagrams plus Reed-Solomon parity datagrams (rows: parity per block,
     parity_rows() by default)."""
@@ -165,7 +190,7 @@ def packetize(frame_id, frame, key, timestamp_us, block_data=BLOCK_DATA, rows=No
 def frame_packets(frame_id, frame, key, timestamp_us, block_data=BLOCK_DATA, rows=None):
     """As packetize(), in two lists: the data packets, then the parity packets. Working out the parity takes about
     1.7 ms for a 230 kB key frame, and the data can be on its way meanwhile."""
-    data_count = max(1, -(-len(frame) // PAYLOAD))
+    data_count, size, last = split(len(frame))
     blocks = -(-data_count // block_data)
     k = -(-data_count // blocks)                # data packets in the largest block
     if rows is None:
@@ -176,13 +201,13 @@ def frame_packets(frame_id, frame, key, timestamp_us, block_data=BLOCK_DATA, row
 
     def header(kind, index):
         return HEADER.pack(kind, flags, frame_id, index, data_count, blocks, len(frame), timestamp_us, rows)
-    yield [header(KIND_DATA, i) + frame[i * PAYLOAD:(i + 1) * PAYLOAD] for i in range(data_count)]
+    yield [header(KIND_DATA, i) + frame[i * size:(i + 1) * size] for i in range(data_count)]
     # This runs on the event loop thread, so the arithmetic is on whole slices, never byte by byte. Packets j * blocks
     # to j * blocks + blocks - 1, the j-th of every block, are one contiguous slice of the frame, and they all take
     # the same coefficient in a given row. So each row costs one bytes.translate (the multiply) and one
     # int.from_bytes per slice, and the sum is an integer XOR. The frame is padded with zeros to whole slices: a
     # block with one packet fewer than the largest, and the short last packet, count as zeros, as the page takes them.
-    width = blocks * PAYLOAD
+    width = blocks * size
     padded = frame.ljust(k * width, b"\0")
     sums = [0] * rows
     for j in range(k):
@@ -195,7 +220,8 @@ def frame_packets(frame_id, frame, key, timestamp_us, block_data=BLOCK_DATA, row
     for r, total in enumerate(sums):
         parity = total.to_bytes(width, "big")
         for b in range(blocks):
-            packets.append(header(KIND_PARITY, r * blocks + b) + parity[b * PAYLOAD:(b + 1) * PAYLOAD])
+            packets.append(header(KIND_PARITY, r * blocks + b)
+                           + parity[b * size:b * size + parity_size(data_count, size, last, b)])
     yield packets
 
 
@@ -227,6 +253,8 @@ def reassemble(packets):
     if meta is None:
         return None
     data_count, blocks, length, rows = meta
+    size = -(-length // data_count)                     # as split() cut it
+    last = length - (data_count - 1) * size
     for b in range(blocks):
         members = range(b, data_count, blocks)          # members[j] is the block's j-th data packet
         missing = [j for j, i in enumerate(members) if i not in data]
@@ -235,23 +263,24 @@ def reassemble(packets):
         have = [r for r in range(rows) if r * blocks + b in parity][:len(missing)]
         if len(have) < len(missing):
             return None
+        width = parity_size(data_count, size, last, b)
         # Each parity row less the packets that arrived leaves a sum of the missing ones; solve for them.
         sums = []
         for r in have:
             total = int.from_bytes(parity[r * blocks + b], "big")
             for j, i in enumerate(members):
                 if i in data:
-                    chunk = data[i].ljust(PAYLOAD, b"\0")
+                    chunk = data[i].ljust(width, b"\0")
                     total ^= int.from_bytes(chunk.translate(MUL[COEF[r][j]]), "big")
-            sums.append(total.to_bytes(PAYLOAD, "big"))
+            sums.append(total.to_bytes(width, "big"))
         inverse = _invert([[COEF[r][j] for j in missing] for r in have])
         for y, j in enumerate(missing):
             total = 0
             for x, s in enumerate(sums):
                 total ^= int.from_bytes(s.translate(MUL[inverse[y][x]]), "big")
-            rebuilt = total.to_bytes(PAYLOAD, "big")
+            rebuilt = total.to_bytes(width, "big")
             i = members[j]
-            data[i] = rebuilt[:length - (data_count - 1) * PAYLOAD] if i == data_count - 1 else rebuilt
+            data[i] = rebuilt[:last] if i == data_count - 1 else rebuilt[:size]
     return b"".join(data[i] for i in range(data_count))
 
 

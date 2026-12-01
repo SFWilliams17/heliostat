@@ -104,10 +104,12 @@ const timesTable = (c) => {
 };
 
 // The host's packetizer, as datagram_transport.py's packetize() (the cross-check compares the two byte for byte):
-// data packet i in block i % blocks, parity row r of block b at index r * blocks + b.
-function packetize(id, frame, key, timestamp, rows = null) {
-  const dataCount = Math.max(1, Math.ceil(frame.length / PAYLOAD));
-  const blocks = Math.ceil(dataCount / BLOCK_DATA);
+// the frame cut evenly into as few packets of at most PAYLOAD as hold it (two for 2 to 1000 bytes), data packet i in
+// block i % blocks, parity row r of block b at index r * blocks + b and as long as the block's longest data packet.
+function packetize(id, frame, key, timestamp, rows = null, blockData = BLOCK_DATA) {
+  const dataCount = Math.max(Math.ceil(frame.length / PAYLOAD), Math.min(frame.length, 2), 1);
+  const size = Math.ceil(frame.length / dataCount);
+  const blocks = Math.ceil(dataCount / blockData);
   const k = Math.ceil(dataCount / blocks);
   if (rows === null) rows = Math.ceil(k / 5) + (key ? 2 : 1);
   const header = (kind, index) => {
@@ -119,14 +121,17 @@ function packetize(id, frame, key, timestamp, rows = null) {
   };
   const packets = [];
   for (let i = 0; i < dataCount; i++) {
-    packets.push(Buffer.concat([header(KIND_DATA, i), frame.subarray(i * PAYLOAD, (i + 1) * PAYLOAD)]));
+    packets.push(Buffer.concat([header(KIND_DATA, i), frame.subarray(i * size, (i + 1) * size)]));
   }
+  const chunk = (i) => frame.subarray(i * size, (i + 1) * size);
   for (let r = 0; r < rows; r++) {
     for (let b = 0; b < blocks; b++) {
-      const parity = Buffer.alloc(PAYLOAD);
+      let longest = 0;
+      for (let i = b; i < dataCount; i += blocks) longest = Math.max(longest, chunk(i).length);
+      const parity = Buffer.alloc(longest);
       for (let i = b, j = 0; i < dataCount; i += blocks, j++) {
-        const chunk = frame.subarray(i * PAYLOAD, (i + 1) * PAYLOAD), times = timesTable(COEF[r][j]);
-        for (let x = 0; x < chunk.length; x++) parity[x] ^= times[chunk[x]];
+        const piece = chunk(i), times = timesTable(COEF[r][j]);
+        for (let x = 0; x < piece.length; x++) parity[x] ^= times[piece[x]];
       }
       packets.push(Buffer.concat([header(KIND_PARITY, r * blocks + b), parity]));
     }
@@ -345,7 +350,9 @@ test('datagrams that do not fit the layout are left out and the session carries 
     patched(d0, 12, 4, 1500),                               // length that needs fewer
     Buffer.concat([d2, Buffer.alloc(100)]),                 // last packet longer than what is left of the frame
     d1.subarray(0, HEADER + 10),                            // a full packet cut short
-    Buffer.concat([parity, Buffer.alloc(1)]),               // parity too long
+    Buffer.concat([parity, Buffer.alloc(1)]),               // parity longer than the block's longest data packet
+    parity.subarray(0, parity.length - 1),                  // parity shorter than the data it must cover
+    patched(d0, 12, 4, 3001),                               // packets that would be over PAYLOAD (3 of 1001)
     // audio that says 50 bytes and brings 5
     Buffer.concat([Buffer.from([KIND_AUDIO]), Buffer.alloc(12), Buffer.from([50, 0]), Buffer.alloc(8 + 5)]),
   ];
@@ -408,14 +415,78 @@ test('"done up to" is repeated every 100 ms, from the first frame on', async () 
   await s.end();
 });
 
-test('frames before the first one seen are late, not waited for', async () => {
+test('a frame from before the first one handed on is not waited for, and is reported lost once', async () => {
   const s = await open();
   await s.feed(packetize(10, randomBytes(100), false, 0));
   const late = s.stats.late;
   await s.feed(packetize(9, randomBytes(100), false, 0));
   assert.deepEqual(s.got.frames.map((f) => f.id), [10]);
-  assert.equal(s.stats.late - late, 3);   // one data packet, two parity
+  assert.equal(s.stats.late - late, 4);   // two data packets, two parity
+  assert.deepEqual(s.got.lost, [9]);
+  assert.deepEqual(s.told(KIND_LOST), [9]);
   await s.end();
+});
+
+test('the session\'s first key frame overtaken by the next frame: reported lost, so a key frame is asked for', async () => {
+  // Before: the delta frame set the first id to hand on, the key frame's packets were then dropped as late, and
+  // nothing was reported, so the page had no reason to ask for another key frame.
+  const s = await open();
+  const key = randomBytes(30000), delta = randomBytes(700);
+  await s.feed(packetize(2, delta, false, 0));
+  await s.feed(packetize(1, key, true, 0));
+  assert.deepEqual(s.got.frames.map((f) => f.id), [2]);
+  assert.deepEqual(s.got.lost, [1]);
+  assert.deepEqual(s.told().filter(([kind]) => kind !== KIND_DONE), [[KIND_ACK, 2], [KIND_LOST, 1]]);
+  await s.feed(packetize(3, randomBytes(700), false, 0));
+  assert.deepEqual(s.got.lost, [1], 'reported once');
+  await s.end();
+});
+
+test('an earlier frame that starts arriving before anything is handed on comes first', async () => {
+  const s = await open();
+  const key = randomBytes(30000), delta = randomBytes(700);
+  const keyPackets = packetize(1, key, true, 0), deltaPackets = packetize(2, delta, false, 0);
+  await s.feed(deltaPackets.slice(0, 1));     // frame 2 starts, not complete
+  await s.feed(keyPackets);                   // then all of frame 1
+  await s.feed(deltaPackets.slice(1));
+  assert.deepEqual(s.got.frames.map((f) => [f.id, f.key]), [[1, true], [2, false]]);
+  assert.ok(s.got.frames[0].bytes.equals(key));
+  assert.deepEqual(s.got.lost, []);
+  await s.end();
+});
+
+test('a block whose only data packet is the last has parity as short as that packet', async () => {
+  const frame = randomBytes(2300);
+  const packets = packetize(1, frame, false, 0, 2, 1);    // three blocks of one packet, two parity rows
+  assert.deepEqual(shape(packets), { dataCount: 3, blocks: 3, rows: 2 });
+  assert.deepEqual(packets.slice(3).map((p) => p.length - HEADER), [767, 767, 766, 767, 767, 766]);
+  const s = await open();
+  await s.feed(Buffer.concat([packets[5], Buffer.alloc(1)]));   // that parity at the full size: not allowed
+  assert.equal(s.stats.bad, 1);
+  await s.feed(packets.slice(3));                                 // every data packet lost
+  assert.ok(s.got.frames[0].bytes.equals(frame));
+  assert.equal(s.stats.recovered, 3);
+  await s.end();
+});
+
+test('frames are cut evenly, and parity is as long as the longest data packet of its block', async () => {
+  // (frame bytes, data packets, each data packet but the last, the last, parity)
+  for (const [bytes, count, size, last, parity] of [[0, 1, 0, 0, 0], [1, 1, 1, 1, 1], [2, 2, 1, 1, 1],
+    [300, 2, 150, 150, 150], [999, 2, 500, 499, 500], [1000, 2, 500, 500, 500], [1001, 2, 501, 500, 501],
+    [2500, 3, 834, 832, 834], [5000, 5, 1000, 1000, 1000], [24001, 25, 961, 937, 961]]) {
+    const packets = packetize(1, randomBytes(bytes), false, 0);
+    const data = packets.filter((p) => p[0] === KIND_DATA).map((p) => p.length - HEADER);
+    const lengths = new Set(packets.filter((p) => p[0] === KIND_PARITY).map((p) => p.length - HEADER));
+    assert.deepEqual(data, [...Array(count - 1).fill(size), last], `${bytes} bytes`);
+    assert.deepEqual([...lengths], [parity], `${bytes} bytes`);
+    const s = await open();
+    const frame = randomBytes(bytes);
+    // The data packets lost, as many as there is parity for in the one block: rebuilt from parity alone.
+    const all = packetize(1, frame, false, 0);
+    await s.feed(all.filter((p, i) => p[0] === KIND_PARITY || i >= shape(all).rows));
+    assert.ok(s.got.frames[0].bytes.equals(frame), `${bytes} bytes`);
+    await s.end();
+  }
 });
 
 test('audio datagram: the packet, and the copy of the one two before it', async () => {

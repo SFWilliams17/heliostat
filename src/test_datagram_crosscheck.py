@@ -81,8 +81,12 @@ def vectors():
         add(size)
     add(1, drop=[0])                        # the only data packet lost
     add(1, drop=[0, 1])                     # and the first parity packet: rebuilt from the second
+    # 2 to 1000 bytes go as two halves with two parity packets of a half each
+    add(40, drop=[0, 1])                    # both halves lost, rebuilt from the parity
+    add(701, drop=[1, 2])                   # the shorter half and a parity packet
+    add(701, drop=[0, 1, 3], whole=False)   # three of four: one too many
     add(dt.PAYLOAD * 3 + 17, drop=[3])      # the last, short packet lost
-    add(dt.PAYLOAD * 3 + 17, drop=[0, 3])   # a full packet and the short one, from the two parity packets
+    add(dt.PAYLOAD * 3 + 17, drop=[0, 3])   # the first packet and the shorter last one, from the two parity packets
     add(dt.PAYLOAD * 10, drop=[9])          # the last packet lost when it is a full one
     # 24 data packets, one block, 6 parity rows (packets 24 to 29)
     add(23456, drop=[10, 11, 12, 13, 14, 15])           # a burst of six

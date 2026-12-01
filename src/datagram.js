@@ -103,6 +103,8 @@ export async function openDatagrams({ url, certHashes, onFrame, onLost, onAudio 
   const frames = new Map();      // frame id -> partial frame
   const complete = new Map();    // frame id -> { key, timestamp, bytes, at }
   let next = null;               // next frame id to hand on
+  let first = null;              // the first frame id handed on or given up in this session
+  const overtaken = new Set();   // frames from before it, reported lost when they turned up
 
   const tell = (kind, id) => {
     const b = new Uint8Array(5);
@@ -182,15 +184,15 @@ export async function openDatagrams({ url, certHashes, onFrame, onLost, onAudio 
       const inverse = invert(m, e);
       if (!inverse) return null;
       for (let y = 0; y < e; y++) {
-        const out = new Uint8Array(PAYLOAD);
+        const out = new Uint8Array(sums[0].length);   // the block's parity length: its longest data packet
         for (let x = 0; x < e; x++) mulAdd(out, sums[x], inverse[y * e + x]);
         const i = b + missing[y] * blocks;
-        f.data[i] = i < n - 1 ? out : out.subarray(0, f.length - (n - 1) * PAYLOAD);
+        f.data[i] = out.subarray(0, i < n - 1 ? f.size : f.last);
         stats.recovered++;
       }
     }
     const bytes = new Uint8Array(f.length);
-    for (let i = 0; i < n; i++) bytes.set(f.data[i], i * PAYLOAD);
+    for (let i = 0; i < n; i++) bytes.set(f.data[i], i * f.size);
     return bytes;
   }
 
@@ -202,6 +204,7 @@ export async function openDatagrams({ url, certHashes, onFrame, onLost, onAudio 
     while (next !== null) {
       const done = complete.get(next);
       if (done) {
+        if (first === null) first = next;
         complete.delete(next);
         tell(KIND_ACK, next);
         call(onFrame, next, done.key, done.timestamp, done.bytes);
@@ -220,6 +223,7 @@ export async function openDatagrams({ url, certHashes, onFrame, onLost, onAudio 
       else for (const f of frames.values()) firstAt = Math.min(firstAt, f.firstAt);
       const stuck = now - firstAt > GIVE_UP_MS;
       if ((laterSince !== Infinity && now - laterSince > REORDER_MS) || stuck) {
+        if (first === null) first = next;
         frames.delete(next);
         stats.lost++;
         tell(KIND_LOST, next);
@@ -276,22 +280,40 @@ export async function openDatagrams({ url, certHashes, onFrame, onLost, onAudio 
         const dataCount = v.getUint16(8, true), blocks = v.getUint16(10, true), length = v.getUint32(12, true);
         const rows = v.getUint8(24);
         const payload = value.subarray(HEADER);
-        // The last data packet holds what is left over; every other data packet, and every parity packet, is full.
-        const lastSize = length - (dataCount - 1) * PAYLOAD;
-        const size = kind === KIND_DATA && index === dataCount - 1 ? lastSize : PAYLOAD;
+        // Data packets are pieceSize bytes but the last, which holds what is left over. A parity packet is as long
+        // as the longest data packet of its block: pieceSize, or the last packet's length in a block that holds
+        // only the last packet (block dataCount - 1). datagram_transport.py has the layout.
+        const pieceSize = Math.ceil(length / Math.max(1, dataCount));
+        const lastSize = length - (dataCount - 1) * pieceSize;
+        const size = (kind === KIND_DATA ? index : index % Math.max(1, blocks)) === dataCount - 1 ? lastSize : pieceSize;
         if (dataCount < 1 || blocks < 1 || blocks > dataCount || Math.ceil(dataCount / blocks) > MAX_BLOCK_DATA
-            || rows < 1 || rows > MAX_PARITY_ROWS || lastSize > PAYLOAD || lastSize < (dataCount > 1 ? 1 : 0)
+            || rows < 1 || rows > MAX_PARITY_ROWS || pieceSize > PAYLOAD || lastSize < (dataCount > 1 ? 1 : 0)
             || index >= (kind === KIND_DATA ? dataCount : blocks * rows) || payload.length !== size) {
           stats.bad++;
           continue;
         }
-        if (next === null) next = id;
-        if (id < next || complete.has(id)) { stats.late++; continue; }
+        // Until a frame has been handed on, the first frame to hand on is the earliest seen: jitter can bring a later
+        // frame's packets before the session's first frame's, and that one is often the key frame the host sends
+        // as the session opens.
+        if (next === null || (first === null && id < next)) next = id;
+        if (id < next || complete.has(id)) {
+          // A frame from before the first one handed on, seen only now: it was overtaken by more than the wait.
+          // Frames after it were shown without it, so tell the host and the page, as for any frame given up: the
+          // page then waits for a key frame instead of decoding on from a picture it never had.
+          if (first !== null && id < first && !overtaken.has(id)) {
+            overtaken.add(id);
+            stats.lost++;
+            tell(KIND_LOST, id);
+            call(onLost, id);
+          }
+          stats.late++;
+          continue;
+        }
         let f = frames.get(id);
         if (!f) {
           // got[b]: packets in for block b, data and parity; short: blocks with fewer in than their data packets.
           f = { key: (v.getUint8(1) & 1) === 1, dataCount, blocks, rows, length, timestamp: v.getFloat64(16, true),
-            data: [], parity: [], got: new Uint16Array(blocks), short: blocks, firstAt: performance.now() };
+            size: pieceSize, last: lastSize, data: [], parity: [], got: new Uint16Array(blocks), short: blocks, firstAt: performance.now() };
           frames.set(id, f);
         } else if (f.dataCount !== dataCount || f.blocks !== blocks || f.length !== length || f.rows !== rows) {
           stats.bad++;
