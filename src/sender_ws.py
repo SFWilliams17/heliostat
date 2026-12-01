@@ -37,6 +37,7 @@ from gi.repository import GLib, Gst, GstVideo  # noqa: E402
 from mutter_capture import MutterCapture, node_serial  # noqa: E402
 from portal_capture import STREAM_PROPERTIES, PortalCapture  # noqa: E402
 import connection_limit  # noqa: E402
+import start_rate  # noqa: E402
 import web_auth  # noqa: E402
 from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
 from frame_gate import KEEPALIVE_GATED_MS, KEEPALIVE_MS, FrameGate  # noqa: E402
@@ -61,6 +62,7 @@ HERE = pathlib.Path(__file__).parent
 HEADER = struct.Struct("<BBHId")   # WebSocket binary messages: type (1 video, 2 audio), flags, 0, id, timestamp us
 FLAG_KEY = 1
 MAX_PENDING_SENDS = 4
+RATE_MEMORY = start_rate.RateMemory()   # where the last session's bitrate settled; the next one starts there
 # Key frames asked for by the page: at most one per interval, and a request made while one is already on its way
 # is the same request (the page reports a lost frame over the datagrams and over the WebSocket). The pipeline
 # repeats the screen every KEEPALIVE_MS, so a key frame asked for comes out within about that long; after
@@ -412,19 +414,24 @@ class Session:
         self.probe = None
         self.probe_results = []
         # Connection health: acknowledgements from the page drive the bitrate and frame skipping (flow_control.py).
-        self.flow = FlowControl(args.bitrate, min_kbps=args.min_bitrate) if args.adapt else None
+        # A new stream starts below the maximum (start_rate.py): the first key frame and the frames before the first
+        # acknowledgement go out at this figure.
+        self.settling = start_rate.Lagged()
+        start = (start_rate.start_kbps(args.bitrate, args.min_bitrate, RATE_MEMORY.recall(time.monotonic()))
+                 if args.adapt else args.bitrate)
+        self.flow = FlowControl(args.bitrate, min_kbps=args.min_bitrate, start_kbps=start) if args.adapt else None
         self.adapt_timer = None
         # What should really be sent (flow control moves it), and the correction that makes a VA encoder send it
         # (rate_trim.py): the encoder is given target times trim.scale. The trim needs the frame rate in the
         # encoder's caps, so it is made when the first frame comes out.
-        self.target_kbps = args.bitrate
-        self.given_kbps = args.bitrate
+        self.target_kbps = start
         # With a VA encoder, flow control lowers the output by leaving frames out before the encoder, and changes
         # the encoder's bitrate (its level) only for a big, lasting move: every change starves the picture for
         # about 1.5 s (frame_gate.py).
-        self.gate = (FrameGate(args.bitrate, args.min_bitrate)
+        self.gate = (FrameGate(args.bitrate, args.min_bitrate, start_kbps=start)
                      if self.flow and args.encoder == "va" and args.frame_gate else None)
-        self.level_kbps = args.bitrate
+        self.level_kbps = self.gate.level_kbps if self.gate else start
+        self.given_kbps = self.level_kbps
         self.keepalive_ms = KEEPALIVE_MS
         self.gate_dropped_seen = {"report": 0, "trim": 0}
         self.trim_wanted = args.encoder == "va" and args.bitrate_correction
@@ -438,7 +445,7 @@ class Session:
 
     def start(self):
         args = self.args
-        encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=self.encoder_kbps(args.bitrate),
+        encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=self.encoder_kbps(self.level_kbps),
                                                 extra=args.x264,
                                                 va=VA_ELEMENTS[self.codec])
         description = ENCODE_PIPELINE.format(encoder=encoder,
@@ -815,6 +822,11 @@ class Session:
             new = self.flow.tick() if self.flow else None
             if new:
                 self.target_kbps = new
+            if self.flow:
+                now = time.monotonic()
+                settled = self.settling.observe(self.target_kbps, now)
+                if settled and self.flow.bytes_acked:
+                    RATE_MEMORY.remember(settled, now)
             if self.gate:
                 level = self.gate.update(self.target_kbps, time.monotonic())
                 if level:

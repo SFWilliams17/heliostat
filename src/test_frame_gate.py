@@ -28,6 +28,15 @@ def hold(gate, target, seconds, start=0.0):
 
 
 class FrameGateTest(unittest.TestCase):
+    def test_starting_below_the_maximum_leaves_room_to_rise(self):
+        gate = FrameGate(16000, start_kbps=4000)
+        self.assertEqual((gate.target_kbps, gate.level_kbps), (4000, 8000))
+        self.assertIsNone(gate.update(4000, 0), "the level is already where update() would put it")
+        self.assertIsNone(gate.update(6000, 1), "a rise within the level is no restart")
+        self.assertEqual(FrameGate(16000, start_kbps=12000).level_kbps, 16000, "never above the maximum")
+        gate = FrameGate(16000)
+        self.assertEqual((gate.target_kbps, gate.level_kbps), (16000, 16000), "no start given: as before")
+
     def test_everything_passes_at_the_full_target(self):
         gate = FrameGate(16000)
         self.assertIsNone(gate.update(16000, 0))

@@ -36,11 +36,11 @@ KEEPALIVE_MS = 1000
 
 
 class FrameGate:
-    def __init__(self, max_kbps, min_kbps=500):
+    def __init__(self, max_kbps, min_kbps=500, start_kbps=None):
         self.max_kbps = max_kbps
         self.min_kbps = min(min_kbps, max_kbps)
-        self.level_kbps = max_kbps
-        self.target_kbps = max_kbps
+        self.target_kbps = start_kbps or max_kbps
+        self.level_kbps = min(max_kbps, 2 * self.target_kbps)   # room to rise, as update() leaves it
         self.frame_kbit = None     # what an encoded delta frame has cost lately
         self.tokens = BURST_FRAMES
         self.last_offer = None

@@ -12,6 +12,7 @@ from unittest import mock
 
 try:
     import sender_ws
+    import start_rate
 except (ImportError, ValueError):  # no gi or aiohttp here (ValueError: no GStreamer typelib)
     sender_ws = None
 
@@ -67,6 +68,7 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         # The sender's own view of the clock only: the event loop keeps the real one.
         clock = mock.Mock(monotonic=lambda: self.clock, monotonic_ns=lambda: int(self.clock * 1e9))
         for patch in (mock.patch.object(sender_ws, "PortalCapture", mock.Mock),
+                      mock.patch.object(sender_ws, "RATE_MEMORY", start_rate.RateMemory()),
                       mock.patch.object(sender_ws, "GLib", self.glib),
                       mock.patch.object(sender_ws, "time", clock)):
             patch.start()
@@ -81,6 +83,112 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
             self.key_requests += 1
         session.request_key_frame = count
         return session
+
+    # Where a stream starts (start_rate.py)
+
+    def encoder_description(self, **changes):
+        """The encoder description a session builds on start(), with GStreamer and the shared capture replaced."""
+        session = self.session(audio=False, input="none", preset="superfast", x264="", convert="", caps="",
+                               format="I420", profile="constrained-baseline", **changes)
+        session.captures = mock.Mock()
+        session.captures.acquire.return_value.size = (1920, 1080)
+        with mock.patch.object(sender_ws.Gst, "parse_bin_from_description") as launch:
+            session.start()
+        return session, launch.call_args.args[0]
+
+    def settle(self, session, kbps, seconds):
+        """The session sends and is acknowledged for this long with flow control's target at kbps."""
+        session.flow.target_kbps = session.target_kbps = kbps
+        session.flow.on_send(1, 1000, now=self.clock)
+        session.flow.on_ack(1, now=self.clock + 0.01)
+        for _ in range(int(seconds * 4)):
+            self.clock += 0.25
+            session.adapt()
+
+    async def test_the_first_stream_starts_at_a_quarter_of_the_maximum(self):
+        session = self.session(bitrate=16000)
+        self.assertEqual((session.flow.target_kbps, session.target_kbps, session.level_kbps, session.given_kbps),
+                         (4000, 4000, 4000, 4000))
+        self.assertEqual(self.session(bitrate=8000).flow.target_kbps, 2000, "not below 2000")
+        self.assertEqual(self.session(bitrate=1500).flow.target_kbps, 1500, "and not above the maximum")
+        self.assertEqual(self.session(bitrate=16000, adapt=False).target_kbps, 16000, "fixed: the figure asked for")
+
+    async def test_the_encoder_starts_at_the_same_figure(self):
+        _session, description = self.encoder_description(bitrate=16000)
+        self.assertIn("bitrate=4000 ", description)
+        sender_ws.RATE_MEMORY.remember(6500, self.clock)
+        _session, description = self.encoder_description(bitrate=16000)
+        self.assertIn("bitrate=6500 ", description)
+
+    async def test_the_va_encoder_and_the_frame_gate_start_in_step(self):
+        session = self.session(bitrate=16000, encoder="va")
+        self.assertEqual((session.target_kbps, session.gate.target_kbps), (4000, 4000))
+        self.assertEqual((session.level_kbps, session.gate.level_kbps, session.given_kbps), (8000, 8000, 8000),
+                         "the level is room to rise, as the gate itself would set it")
+        self.assertIsNone(session.gate.update(4000, self.clock), "and the first tick does not restart the encoder")
+        _session, description = self.encoder_description(bitrate=16000, encoder="va")
+        self.assertIn("bitrate=8000 ", description)
+        sender_ws.RATE_MEMORY.remember(12000, self.clock)
+        session = self.session(bitrate=16000, encoder="va")
+        self.assertEqual((session.target_kbps, session.level_kbps), (12000, 16000))
+
+    async def test_a_reconnecting_viewer_starts_where_the_last_session_ended(self):
+        first = self.session(bitrate=16000)
+        self.settle(first, 6500, 11)
+        first.stop()
+        second = self.session(bitrate=16000)
+        self.assertEqual((second.flow.target_kbps, second.target_kbps, second.level_kbps), (6500, 6500, 6500))
+
+    async def test_a_figure_is_kept_for_ten_minutes(self):
+        first = self.session(bitrate=16000)
+        self.settle(first, 6500, 11)
+        first.stop()
+        self.clock += start_rate.REMEMBER_SECONDS - 1
+        self.assertEqual(self.session(bitrate=16000).target_kbps, 6500)
+        self.clock += 2
+        self.assertEqual(self.session(bitrate=16000).target_kbps, 4000, "too old: the first-stream rule again")
+
+    async def test_a_session_that_has_not_settled_leaves_nothing(self):
+        short = self.session(bitrate=16000)
+        self.settle(short, 6500, 9)
+        self.assertEqual(self.session(bitrate=16000).target_kbps, 4000, "nine seconds is not ten")
+        silent = self.session(bitrate=16000)    # the page never acknowledged anything
+        silent.flow.target_kbps = silent.target_kbps = 9000
+        for _ in range(60):
+            self.clock += 0.25
+            silent.adapt()
+        self.assertEqual(self.session(bitrate=16000).target_kbps, 4000)
+
+    async def test_a_link_that_fails_at_the_end_is_not_what_the_next_session_starts_at(self):
+        session = self.session(bitrate=16000)
+        self.settle(session, 12000, 11)
+        session.flow.target_kbps = session.target_kbps = 500    # the laptop's lid closed: flow control cut it
+        for _ in range(36):                                     # and the heartbeat took 9 s to notice
+            self.clock += 0.25
+            session.adapt()
+        session.stop()
+        self.assertEqual(self.session(bitrate=16000).target_kbps, 12000)
+
+    async def test_a_link_that_stays_worse_is_remembered_as_it_is(self):
+        session = self.session(bitrate=16000)
+        self.settle(session, 12000, 11)
+        session.flow.target_kbps = session.target_kbps = 3000
+        for _ in range(48):                                     # twelve seconds at the lower figure
+            self.clock += 0.25
+            session.adapt()
+        self.assertEqual(self.session(bitrate=16000).target_kbps, 3000)
+
+    async def test_the_lagged_figure_is_the_one_from_ten_seconds_ago(self):
+        lagged = start_rate.Lagged()
+        seen = [lagged.observe(1000 + t * 100, t) for t in range(0, 15)]
+        self.assertEqual(seen[:10], [None] * 10)
+        self.assertEqual(seen[10:], [1000, 1100, 1200, 1300, 1400])
+
+    async def test_no_remembered_figure_goes_outside_the_limits(self):
+        sender_ws.RATE_MEMORY.remember(100, self.clock)
+        self.assertEqual(self.session(bitrate=16000, min_bitrate=500).target_kbps, 500)
+        sender_ws.RATE_MEMORY.remember(99999, self.clock)
+        self.assertEqual(self.session(bitrate=16000).target_kbps, 16000)
 
     async def test_bad_messages_are_dropped(self):
         session = self.session()
