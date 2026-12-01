@@ -36,10 +36,10 @@ import time
 
 from aioquic.asyncio import QuicConnectionProtocol, serve
 from aioquic.h3.connection import H3_ALPN, H3Connection
-from aioquic.h3.events import DatagramReceived, HeadersReceived
+from aioquic.h3.events import DataReceived, DatagramReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.congestion.base import QuicCongestionControl, register_congestion_control
-from aioquic.quic.events import ProtocolNegotiated, QuicEvent
+from aioquic.quic.events import ConnectionTerminated, ProtocolNegotiated, QuicEvent, StreamReset
 
 from input_datagrams import InputReceiver
 
@@ -86,6 +86,11 @@ register_congestion_control("heliostat-steady", SteadyWindow)
 HEADER = struct.Struct("<BBIHHHId")
 PAYLOAD = 1000          # bytes of frame per datagram; with headers this stays under Chrome's datagram size limit
 GROUP_SIZE = 5          # data packets per parity packet (20% overhead)
+# The largest datagram handed to QUIC. aioquic puts at most 1200 bytes in a UDP packet and never splits a datagram
+# or gives one up: one that cannot fit stays at the head of its queue, and nothing behind it is ever sent. 1150 fits
+# whatever the connection id length (1200 less 23 of packet header, 16 of encryption tag, 3 of frame header and up
+# to 8 for the session's stream number).
+MAX_DATAGRAM = 1150
 KIND_DATA, KIND_PARITY, KIND_ACK, KIND_LOST, KIND_INPUT, KIND_INPUT_ACK, KIND_DONE = 2, 3, 4, 5, 6, 7, 8
 INPUT_ACK = struct.Struct("<BIII")
 TOKEN_SECONDS = 30
@@ -101,13 +106,13 @@ def packetize(frame_id, frame, key, timestamp_us, group_size=GROUP_SIZE):
     for i, chunk in enumerate(chunks):
         packets.append(HEADER.pack(KIND_DATA, flags, frame_id, i, data_count, groups, len(frame), timestamp_us) + chunk)
     for g in range(groups):
-        parity = bytearray(PAYLOAD)
-        for i in range(g, data_count, groups):
-            chunk = chunks[i]
-            for j in range(len(chunk)):
-                parity[j] ^= chunk[j]
+        # XOR as whole numbers: this runs on the event loop thread, and a byte-by-byte loop took 0.9 ms for a 17 kB
+        # frame and 28 ms for a 500 kB key frame (0.03 ms and 1 ms this way).
+        parity = 0
+        for chunk in chunks[g::groups]:
+            parity ^= int.from_bytes(chunk.ljust(PAYLOAD, b"\0"), "big")  # only a frame's last chunk is short
         packets.append(HEADER.pack(KIND_PARITY, flags, frame_id, g, data_count, groups, len(frame), timestamp_us)
-                       + bytes(parity))
+                       + parity.to_bytes(PAYLOAD, "big"))
     return packets
 
 
@@ -119,6 +124,8 @@ def reassemble(packets):
         kind, flags, frame_id, index, data_count, groups, length, ts = HEADER.unpack_from(p)
         meta = (data_count, groups, length)
         (data if kind == KIND_DATA else parity)[index] = p[HEADER.size:]
+    if meta is None:
+        return None
     data_count, groups, length = meta
     for g in range(groups):
         members = list(range(g, data_count, groups))
@@ -146,22 +153,35 @@ class DatagramSession:
         self.owner = owner          # the sender's Session: gets on_datagram_ack / on_datagram_lost, and input (handle)
         self.closed = False
         self.sent_packets = 0
+        self.oversize = 0
+        self.last_frame = None      # id of the last frame sent here
         self.input = InputReceiver(owner.handle)
         self.input_datagrams = 0
+
+    def end(self):
+        """The session is over (the page closed it, or its connection ended): video goes back to the WebSocket."""
+        if not self.closed:
+            self.closed = True
+            if self.last_frame is not None:
+                # Nothing sent here will be acknowledged now. Flow control sends nothing while old frames wait
+                # for their acknowledgements, so left waiting they would stop the stream on the WebSocket too.
+                self.owner.on_datagram_done(self.last_frame)
+            self.owner.detach_datagrams(self)
 
     def send_frame(self, frame_id, frame, key, timestamp_us):
         """Call on the event loop thread."""
         if self.closed:
+            self.owner.on_datagram_done(frame_id)  # handed over just before the session ended: not sent, see end()
             return
         try:
+            self.last_frame = frame_id
             for packet in packetize(frame_id, frame, key, timestamp_us):
                 self.protocol.h3.send_datagram(self.stream_id, packet)
                 self.sent_packets += 1
             self.protocol.transmit()
         except Exception as error:  # connection gone between the check and the send
             print(f"datagrams: send failed: {error}", flush=True)
-            self.closed = True
-            self.owner.detach_datagrams(self)
+            self.end()
 
     def stats(self):
         """QUIC's view of the path, for the sender's report. Reads aioquic internals; any of them may be missing."""
@@ -184,14 +204,19 @@ class DatagramSession:
         """One ready-made datagram (audio, audio_stream.py). Call on the event loop thread."""
         if self.closed:
             return
+        if len(packet) > MAX_DATAGRAM:  # it would block every datagram queued after it, for good
+            self.oversize += 1
+            if self.oversize == 1:
+                print(f"datagrams: dropping a {len(packet)} byte datagram, the most that fits is {MAX_DATAGRAM}",
+                      flush=True)
+            return
         try:
             self.protocol.h3.send_datagram(self.stream_id, packet)
             self.sent_packets += 1
             self.protocol.transmit()
         except Exception as error:
             print(f"datagrams: send failed: {error}", flush=True)
-            self.closed = True
-            self.owner.detach_datagrams(self)
+            self.end()
 
     def on_datagram(self, data):
         if len(data) < 2:
@@ -227,6 +252,13 @@ class _Protocol(QuicConnectionProtocol):
         self.sessions = {}
 
     def quic_event_received(self, event: QuicEvent):
+        if isinstance(event, ConnectionTerminated):
+            # Closed by the page, timed out, or failed. aioquic's server never calls connection_lost on a
+            # connection's protocol (all connections share one UDP socket), so this event is the only notice.
+            self._end_sessions()
+            return
+        if isinstance(event, StreamReset):
+            self._end_session(event.stream_id)
         if isinstance(event, ProtocolNegotiated) and event.alpn_protocol in H3_ALPN:
             self.h3 = H3Connection(self._quic, enable_webtransport=True)
         if self.h3 is None:
@@ -234,9 +266,22 @@ class _Protocol(QuicConnectionProtocol):
         for h3_event in self.h3.handle_event(event):
             self._h3_event(h3_event)
 
+    def _end_session(self, stream_id):
+        """The page closed the session but not the connection: a WebTransport session ends with its stream."""
+        session = self.sessions.pop(stream_id, None)
+        if session:
+            session.end()
+            self._quic.send_stream_data(stream_id, b"", end_stream=True)
+
+    def _end_sessions(self):
+        for session in self.sessions.values():
+            session.end()
+        self.sessions.clear()
+
     def _h3_event(self, event):
         if isinstance(event, HeadersReceived):
-            headers = {k.decode(): v.decode() for k, v in event.headers}
+            # Anyone who can reach the port gets this far, signed in or not: bytes that are not UTF-8 must not raise.
+            headers = {k.decode(errors="replace"): v.decode(errors="replace") for k, v in event.headers}
             path = headers.get(":path", "")
             ok = (headers.get(":method") == "CONNECT" and headers.get(":protocol") == "webtransport"
                   and path.startswith("/wt?token="))
@@ -253,12 +298,15 @@ class _Protocol(QuicConnectionProtocol):
         elif isinstance(event, DatagramReceived):
             session = self.sessions.get(event.stream_id)
             if session:
-                session.on_datagram(event.data)
+                try:
+                    session.on_datagram(event.data)
+                except Exception as error:  # whatever one datagram holds, the ones after it are still handled
+                    print(f"datagrams: bad datagram: {error!r}", flush=True)
+        elif isinstance(event, DataReceived) and event.stream_ended:
+            self._end_session(event.stream_id)
 
     def connection_lost(self, exc):
-        for session in self.sessions.values():
-            session.closed = True
-            session.owner.detach_datagrams(session)
+        self._end_sessions()
         super().connection_lost(exc)
 
 
@@ -269,10 +317,17 @@ class DatagramServer:
                                         idle_timeout=15, congestion_control_algorithm=congestion)
         self.config.load_cert_chain(cert, key)
         self.tokens = {}            # token -> (owner, expiry)
+        self.server = None
 
     async def start(self):
-        await serve(self.host, self.port, configuration=self.config,
-                    create_protocol=lambda *a, **k: _Protocol(*a, server=self, **k))
+        self.server = await serve(self.host, self.port, configuration=self.config,
+                                  create_protocol=lambda *a, **k: _Protocol(*a, server=self, **k))
+
+    def close(self):
+        """Close every connection and the UDP socket."""
+        if self.server is not None:
+            self.server.close()
+            self.server = None
 
     def issue_token(self, owner):
         now = time.monotonic()
