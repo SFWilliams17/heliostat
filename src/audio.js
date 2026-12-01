@@ -9,10 +9,15 @@
 // times how long until the click comes out, from the audio clock. "To output" is when Chrome hands the click to the
 // sound device; "heard" adds the device's own latency as Chrome reports it.
 const WAIT_MS = 25;
+// A packet numbered this far behind the one expected is not a late one: the host's stream began again. Every
+// reconnect makes a new stream on the host that counts from 1 (and a very long one wraps at 2^32), while this page
+// and its count live on. Without this, sound stayed off after a reconnect until the new stream's numbers passed the
+// old one's, as long again as the old stream had run.
+const RESTART_BEHIND = 100;
 
 export function createAudio({ send }) {
   const stats = { state: 'starting', packets: 0, recovered: 0, skipped: 0, late: 0, decoded: 0, errors: 0,
-    bufferedMs: 0, targetMs: 0, underruns: 0, trimmedMs: 0, overflowMs: 0, outputLatencyMs: null };
+    restarts: 0, bufferedMs: 0, targetMs: 0, underruns: 0, trimmedMs: 0, overflowMs: 0, outputLatencyMs: null };
   let ctx = null, node = null, decoder = null;
   let next = null;
   let missingSince = 0;
@@ -61,7 +66,14 @@ export function createAudio({ send }) {
 
   function decode(p) {
     if (!decoder || decoder.state !== 'configured') return;
-    decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(p.timestamp), data: p.data }));
+    // A packet the decoder will not take (a timestamp that is not a number, say) throws here. It must cost that
+    // packet only: an exception would go up into the loop that reads every datagram, video included, and end it.
+    try {
+      decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(p.timestamp), data: p.data }));
+    } catch (e) {
+      stats.errors++;
+      stats.lastError = String(e);
+    }
   }
 
   function drain() {
@@ -83,6 +95,12 @@ export function createAudio({ send }) {
   function onPacket(seq, timestamp, data, copy = false) {
     if (!copy) stats.packets++;
     if (next === null) next = seq;
+    if (seq < next - RESTART_BEHIND) {
+      stats.restarts++;
+      pending.clear();              // what is left of the old stream
+      missingSince = 0;
+      next = seq;
+    }
     if (seq < next) { if (!copy) stats.late++; return; }
     if (pending.has(seq)) return;
     if (copy) stats.recovered++;

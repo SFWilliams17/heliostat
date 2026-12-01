@@ -23,7 +23,8 @@ const EVDEV = {
   AltRight: 100, Home: 102, ArrowUp: 103, PageUp: 104, ArrowLeft: 105, ArrowRight: 106, End: 107, ArrowDown: 108,
   PageDown: 109, Insert: 110, Delete: 111, Pause: 119, MetaLeft: 125, MetaRight: 126, ContextMenu: 127,
 };
-const BUTTONS = [0x110, 0x112, 0x111, 0x113, 0x114]; // browser button 0 left, 1 middle, 2 right, 3 back, 4 forward
+// Linux button codes in the order of PointerEvent.buttons' bits: 1 left, 2 right, 4 middle, 8 back, 16 forward.
+const BUTTONS = [0x110, 0x111, 0x112, 0x113, 0x114];
 
 export function setupInput({ video, send, controls }) {
   // Test switches: ?raw=0 uses pointermove instead of pointerrawupdate, ?wheel=0 leaves the wheel off,
@@ -41,25 +42,43 @@ export function setupInput({ video, send, controls }) {
     return { x: Math.round((clientX - left) / scale), y: Math.round((clientY - top) / scale), vw, vh };
   }
 
+  // The buttons the host has been told are down, as PointerEvent.buttons bits. Every pointer event carries the whole
+  // set, and the host is sent what changed. Going by pointerdown and pointerup alone missed a button pressed or let
+  // go while another was held (the browser reports those as moves), which left the first button down on the host.
+  let held = 0;
+  const syncButtons = (buttons) => {
+    for (let bit = 0; bit < BUTTONS.length; bit++) {
+      const flag = 1 << bit;
+      if ((buttons ^ held) & flag) send({ type: 'button', button: BUTTONS[bit], down: (buttons & flag) !== 0 });
+    }
+    held = buttons & ((1 << BUTTONS.length) - 1);
+  };
+
   // pointerrawupdate fires as soon as the OS reports motion, before the next animation frame.
   const moveEvent = flags.get('raw') !== '0' && 'onpointerrawupdate' in video ? 'pointerrawupdate' : 'pointermove';
   video.addEventListener(moveEvent, (e) => {
     if (locked()) {
       if (e.movementX || e.movementY) send({ type: 'move', dx: e.movementX, dy: e.movementY });
-      return;
+    } else {
+      const p = toStream(e.clientX, e.clientY);
+      if (p.x >= 0 && p.y >= 0 && p.x < p.vw && p.y < p.vh) send({ type: 'pointer', x: p.x, y: p.y });
     }
-    const p = toStream(e.clientX, e.clientY);
-    if (p.x >= 0 && p.y >= 0 && p.x < p.vw && p.y < p.vh) send({ type: 'pointer', x: p.x, y: p.y });
+    if (held) syncButtons(e.buttons);   // after the position, so the button change lands where the pointer is
   });
+  if (moveEvent !== 'pointermove') video.addEventListener('pointermove', (e) => { if (held) syncButtons(e.buttons); });
   video.addEventListener('pointerdown', (e) => {
     video.focus();
-    if (BUTTONS[e.button] !== undefined) send({ type: 'button', button: BUTTONS[e.button], down: true });
+    // Keep this pointer's events coming here while a button is down, so a drag that ends off the video (over the
+    // page's own buttons, or outside the window) still delivers its release.
+    try { video.setPointerCapture(e.pointerId); } catch { /* not a pointer that can be captured */ }
+    syncButtons(e.buttons);
     e.preventDefault();
   });
   video.addEventListener('pointerup', (e) => {
-    if (BUTTONS[e.button] !== undefined) send({ type: 'button', button: BUTTONS[e.button], down: false });
+    syncButtons(e.buttons);
     e.preventDefault();
   });
+  video.addEventListener('pointercancel', () => syncButtons(0));
   video.addEventListener('contextmenu', (e) => e.preventDefault());
   if (flags.get('wheel') !== '0') video.addEventListener('wheel', (e) => {
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
@@ -70,10 +89,15 @@ export function setupInput({ video, send, controls }) {
   // Keys go to the host while the video has focus. Without Keyboard Lock the browser keeps some shortcuts
   // (Ctrl+W, Alt+Tab); in fullscreen with the lock, those reach the host too.
   video.tabIndex = 0;
+  const keysDown = new Set();   // keys the host has been told are down
   const onKey = (down) => (e) => {
-    if (document.activeElement !== video && !locked() && !document.fullscreenElement) return;
     const code = EVDEV[e.code];
     if (code === undefined) return;
+    const ours = document.activeElement === video || locked() || document.fullscreenElement;
+    // A key that went down here is let go here even if focus has since moved to one of the page's own buttons: the
+    // host would otherwise hold it (and repeat it) until the window lost focus.
+    if (!ours && (down || !keysDown.has(code))) return;
+    if (down) keysDown.add(code); else keysDown.delete(code);
     send({ type: 'key', code, down });
     e.preventDefault();
   };
@@ -81,7 +105,11 @@ export function setupInput({ video, send, controls }) {
     window.addEventListener('keydown', onKey(true));
     window.addEventListener('keyup', onKey(false));
   }
-  const releaseAll = () => send({ type: 'release' });
+  const releaseAll = () => {
+    held = 0;
+    keysDown.clear();
+    send({ type: 'release' });
+  };
   window.addEventListener('blur', releaseAll);
   document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
 
@@ -111,7 +139,9 @@ export function setupInput({ video, send, controls }) {
 //   input -> presented: from sending the move to the browser handing that frame to the compositor
 //   input -> display:   to the time the browser expects that frame on screen
 export function setupLatencyTest({ video, send, controls, hooks }) {
-  const A = { x: 500, y: 700 }, B = { x: 1400, y: 700 };
+  // The two spots, set when a test starts from the stream's size then (500,700 and 1400,700 at 1920x1080). Fixed at
+  // those numbers, the second spot was off the picture of a 1280x720 stream and every trial was missed.
+  let A = { x: 500, y: 700 }, B = { x: 1400, y: 700 };
   const BOX = 24;
   const canvas = new OffscreenCanvas(BOX, BOX);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -134,6 +164,9 @@ export function setupLatencyTest({ video, send, controls, hooks }) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   async function run(count = 30) {
     results.length = 0;
+    const vw = video.videoWidth || 1920, vh = video.videoHeight || 1080;
+    A = { x: Math.round(vw * 500 / 1920), y: Math.round(vh * 700 / 1080) };
+    B = { x: Math.round(vw * 1400 / 1920), y: Math.round(vh * 700 / 1080) };
     window.heliostat.hostProbes = [];
     window.heliostat.latency = { running: true, results };
     for (let i = 0; i < count; i++) {

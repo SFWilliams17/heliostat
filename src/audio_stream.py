@@ -20,6 +20,7 @@ For the audio delay test, `Clicker` plays a short tone into the same output on r
 PulseAudio stream like any app's, and records when it did.
 """
 import struct
+import threading
 import time
 
 import gi
@@ -31,6 +32,7 @@ KIND_AUDIO = 9
 AUDIO = struct.Struct("<BIdHd")
 REDUNDANCY_BACK = 2
 FRAME_MS = 10
+RESTART_SECONDS = 2.0   # after a pipeline error, how long to wait before capturing again
 
 PIPELINE = (
     "pulsesrc name=asrc device={device} buffer-time=10000 latency-time=5000 do-timestamp=true "
@@ -58,25 +60,53 @@ def unpack(data):
 
 
 class AudioStream:
-    """Captures and encodes; calls on_packet(seq, timestamp_us, opus_bytes) on a GStreamer thread."""
+    """Captures and encodes; calls on_packet(seq, timestamp_us, opus_bytes) on a GStreamer thread.
+
+    When the pipeline fails (the sound server restarted, the device went away) it is started again every
+    RESTART_SECONDS until it runs. Sequence numbers carry on across a restart, so the page hears a gap and no more."""
 
     def __init__(self, on_packet, device="@DEFAULT_MONITOR@", bitrate_kbps=96):
         self.on_packet = on_packet
         self.pipe = Gst.parse_launch(PIPELINE.format(device=device, bitrate=bitrate_kbps * 1000))
-        self.pipe.get_by_name("asink").connect("new-sample", self._sample)
-        self.pipe.get_bus().add_signal_watch()
-        self.pipe.get_bus().connect("message::error", self._error)
+        self.sink = self.pipe.get_by_name("asink")
+        self.bus = self.pipe.get_bus()
+        self.bus.add_signal_watch()
+        self.handlers = [(self.sink, self.sink.connect("new-sample", self._sample)),
+                         (self.bus, self.bus.connect("message::error", self._error))]
         self.seq = 0
         self.packets = 0
+        self.restarts = 0
+        self.last_us = -1.0
+        self.offset_us = 0.0
+        # stop() comes from the sender's thread, errors and restarts from the GLib main loop's.
+        self.lock = threading.Lock()
+        self.stopped = False
+        self.failing = False
+        self.restart_timer = None
 
     def start(self):
         self.pipe.set_state(Gst.State.PLAYING)
 
     def stop(self):
+        with self.lock:
+            if self.stopped:
+                return
+            self.stopped = True
+            if self.restart_timer is not None:
+                GLib.source_remove(self.restart_timer)
+                self.restart_timer = None
         self.pipe.set_state(Gst.State.NULL)
+        # The watch holds the bus (and its two file descriptors) and the handlers hold this object: without this,
+        # every viewer session that ends leaves a pipeline behind.
+        self.bus.remove_signal_watch()
+        for owner, handler in self.handlers:
+            owner.disconnect(handler)
+        self.handlers = []
 
     def _sample(self, sink):
         sample = sink.emit("pull-sample")
+        if sample is None:  # the pipeline is stopping
+            return Gst.FlowReturn.OK
         buffer = sample.get_buffer()
         ok, info = buffer.map(Gst.MapFlags.READ)
         if not ok:
@@ -85,14 +115,40 @@ class AudioStream:
             payload = bytes(info.data)
         finally:
             buffer.unmap(info)
-        self.seq += 1
+        self.failing = False
+        self.seq = (self.seq + 1) & 0xFFFFFFFF  # u32 in the packet; the page takes a jump back as a new start
         self.packets += 1
-        self.on_packet(self.seq, buffer.pts / 1000.0, payload)
+        timestamp = buffer.pts / 1000.0 + self.offset_us
+        if timestamp <= self.last_us:  # the pipeline started again and its clock with it: keep time going forward
+            self.offset_us += self.last_us + FRAME_MS * 1000 - timestamp
+            timestamp = self.last_us + FRAME_MS * 1000
+        self.last_us = timestamp
+        self.on_packet(self.seq, timestamp, payload)
         return Gst.FlowReturn.OK
 
     def _error(self, _bus, message):
         error, debug = message.parse_error()
-        print("audio error:", error.message, debug, flush=True)
+        with self.lock:
+            if self.stopped:
+                return
+            if not self.failing:  # one failure posts several errors, and a retry that fails posts them again
+                print("audio error:", error.message, debug, flush=True)
+                print(f"audio: starting capture again every {RESTART_SECONDS:g} s until it works", flush=True)
+            self.failing = True
+            if self.restart_timer is None:
+                self.restart_timer = GLib.timeout_add(int(RESTART_SECONDS * 1000), self._restart)
+
+    def _restart(self):
+        with self.lock:
+            if self.stopped:
+                self.restart_timer = None
+                return False
+            self.restarts += 1
+            self.pipe.set_state(Gst.State.NULL)
+            if self.pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+                return True  # still not there: this timer tries again
+            self.restart_timer = None
+        return False
 
 
 class Clicker:
