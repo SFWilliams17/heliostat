@@ -20,8 +20,8 @@ from gi.repository import Gio, GLib, Gst
 from mutter_capture import MutterCapture, node_serial
 from portal_capture import PORTAL, STREAM_PROPERTIES, PortalCapture
 
-HEAD = ("pipewiresrc name=src {source} do-timestamp=true keepalive-time={keepalive} "
-        "! valve name=gate drop=true ! {convert} name=conv ! {caps} ! tee name=tee allow-not-linked=true")
+SOURCE = "pipewiresrc name=src {target} do-timestamp=true keepalive-time={keepalive}"
+HEAD = "{source} ! valve name=gate drop=true ! {convert} name=conv ! {caps} ! tee name=tee allow-not-linked=true"
 # With no viewer pipewiresrc repeats the last frame this often (into the shut valve), so a viewer who arrives while
 # the screen is still gets a picture within this time, not after the usual keepalive.
 IDLE_KEEPALIVE_MS = 50
@@ -51,18 +51,21 @@ class CaptureKeeper:
 
     # The cast
 
-    def _open(self):
-        args = self.args
-        self.capture = PortalCapture() if args.capture == "portal" else MutterCapture()
-        if args.capture == "portal":
+    def _source(self):
+        """Ask the desktop for a screen cast; returns the source element for it (a gst-launch description)."""
+        self.capture = PortalCapture() if self.args.capture == "portal" else MutterCapture()
+        if self.args.capture == "portal":
             fd, serial, size = self.capture.start()
             print(f"capturing through the portal: PipeWire stream {serial}, size {size}", flush=True)
-            source = f'fd={fd} target-object={serial} stream-properties="{STREAM_PROPERTIES}"'
+            target = f'fd={fd} target-object={serial} stream-properties="{STREAM_PROPERTIES}"'
         else:
             node, connector = self.capture.start()
             print(f"capturing {connector} from PipeWire node {node}", flush=True)
-            source = f"target-object={node_serial(node)}"
-        description = HEAD.format(source=source, keepalive=self.keepalive_ms, convert=self.convert, caps=self.caps)
+            target = f"target-object={node_serial(node)}"
+        return SOURCE.format(target=target, keepalive=self.keepalive_ms)
+
+    def _open(self):
+        description = HEAD.format(source=self._source(), convert=self.convert, caps=self.caps)
         print("capture pipeline:", description, flush=True)
         self.pipe = Gst.parse_launch(description)
         self.tee = self.pipe.get_by_name("tee")
@@ -149,17 +152,18 @@ class CaptureKeeper:
                 self._open()
             branch = Gst.parse_bin_from_description(description, True)
             self.pipe.add(branch)
-            pad = self.tee.request_pad_simple("src_%u")
-            pad.link(branch.get_static_pad("sink"))
-            self.branches[branch] = pad
+            self.branches[branch] = self.tee.request_pad_simple("src_%u")
             return self.pipe, branch, self.generation
 
     def start(self, branch):
         with self.lock:
             if branch in self.branches:
-                self.src.set_property("keepalive-time", self.keepalive_ms)
+                self._keepalive(self.keepalive_ms)
                 self.gate.set_property("drop", False)
+                # Link only once the encoder is running: a frame pushed into a stopped one comes back as an
+                # error, which stops the capture for everyone.
                 branch.sync_state_with_parent()
+                self.branches[branch].link(branch.get_static_pad("sink"))
                 self.pipe.set_state(Gst.State.PLAYING)  # stays playing from the first viewer on
 
     def detach(self, branch):
@@ -171,10 +175,14 @@ class CaptureKeeper:
                 self.tee.release_request_pad(pad)
                 if not self.branches:
                     self.gate.set_property("drop", True)
-                    self.src.set_property("keepalive-time", IDLE_KEEPALIVE_MS)
+                    self._keepalive(IDLE_KEEPALIVE_MS)
             branch.set_state(Gst.State.NULL)
             if pad is not None:
                 self.pipe.remove(branch)
+
+    def _keepalive(self, ms):
+        if self.src.find_property("keepalive-time"):
+            self.src.set_property("keepalive-time", ms)
 
     @staticmethod
     def _unlink_when_idle(pad):

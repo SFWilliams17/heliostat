@@ -64,8 +64,8 @@ MAX_PENDING_SENDS = 4
 BRANCH = (
     "{encoder} name=enc "
     "! {encoded_caps} "
-    "! appsink name=sink emit-signals=true sync=false max-buffers=2 drop=false"
-)
+    "! appsink name=sink emit-signals=true sync=false async=false max-buffers=2 drop=false"
+)  # async=false: a sink added to the running capture must not make the pipeline wait for its first frame
 
 
 # Encoders, the converter that feeds each, and the raw caps between them. Every encoder is set for low delay:
