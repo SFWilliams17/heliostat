@@ -91,6 +91,136 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Local cursor: the browser draws the pointer (proxmini, a private Hyprland, test Chrome on this PC), 2 Dec 2026
+
+The change measured here: with `--cursor local` on the sender and `?cursor=local` on the page, the captured picture
+has no cursor in it. The host sends the cursor's picture and hotspot when it changes (`trial/cursor.py`), and the page
+sets it as the video element's CSS cursor (`trial/cursor.js`), so the PC's own pointer is the remote pointer. The
+default is unchanged: the cursor in the video.
+
+Setup: container 480, a second Hyprland 0.55.2 beside the live one (own socket and D-Bus session, 1920x1080 at
+120 Hz, aquamarine with `patches/aquamarine-headless-cursor-plane.patch`), a test sender on port 8087 (`--encoder va
+--codec hevc --bitrate 16000 --insecure-http`), Chrome on this PC through an SSH forward. Everything went over the
+WebSocket (no datagrams over plain HTTP). Round trip on this link: 16.7 ms at the median (`measureRoundTrip`). The
+tests are `tools/cursor-test.mjs` and `trial/motion_bench.py`.
+
+### Which way works on Hyprland
+
+| Way | Result on Hyprland 0.55.2 |
+|---|---|
+| Portal screen cast with cursor metadata, read from PipeWire in GStreamer | Not offered: `AvailableCursorModes` is 3 (hidden and embedded). |
+| Cursor session of `ext_image_copy_capture` | Reports position, hotspot and every change, but the picture is always blank. A bug: `CursorshareSession.cpp` draws only when a theme buffer and a client surface are both set, which never happens. Same code up to 0.57.2 and main. |
+| Portal's hidden mode, on the headless output as it is | No effect. A headless output has no cursor plane, so Hyprland paints the cursor into every frame before any capture sees it. |
+| Hidden mode with a cursor plane on the headless output (our aquamarine patch), and the picture from two screen copies | Works. This is what `cursor.py` does. |
+
+The picture: when the cursor session says the cursor changed, `cursor.py` takes two 160x160 screen copies around the
+pointer from the same frame (`wlr-screencopy`), one with the cursor overlaid and one without. Where they differ is
+the cursor. The pair is then checked against the cursor theme's XCursor pictures; one that explains every differing
+pixel is sent as it is, with its transparency and hotspot. A cursor that is in no theme is cut out of the
+difference. None of this depends on the GPU's vendor: the copies are read through shared memory, and the cursor
+plane is a few lines in aquamarine's headless backend, not a hardware feature.
+
+### What the page shows
+
+A Firefox page on the remote desktop with one CSS cursor per area, the test Chrome's mouse moved to each:
+
+| Cursor on the host | What the page got |
+|---|---|
+| arrow, text beam, hand, three resize arrows, grab, crosshair, not-allowed | The theme's own 24x24 picture and hotspot, each time |
+| wait (animated) | The theme's frames, one after another, about 15 a second |
+| hidden by the app (`cursor: none`) | Hidden |
+| The page's own picture (20x20 ring, hotspot 10, 10) | A cut-out, 18x18 with hotspot 9, 9: the ring without its transparent corners, hard-edged |
+
+The video shows no cursor in this mode. An app's own picture reaches the page at the first pointer move after the
+change, not at the change (Hyprland overlays such a cursor into a copy only once the pointer has moved).
+
+Scaled video: with the window at 0.61, 0.35 and 0.84 of the stream's size the 24 pixel beam was drawn 15, 8 and 20
+pixels wide with its hotspot scaled the same way.
+
+### Numbers
+
+How long a change of shape takes: the pointer was moved between the arrow area and the text area 40 times; timed from
+the page sending the move to the page setting the new cursor.
+
+| | Median | 95th percentile |
+|---|---|---|
+| Move sent to new shape set | 29.8 ms | 31.9 ms |
+| Of which the host looking (change noticed to message sent) | 1.2 ms | 12.0 ms |
+
+Nothing missed in 40. The rest is the round trip and Firefox reacting. The first time a theme picture is needed
+the look takes longer (up to about 65 ms for the animated cursor with 153 theme pictures to try).
+
+How far the browser's cursor is from the host's pointer during fast movement: the page moved the pointer round a
+circle at a fixed speed, as a mouse would, and compared each position the host reported (Hyprland polled every 8 ms)
+with where the browser's cursor was when the report arrived. So these figures hold the trip there and back; the
+host's pointer is about half as far behind.
+
+| Speed | Apart, median | Apart, 95th percentile | Age of the reported position, median |
+|---|---|---|---|
+| 500 px/s | 10.8 px | 30.4 px | 21.6 ms |
+| 2000 px/s | 46.5 px | 69.2 px | 23.2 ms |
+| 5000 px/s | 127.8 px | 315 px | 25.7 ms |
+
+An earlier run over a terminal gave 14.6, 58.8 and 144.9 px at the median with the position 29 ms old. This is the
+delay the cursor used to show and no longer does: in the old mode the pointer on screen trails the hand by the input
+delay below, 31 ms on this link, which at 2000 px/s is about 60 px. What still trails is the desktop's reaction
+(hover, a window being dragged).
+
+Mouse locked ("Lock mouse (raw)"): the page draws the cursor itself. From (600, 500), 40 moves of (+10, +5) put the
+drawn cursor at (1000, 700) at once, before any report from the host, and it stayed there once the host had caught
+up. Pushed past the right edge it stops at the edge with the host's pointer.
+
+The old mode against the same sender (page without `?cursor=local`): "Measure input delay" found the cursor in the
+video 20 times out of 20, input to presented 24.1 ms at the median, input to display 30.6 ms.
+
+### Host cost while the pointer moves
+
+`trial/motion_bench.py`: a client that moves the pointer round a circle 250 times a second for 15 s and takes the
+video, on the private Hyprland, restarted before every run. Two to four runs each, on two occasions; the desktop
+shows a terminal with a running clock unless it says "still screen".
+
+| Desktop | Cursor | Frames captured a second | Hyprland CPU | Sender CPU |
+|---|---|---|---|---|
+| No cursor plane (the live desktop today) | in the video | 117 to 120 | 6% | 12 to 13% |
+| No cursor plane | asked for hidden | 118 | 6% | 14% |
+| Cursor plane | in the video | 87.5 to 88.7 | 4 to 5% | 9 to 11% |
+| Cursor plane | drawn by the browser | 86.4 to 88.9 | 4 to 5% | 10 to 13% |
+| Cursor plane, frame on every move (`AQ_HEADLESS_CURSOR_PLANE=2`) | either | 119.6 to 119.9 | as without a plane | as without a plane |
+| No cursor plane, still screen | in the video | 117.7 to 119.7 | 5% | 12 to 13% |
+| Cursor plane, still screen | in the video | 61.5 to 62.7 | 2 to 3% | 7 to 8% |
+| Cursor plane, still screen | drawn by the browser | 62.5 to 62.6 | 2% | 7 to 8% |
+
+CPU is percent of one core. The GPU's busy figure covers the whole GPU, which the live desktop shares: 5 to 10
+points lower with the cursor plane in both sets of runs (22 to 27% against 13 to 20%, and later, with another
+session playing video on the live desktop, 34 to 36% against 29 to 31%).
+
+What it says:
+
+- The saving comes from the cursor plane, not from who draws the cursor. Without a plane every pointer move makes
+  Hyprland repaint the screen, 120 times a second; asking the portal to hide the cursor changes nothing there. With
+  the plane a move repaints nothing, the capture delivers about a quarter fewer frames, and Hyprland and the sender
+  use about a fifth less CPU. Whether the copy then has the cursor overlaid (in the video) or not (local) costs the
+  same.
+- On a still screen the capture still delivers about 62 frames a second while the pointer moves, all the same
+  picture: Hyprland commits the output for the cursor plane and every commit feeds the screen cast. They cost
+  little to encode but they are not needed. Not sending repeats is left for later.
+- One early run with the plane and the local cursor gave 57 frames a second on the clock desktop; it did not happen
+  again in six more runs.
+- `fps_sent` in these results is not a video figure (it reads 100 in every mode); use `fps_captured`.
+
+### Limits
+
+- It needs the cursor plane: an aquamarine build with the new patch and Hyprland started with
+  `AQ_HEADLESS_CURSOR_PLANE=1`. The live desktop has neither yet. Without them the cursor stays in the video and
+  the page is told "hidden".
+- A cursor that is in no theme (a game's, an X11 app's with its own theme) is a cut-out: right in outline, hard at
+  the edge, and any of its pixels that matched the screen behind it are missing. It arrives one pointer move late.
+- One output at 0, 0 with scale 1 is assumed, and XCursor themes (not hyprcursor ones).
+- A cursor larger than 128 CSS pixels after scaling is replaced by the browser's arrow (Chrome's limit).
+- With the mouse locked the position reports go over the WebSocket, not as datagrams.
+- "Measure input delay" needs the cursor in the video, so it works only without `?cursor=local`.
+- The cursor session's own picture, should a compositor ever fill it, is used as it is. That path is untested.
+
 ## Run 26: what holds full-screen video at about 80 fps (tailnet, proxmini, Hyprland), 30 Nov 2026
 
 Nothing does. Big Buck Bunny on YouTube is a 60 fps film, and Firefox attaches exactly 60 new buffers a second to its
