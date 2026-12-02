@@ -90,6 +90,7 @@ class FlowControl:
         self.losses = 0                                # frames the viewer could not rebuild, since the last tick
         self.bytes_acked = 0
         self.decreases = 0
+        self.floor_followed = 0.0     # how far the floor last moved up (_follow_path), so a test can tell a path from a transfer
 
     # Events
 
@@ -281,6 +282,9 @@ class FlowControl:
         shift = self.floor_ms() - old
         self.queue_samples = collections.deque((at, max(0.0, q - shift)) for at, q in self.queue_samples)
         self.recent_queue_ms = max(0.0, self.recent_queue_ms - shift)
+        # A competing transfer that holds the queue flat and then stops looks like a longer path. If the floor
+        # moved, the stream will not cut again for that queue, so the competing-transfer test has to see this.
+        self.floor_followed = shift
 
     def backlog_ms(self, now=None):
         """Age of the oldest frame not yet acknowledged, less the time it needed just to be sent."""
@@ -383,4 +387,5 @@ class FlowControl:
             "unacked": len(self.unacked),
             "skipping": self.skipping,
             "decreases": self.decreases,
+            "floorFollowedMs": round(self.floor_followed, 1),
         }

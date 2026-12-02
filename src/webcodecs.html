@@ -370,7 +370,9 @@ function onMessage(event) {
 // One encoded frame, from either the WebSocket or the datagram session.
 function handleFrame(key, rawTimestamp, bytes) {
   const now = performance.now();
+  // The host sends running time in microseconds; it is also the key the meter looks the arrival up by.
   const timestamp = Math.round(rawTimestamp);
+  if (!Number.isFinite(timestamp)) return;
   if (net.lastArrival) net.gaps.push([now, now - net.lastArrival]);
   // First frame after a reconnect: how long the picture was frozen, from the last frame before the drop.
   if (net.frozenSince) { net.outages.push(+(now - net.frozenSince).toFixed(0)); net.frozenSince = 0; }

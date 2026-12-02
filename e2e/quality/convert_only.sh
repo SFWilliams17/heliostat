@@ -37,5 +37,6 @@ o = ref.frame(n)
 original = o[:luma], o[luma:luma + luma // 4], o[luma + luma // 4:]
 print(f'frame {n:3} {q.PARTS[n // q.PART]:10} vs source: GPU {compare(gpu, original)}   software {compare(soft, original)}')
 PY
+  python3 "$QUALITY_TOOLS/colour_ref.py" shot.png shot.nv12
   sleep 0.37
 done

@@ -52,7 +52,10 @@ python3 sender_ws.py --set-password
 python3 sender_ws.py --encoder va --codec hevc --bitrate 16000
 ```
 
-The example and service select the GPU encoder explicitly. With no flags the CLI uses x264/H.264 with an 8000 kbit/s ceiling.
+The example and service select the GPU encoder explicitly. With no flags the CLI uses x264/H.264 (for testing on a
+machine with no GPU) with the same 16000 kbit/s ceiling, and listens on 127.0.0.1 only; `--bind 0.0.0.0` listens on
+every address. `--encoder-prop` sets encoder properties: a name already set is replaced, and one named twice is an
+error.
 
 Then open `https://<host>:8082` in Chrome. Without `--cert` and `--key` the sender makes a self-signed certificate on
 first start, and Chrome warns about it once for the page. Datagrams still work: Chrome does not carry that exception

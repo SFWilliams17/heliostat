@@ -73,6 +73,7 @@ class SteadyWindow(QuicCongestionControl):
         self.congestion_window = self.WINDOW_BYTES
         self.lost_packets = 0
         self.max_in_flight = 0
+        self.max_burst = 0          # most packets handed to QUIC between two transmit() calls, since the last report
 
     def on_packet_acked(self, *, now, packet):
         self.bytes_in_flight -= packet.sent_bytes
@@ -320,6 +321,11 @@ class DatagramSession:
                     self.protocol.h3.send_datagram(self.stream_id, packet)
                     self.sent_packets += 1
                 self.protocol.transmit()
+                # What aioquic's pacer is given at once (its own burst is min(window / 4, 16 packets)), so the
+                # spacing of a key frame can be measured before any pacing is added.
+                cc = getattr(getattr(self.protocol._quic, "_loss", None), "_cc", None)
+                if hasattr(cc, "max_burst"):
+                    cc.max_burst = max(cc.max_burst, len(part))
         except Exception as error:  # connection gone between the check and the send
             print(f"datagrams: send failed: {error}", flush=True)
             self.end()
@@ -341,6 +347,8 @@ class DatagramSession:
             out["quicLost"] = cc.lost_packets
             out["maxInFlight"] = cc.max_in_flight
             cc.max_in_flight = cc.bytes_in_flight
+            out["maxBurst"] = getattr(cc, "max_burst", None)
+            cc.max_burst = 0
         return out
 
     def send_packet(self, packet):

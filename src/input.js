@@ -121,9 +121,15 @@ export function setupInput({ video, send, controls }) {
   // Controls: fullscreen with Keyboard Lock, and Pointer Lock with raw (unaccelerated) motion.
   const fullscreen = document.createElement('button');
   fullscreen.textContent = 'Fullscreen + keyboard lock';
+  // keyboard.lock() can fail while fullscreen succeeds, and leaving fullscreen releases it, so the report is
+  // whether the lock call succeeded and fullscreen still holds.
+  let keyboardLock = false;
   fullscreen.onclick = async () => {
     await document.documentElement.requestFullscreen();
-    if (navigator.keyboard && navigator.keyboard.lock) await navigator.keyboard.lock();
+    keyboardLock = false;
+    if (navigator.keyboard && navigator.keyboard.lock) {
+      try { await navigator.keyboard.lock(); keyboardLock = true; } catch { /* refused: fullscreen only */ }
+    }
     video.focus();
   };
   const mouse = document.createElement('button');
@@ -134,7 +140,7 @@ export function setupInput({ video, send, controls }) {
   };
   controls.append(fullscreen, mouse);
   window.heliostat.input = { get pointerLocked() { return locked(); },
-    get keyboardLocked() { return !!document.fullscreenElement; } };
+    get keyboardLocked() { return keyboardLock && !!document.fullscreenElement; } };
 }
 
 // Input-to-display test. Moves the host pointer between two empty spots on the screen and watches the video element

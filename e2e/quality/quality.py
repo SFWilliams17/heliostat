@@ -41,7 +41,9 @@ def cbr(codec, kbps, extra=""):
 
 
 def cqp(codec, qp):
-    return {"codec": codec, "kbps": 100000, "extra": f"rate-control=cqp qpi={qp} qpp={qp}", "correct": False}
+    # No bitrate: with a rate control other than cbr the sender leaves it out. These rows used to ask for 100 Mbit/s
+    # and got a CBR run, because the extra properties were appended after rate-control=cbr.
+    return {"codec": codec, "kbps": 0, "extra": f"rate-control=cqp qpi={qp} qpp={qp}", "correct": False}
 
 
 SETTINGS = {}
@@ -82,12 +84,13 @@ def frame_number(frame):
 
 
 async def record(smoke, sender, password, setting, seconds, warmup, path):
-    arguments = ["--encoder", "va", "--codec", setting["codec"], "--bitrate", str(setting["kbps"]), "--no-adapt",
-                 "--no-audio", "--no-datagrams"]
+    arguments = ["--encoder", "va", "--codec", setting["codec"], "--no-adapt", "--no-audio", "--no-datagrams"]
+    if setting["kbps"]:
+        arguments += ["--bitrate", str(setting["kbps"])]
     if not setting["correct"]:
         arguments.append("--no-bitrate-correction")
     if setting["extra"]:
-        arguments += ["--x264", setting["extra"]]
+        arguments += ["--encoder-prop", setting["extra"]]
     await sender.start(arguments)
     reports, frames, sizes = [], 0, []
     jar = aiohttp.CookieJar(unsafe=True)
@@ -124,7 +127,10 @@ async def record(smoke, sender, password, setting, seconds, warmup, path):
                 elif message.type != aiohttp.WSMsgType.BINARY:
                     raise RuntimeError(f"the socket closed: {message}")
         await ws.close()
-    encoder = [line for line in sender.log().splitlines() if line.startswith("encoder:")]
+    lines = sender.log().splitlines()
+    # "encoder set:" is read back from the element, "encoder:" is only the launch string; record the read-back.
+    encoder = ([line for line in lines if line.startswith("encoder set:")]
+               or [line for line in lines if line.startswith("encoder:")])
     await sender.stop()
     return {"frames": frames, "seconds": seconds, "target_kbps": setting["kbps"],
             "kbps": round(sum(sizes) * 8 / seconds / 1000),

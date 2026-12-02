@@ -96,11 +96,14 @@ ENCODE_PIPELINE = (
 
 
 # Encoders, the converter that feeds each, and the raw caps between them. Every encoder is set for low delay:
-# no B-frames, no look-ahead, constant bitrate, one long key frame interval (the page asks for a key frame when it
-# needs one).
-ENCODERS = {
-    "x264": "x264enc tune=zerolatency speed-preset={preset} bitrate={bitrate} key-int-max=3600",
-    "va": "{va} rate-control=cbr bitrate={bitrate} key-int-max=1024 b-frames=0 ref-frames=1 target-usage=7",
+# no B-frames, no look-ahead, one long key frame interval (the page asks for a key frame when it needs one).
+# A VA encoder is constant bitrate unless --encoder-prop sets another rate control. The extra properties used to
+# be appended after rate-control=cbr, and GStreamer's parser applies each as it reads it, so the second value won
+# and a constant-QP run was still CBR. The properties are now a dict, one value a name (encoder_properties), and
+# the line after "encoder set:" in the log is read back from the element.
+ENCODER_DEFAULTS = {
+    "x264": (("tune", "zerolatency"), ("key-int-max", 3600)),
+    "va": (("rate-control", "cbr"), ("key-int-max", 1024), ("b-frames", 0), ("ref-frames", 1), ("target-usage", 7)),
 }
 # HEVC needs the GPU encoder; it matches H.264 at half the bitrate or less and encodes faster (measured on an
 # AMD Radeon 780M). Viewers whose Chrome cannot decode it get H.264.
@@ -117,6 +120,67 @@ def _number(value, limit):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not -limit <= value <= limit:
         raise ValueError(f"not a number within {limit}: {value!r}")
     return value
+
+
+def parse_properties(text):
+    """'name=value name2=value2' as [(name, value)]. ValueError for a name given twice, or a word that is not
+    name=value."""
+    properties, seen = [], set()
+    for word in shlex.split(text):
+        name, separator, value = word.partition("=")
+        if not separator or not name or not value or name in seen:
+            raise ValueError(f"not an encoder property, or named twice: {word!r} in {text!r}")
+        seen.add(name)
+        properties.append((name, value))
+    return properties
+
+
+def encoder_properties(encoder, codec, bitrate, preset, extra):
+    """The element's name and its properties, each name once. `extra` (--encoder-prop) replaces a default of the
+    same name, so rate-control=cqp replaces cbr instead of following it. With a rate control other than cbr the
+    bitrate is left out, and asking for one as well is an error: a QP run that also set it was a CBR run."""
+    element = "x264enc" if encoder == "x264" else VA_ELEMENTS[codec]
+    properties = dict(ENCODER_DEFAULTS[encoder])
+    if encoder == "x264":
+        properties["speed-preset"] = preset
+    properties["bitrate"] = int(bitrate)
+    overrides = parse_properties(extra)
+    names = {name for name, _value in overrides}
+    if "bitrate" in names and any(name == "rate-control" and value != "cbr" for name, value in overrides):
+        raise ValueError(f"bitrate and a rate control other than cbr, in {extra!r}")
+    for name, value in overrides:
+        properties[name] = int(value) if re.fullmatch(r"-?\d+", value) else value
+    if properties.get("rate-control") not in (None, "cbr"):
+        properties.pop("bitrate", None)
+    return element, properties
+
+
+def encoder_description(encoder, codec, bitrate, preset, extra, profile):
+    """The encode bin's launch description. The log prints this, then the values read back from the element."""
+    element, properties = encoder_properties(encoder, codec, bitrate, preset, extra)
+    # GStreamer's launch syntax takes double quotes around a value with spaces in it.
+    words = " ".join(f'{name}="{value}"' if re.search(r"\s", str(value)) else f"{name}={value}"
+                     for name, value in properties.items())
+    return ENCODE_PIPELINE.format(encoder=f"{element} {words}",
+                                  encoded_caps=ENCODED_CAPS[codec].format(profile=profile))
+
+
+def read_encoder(element):
+    """The encoder's properties as the element holds them, not as the launch string asked: a value it refused
+    shows as the one it kept. [] when the element cannot be read (a stand-in in a test)."""
+    if element is None or not hasattr(element, "list_properties"):
+        return []
+    read = []
+    for spec in element.list_properties():
+        try:
+            value = element.get_property(spec.name)
+        except Exception:
+            continue
+        if value is None:
+            continue
+        nick = getattr(value, "value_nick", None)
+        read.append(f"{spec.name}={nick if nick is not None else value}")
+    return read
 
 
 class Capture:
@@ -478,17 +542,14 @@ class Session:
 
     def start(self):
         args = self.args
-        defaults = ENCODERS[args.encoder].format(preset=args.preset, bitrate=self.encoder_kbps(self.level_kbps),
-                                                 va=VA_ELEMENTS[self.codec]).split()
-        # Preserve the caller's GStreamer quoting, but don't set a default and then set its override as well.
-        overrides = {token.split("=", 1)[0] for token in shlex.split(args.x264) if "=" in token}
-        encoder = " ".join([defaults[0], *(p for p in defaults[1:] if p.split("=", 1)[0] not in overrides),
-                            args.x264]).rstrip()
-        description = ENCODE_PIPELINE.format(encoder=encoder,
-                                             encoded_caps=ENCODED_CAPS[self.codec].format(profile=args.profile))
+        description = encoder_description(args.encoder, self.codec, self.encoder_kbps(self.level_kbps),
+                                          args.preset, args.x264, args.profile)
         print("encoder:", description, flush=True)
         encode = Gst.parse_bin_from_description(description, True)
         self.encoder = encode.get_by_name("enc")
+        read_back = read_encoder(self.encoder)
+        if read_back:
+            print("encoder set:", " ".join(read_back), flush=True)
         self.sink = encode.get_by_name("sink")
         self.sink.connect("new-sample", self.on_sample)
         self.capture = self.captures.acquire(self, encode, self.screen)
@@ -744,16 +805,19 @@ class Session:
             frame = bytes(info.data)
         finally:
             buffer.unmap(info)
+        # The page keys each frame by this timestamp, so it is running time, not the encoder's raw one: VA and
+        # x264 shift timestamps (by 1000 hours, measured), and once the shift changes two frames share a key.
+        timestamp_us = self.frame_timestamp(sample, buffer)
         dt = self.dt
         if dt is not None:
             with self.lock:
                 self.pending -= 1  # no send completion to wait for on this path
                 if self.flow:
                     self.flow.on_send(frame_id, len(frame))
-            self.loop.call_soon_threadsafe(self.send_datagram_frame, dt, frame_id, frame, key, buffer.pts / 1000.0,
+            self.loop.call_soon_threadsafe(self.send_datagram_frame, dt, frame_id, frame, key, timestamp_us,
                                            captured_ns)
             return Gst.FlowReturn.OK
-        payload = HEADER.pack(1, FLAG_KEY if key else 0, 0, frame_id, buffer.pts / 1000.0) + frame
+        payload = HEADER.pack(1, FLAG_KEY if key else 0, 0, frame_id, timestamp_us) + frame
         if self.flow:
             with self.lock:
                 self.flow.on_send(frame_id, len(payload))
@@ -974,6 +1038,23 @@ class Session:
             self.record_stage(pad, buffer, stage)
         return Gst.PadProbeReturn.OK
 
+    def frame_timestamp(self, sample, buffer):
+        """Microseconds of running time for the page, from the segment the buffer was produced under (the
+        sample's, else the sink pad's sticky one), as record_stage does for the host's own timing."""
+        pts = buffer.pts
+        if pts == Gst.CLOCK_TIME_NONE:
+            return 0.0
+        segment = sample.get_segment()
+        if segment is None:
+            pad = self.sink.get_static_pad("sink") if self.sink else None
+            event = pad.get_sticky_event(Gst.EventType.SEGMENT, 0) if pad else None
+            segment = event.parse_segment() if event else None
+        if segment is not None:
+            running = segment.to_running_time(Gst.Format.TIME, pts)
+            if running != Gst.CLOCK_TIME_NONE:
+                pts = running
+        return pts / 1000.0
+
     def record_stage(self, pad, buffer, stage):
         """Capture stamps each frame with the pipeline's running time; x264enc shifts timestamps, so the pad's
         segment turns a timestamp back into running time before comparing it with the clock."""
@@ -1004,6 +1085,11 @@ class Session:
             probes, self.probe_results = self.probe_results, []
         stats = {"type": "host", "capturedFps": frames, "droppedForQueue": dropped, "probes": probes,
                  "encodedKbps": round(encoded * 8 / 1000)}
+        if self.screen is not None:
+            # The mode asked for, next to anything a click test reads from this report: the corners miss when the
+            # scale the compositor settled on and the page's devicePixelRatio differ (screen_mode.py).
+            stats["screen"] = {"width": self.screen.width, "height": self.screen.height,
+                               "refresh": self.screen.refresh, "scale": self.screen.scale}
         if self.flow:
             with self.lock:
                 stats["flow"] = self.flow.stats()
@@ -1127,8 +1213,9 @@ async def input_script(_request):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8082)
-    parser.add_argument("--bind", default="0.0.0.0",
-                        help="address to listen on; 127.0.0.1 keeps it off the LAN (Tailscale in userspace mode still reaches it)")
+    parser.add_argument("--bind", default="127.0.0.1",
+                        help="address to listen on (default 127.0.0.1, off the LAN; Tailscale in userspace mode still "
+                             "reaches it); 0.0.0.0 listens on every address")
     parser.add_argument("--set-password", action="store_true",
                         help="set the sign-in password (asks twice, or reads one line from stdin) and exit")
     parser.add_argument("--config-dir", default=str(web_auth.default_config_dir()),
@@ -1137,7 +1224,7 @@ def main():
     parser.add_argument("--key", default="", help="TLS private key (PEM) for --cert")
     parser.add_argument("--insecure-http", action="store_true",
                         help="plain HTTP, no TLS; only for testing through an SSH forward to localhost")
-    parser.add_argument("--bitrate", type=int, default=8000, help="kbit/s; the most flow control will use")
+    parser.add_argument("--bitrate", type=int, default=16000, help="kbit/s; the most flow control will use")
     parser.add_argument("--min-bitrate", type=int, default=500, help="kbit/s; the least flow control will go to")
     parser.add_argument("--bitrate-correction", action=argparse.BooleanOptionalAction, default=True,
                         help="measure what a VA encoder really sends and correct the figure it is given (rate_trim.py)")
@@ -1179,8 +1266,9 @@ def main():
                         help="wayland: inject mouse and keyboard through the compositor's virtual input protocols")
     parser.add_argument("--wayland-display", default="",
                         help="compositor socket to inject input into (default: $WAYLAND_DISPLAY)")
-    parser.add_argument("--encoder", choices=sorted(ENCODERS), default="x264",
-                        help="x264 on the CPU, or va for the GPU through VA-API (AMD, Intel)")
+    parser.add_argument("--encoder", choices=sorted(ENCODER_DEFAULTS), default="x264",
+                        help="x264 on the CPU (for testing on a machine with no GPU), or va for the GPU through "
+                             "VA-API, the encoder the project is built for")
     parser.add_argument("--preset", default="superfast", help="x264 speed preset")
     parser.add_argument("--convert", default="",
                         help="GStreamer element (with properties) that converts the captured frames; "
@@ -1190,8 +1278,15 @@ def main():
     parser.add_argument("--codec", choices=["h264", "hevc"], default="h264",
                         help="hevc (needs --encoder va): HEVC for viewers whose Chrome decodes it, H.264 for the rest")
     parser.add_argument("--profile", default="constrained-baseline", help="H.264 profile to ask the encoder for")
-    parser.add_argument("--x264", default="", help="extra encoder properties, for example 'threads=4'")
+    parser.add_argument("--encoder-prop", "--x264", dest="x264", default="",
+                        help="encoder properties, for example 'target-usage=4' or 'rate-control=cqp qpi=20 qpp=20'; "
+                             "a name already set is replaced, not appended, and naming one twice is an error "
+                             "(--x264 is the old name)")
     args = parser.parse_args()
+    try:
+        encoder_properties(args.encoder, args.codec, args.bitrate, args.preset, args.x264)
+    except ValueError as error:
+        parser.error(f"--encoder-prop: {error}")
     if args.codec == "hevc" and args.encoder != "va":
         parser.error("--codec hevc needs --encoder va")
     if bool(args.cert) != bool(args.key):

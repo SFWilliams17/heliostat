@@ -108,9 +108,19 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_va_overrides_replace_defaults_instead_of_setting_properties_twice(self):
         _, desc = self.encoder_description(encoder="va", x264="rate-control=cqp qpi=20 qpp=20 target-usage=1")
-        self.assertIn("rate-control=cqp qpi=20 qpp=20 target-usage=1", desc)
-        for name in ("rate-control", "target-usage", "bitrate"):
+        for words in ("rate-control=cqp", "qpi=20", "qpp=20", "target-usage=1"):
+            self.assertIn(words + " ", desc)
+        for name in ("rate-control", "target-usage"):
             self.assertEqual(desc.count(name + "="), 1)
+        self.assertNotIn("bitrate=", desc, "a constant-QP run sets no bitrate")
+
+    def test_encoder_properties_refuse_a_name_twice_and_a_bitrate_with_cqp(self):
+        for extra in ("target-usage=4 target-usage=1", "rate-control=cqp bitrate=5000", "qpi"):
+            with self.assertRaises(ValueError, msg=extra):
+                sender_ws.encoder_properties("va", "hevc", 8000, "superfast", extra)
+        _element, properties = sender_ws.encoder_properties("va", "hevc", 8000, "superfast", "target-usage=4")
+        self.assertEqual((properties["rate-control"], properties["bitrate"], properties["target-usage"]),
+                         ("cbr", 8000, 4))
 
     async def test_a_skipped_frame_is_encoded_but_has_no_transport_handoff(self):
         assert sender_ws is not None
