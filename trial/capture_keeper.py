@@ -65,16 +65,26 @@ class CaptureKeeper:
         return SOURCE.format(target=target, keepalive=self.keepalive_ms)
 
     def _open(self):
-        description = HEAD.format(source=self._source(), convert=self.convert, caps=self.caps)
+        try:
+            source = self._source()
+        except Exception:  # no cast (the desktop or its portal is away): leave nothing half open
+            capture, self.capture = self.capture, None
+            if capture is not None:
+                capture.stop()
+            raise
+        description = HEAD.format(source=source, convert=self.convert, caps=self.caps)
         print("capture pipeline:", description, flush=True)
         self.pipe = Gst.parse_launch(description)
         self.tee = self.pipe.get_by_name("tee")
         self.gate = self.pipe.get_by_name("gate")
         self.src = self.pipe.get_by_name("src")
-        # Linking a viewer's encoder sends a "reconfigure" event upstream, and pipewiresrc answers one by
-        # disconnecting from the cast and connecting again: the very thing this module exists to avoid (and it
-        # fails here with "unhandled format"). What the capture half delivers never depends on a viewer, so drop it.
-        self.tee.get_static_pad("sink").add_probe(Gst.PadProbeType.EVENT_UPSTREAM, self._drop_reconfigure)
+        # Linking a viewer's encoder, and the valve every time it opens or shuts, send a "reconfigure" event
+        # upstream. pipewiresrc answers one by disconnecting from the cast and connecting again, which frees every
+        # buffer: the very thing this module exists to avoid (and now and then it fails with "unhandled format").
+        # What the capture delivers never depends on a viewer, so the event is dropped before it reaches pipewiresrc.
+        # The probe must sit on the pad that sends it on (the valve's): a probe on pipewiresrc's own pad runs after
+        # the pad has already noted the request.
+        self.gate.get_static_pad("sink").add_probe(Gst.PadProbeType.EVENT_UPSTREAM, self._drop_reconfigure)
         bus = self.pipe.get_bus()
         bus.add_signal_watch()
         bus.connect("message::error", self._on_error, self.pipe)

@@ -69,8 +69,17 @@ class CaptureKeeperTest(unittest.TestCase):
         self.assertIsNone(self.keeper.pipe)
 
     def test_one_cast_serves_viewer_after_viewer(self):
-        for _ in range(12):
+        asked = []  # "reconfigure" events that reach the source: pipewiresrc would drop the cast and reconnect
+
+        def note(_pad, info):
+            if info.get_event().type == Gst.EventType.RECONFIGURE:
+                asked.append(1)
+            return Gst.PadProbeReturn.OK
+
+        for round_ in range(12):
             viewer = Viewer(self.keeper)
+            if round_ == 0:
+                self.keeper.src.get_static_pad("src").add_probe(Gst.PadProbeType.EVENT_UPSTREAM, note)
             self.assertEqual(len(viewer.frames(5)), 5)
             viewer.leave()
             self.assertTrue(self.keeper.gate.get_property("drop"), "frames are thrown away with no viewer")
@@ -78,6 +87,7 @@ class CaptureKeeperTest(unittest.TestCase):
         self.assertEqual(self.keeper.casts_opened, 1)
         self.assertEqual(self.errors(), [])
         self.assertFalse(self.keeper.broken)
+        self.assertEqual(asked, [], "viewers coming and going must not make the source renegotiate")
 
     @unittest.skipUnless(HAVE_X264, "needs x264enc")
     def test_every_viewer_starts_with_a_key_frame(self):
