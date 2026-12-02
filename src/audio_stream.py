@@ -28,6 +28,8 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst  # noqa: E402
 
+import capture_clock  # noqa: E402
+
 KIND_AUDIO = 9
 AUDIO = struct.Struct("<BIdHd")
 REDUNDANCY_BACK = 2
@@ -78,6 +80,7 @@ class AudioStream:
         self.restarts = 0
         self.last_us = -1.0
         self.offset_us = 0.0
+        self.anchor = capture_clock.Anchor()   # the same clock as the video's timestamps (capture_clock.py)
         # stop() comes from the sender's thread, errors and restarts from the GLib main loop's.
         self.lock = threading.Lock()
         self.stopped = False
@@ -118,13 +121,25 @@ class AudioStream:
         self.failing = False
         self.seq = (self.seq + 1) & 0xFFFFFFFF  # u32 in the packet; the page takes a jump back as a new start
         self.packets += 1
-        timestamp = buffer.pts / 1000.0 + self.offset_us
+        timestamp = self._capture_us(sink, buffer) + self.offset_us
         if timestamp <= self.last_us:  # the pipeline started again and its clock with it: keep time going forward
             self.offset_us += self.last_us + FRAME_MS * 1000 - timestamp
             timestamp = self.last_us + FRAME_MS * 1000
         self.last_us = timestamp
         self.on_packet(self.seq, timestamp, payload)
         return Gst.FlowReturn.OK
+
+    def _capture_us(self, sink, buffer):
+        """When the buffer was captured, on the clock the video's timestamps use; its pts if that cannot be had."""
+        pad = sink.get_static_pad("sink")
+        event = pad.get_sticky_event(Gst.EventType.SEGMENT, 0) if pad is not None else None
+        if event is not None and buffer.pts != Gst.CLOCK_TIME_NONE:
+            running = event.parse_segment().to_running_time(Gst.Format.TIME, buffer.pts)
+            if running != Gst.CLOCK_TIME_NONE:
+                us = self.anchor.us(self.pipe, running)
+                if us is not None:
+                    return us
+        return buffer.pts / 1000.0
 
     def _error(self, _bus, message):
         error, debug = message.parse_error()
@@ -144,6 +159,7 @@ class AudioStream:
                 self.restart_timer = None
                 return False
             self.restarts += 1
+            self.anchor.reset()   # a new start, a new running time
             self.pipe.set_state(Gst.State.NULL)
             if self.pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                 return True  # still not there: this timer tries again

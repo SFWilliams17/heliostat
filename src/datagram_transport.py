@@ -42,6 +42,7 @@ Datagrams to the page, besides video: u8 kind 7 = input applied (u32 events, u32
 kind 9 = audio (audio_stream.py has the layout).
 """
 import asyncio
+import collections
 import json
 import secrets
 import struct
@@ -113,6 +114,9 @@ MAX_DATAGRAM = 1150
 KIND_DATA, KIND_PARITY, KIND_ACK, KIND_LOST, KIND_INPUT, KIND_INPUT_ACK, KIND_DONE = 2, 3, 4, 5, 6, 7, 8
 INPUT_ACK = struct.Struct("<BIII")
 TOKEN_SECONDS = 30
+# Video packets aioquic may hold at once (see DatagramSession.priority): sound and input acknowledgements wait behind
+# at most this many, about 6 ms at 50 Mbit/s, and it is twice the pacer's burst so a burst never finds it empty.
+VIDEO_PENDING = 32
 
 
 def _galois():
@@ -298,11 +302,19 @@ class DatagramSession:
         self.last_frame = None      # id of the last frame sent here
         self.input = InputReceiver(owner.handle)
         self.input_datagrams = 0
+        # aioquic keeps one queue of datagrams. A key frame larger than the window would sit in it for a round
+        # trip or more, with sound and input acknowledgements behind it. So datagrams wait here instead: sound and
+        # acknowledgements first, and video only while aioquic holds fewer than VIDEO_PENDING packets. The
+        # protocol tops these up on every transmit (_Protocol.transmit), including its pacing timer's.
+        self.priority = collections.deque()
+        self.video = collections.deque()
 
     def end(self):
         """The session is over (the page closed it, or its connection ended): video goes back to the WebSocket."""
         if not self.closed:
             self.closed = True
+            self.priority.clear()
+            self.video.clear()
             if self.last_frame is not None:
                 # Nothing sent here will be acknowledged now. Flow control sends nothing while old frames wait
                 # for their acknowledgements, so left waiting they would stop the stream on the WebSocket too.
@@ -310,27 +322,46 @@ class DatagramSession:
             self.owner.detach_datagrams(self)
 
     def send_frame(self, frame_id, frame, key, timestamp_us):
-        """Call on the event loop thread. True once all data and parity have been handed to QUIC (not ACKed)."""
+        """Call on the event loop thread. True once all data and parity are queued to go out (not sent or ACKed)."""
         if self.closed:
             self.owner.on_datagram_done(frame_id)  # handed over just before the session ended: not sent, see end()
             return False
+        self.last_frame = frame_id
+        for part in frame_packets(frame_id, frame, key, timestamp_us):   # data, then parity
+            self.video.extend(part)
+        return self.flush()
+
+    def flush(self):
+        """Queue what is waiting into aioquic and send. False if the connection has gone."""
         try:
-            self.last_frame = frame_id
-            for part in frame_packets(frame_id, frame, key, timestamp_us):   # data, then parity
-                for packet in part:
-                    self.protocol.h3.send_datagram(self.stream_id, packet)
-                    self.sent_packets += 1
-                self.protocol.transmit()
-                # What aioquic's pacer is given at once (its own burst is min(window / 4, 16 packets)), so the
-                # spacing of a key frame can be measured before any pacing is added.
-                cc = getattr(getattr(self.protocol._quic, "_loss", None), "_cc", None)
-                if hasattr(cc, "max_burst"):
-                    cc.max_burst = max(cc.max_burst, len(part))
+            self.protocol.transmit()   # tops up through fill()
         except Exception as error:  # connection gone between the check and the send
             print(f"datagrams: send failed: {error}", flush=True)
             self.end()
             return False
-        return True
+        return not self.closed
+
+    def fill(self):
+        """Move waiting datagrams into aioquic's queue: all of sound and acknowledgements, then video up to
+        VIDEO_PENDING packets held there. Called by _Protocol.transmit; any error ends the session there."""
+        if self.closed:
+            return
+        quic = self.protocol._quic
+        while self.priority:
+            self.protocol.h3.send_datagram(self.stream_id, self.priority.popleft())
+            self.sent_packets += 1
+        pending = getattr(quic, "_datagrams_pending", None)
+        room = len(self.video) if pending is None else VIDEO_PENDING - len(pending)
+        moved = 0
+        while self.video and moved < room:
+            self.protocol.h3.send_datagram(self.stream_id, self.video.popleft())
+            self.sent_packets += 1
+            moved += 1
+        # What aioquic's pacer is given at once (its own burst is min(window / 4, 16 packets)), so the spacing of
+        # a key frame can be measured before any pacing is added.
+        cc = getattr(getattr(quic, "_loss", None), "_cc", None)
+        if moved and hasattr(cc, "max_burst"):
+            cc.max_burst = max(cc.max_burst, moved)
 
     def stats(self):
         """QUIC's view of the path, for the sender's report. Reads aioquic internals; any of them may be missing."""
@@ -338,7 +369,7 @@ class DatagramSession:
         loss = getattr(quic, "_loss", None)
         cc = getattr(loss, "_cc", None)
         out = {"sentPackets": self.sent_packets, "inputDatagrams": self.input_datagrams,
-               "pending": len(getattr(quic, "_datagrams_pending", ())),
+               "pending": len(getattr(quic, "_datagrams_pending", ())) + len(self.video) + len(self.priority),
                "rttMs": round(getattr(loss, "_rtt_smoothed", 0) * 1000, 1),
                "rttLatestMs": round(getattr(loss, "_rtt_latest", 0) * 1000, 1),
                "inFlight": getattr(cc, "bytes_in_flight", None),
@@ -361,13 +392,8 @@ class DatagramSession:
                 print(f"datagrams: dropping a {len(packet)} byte datagram, the most that fits is {MAX_DATAGRAM}",
                       flush=True)
             return
-        try:
-            self.protocol.h3.send_datagram(self.stream_id, packet)
-            self.sent_packets += 1
-            self.protocol.transmit()
-        except Exception as error:
-            print(f"datagrams: send failed: {error}", flush=True)
-            self.end()
+        self.priority.append(packet)
+        self.flush()
 
     def on_datagram(self, data):
         if len(data) < 2:
@@ -381,8 +407,8 @@ class DatagramSession:
                 return
             self.input_datagrams += 1
             if not self.closed:
-                self.protocol.h3.send_datagram(self.stream_id, INPUT_ACK.pack(KIND_INPUT_ACK, *applied))
-                self.protocol.transmit()
+                self.priority.append(INPUT_ACK.pack(KIND_INPUT_ACK, *applied))
+                self.flush()
             return
         if len(data) < 5:
             return
@@ -416,6 +442,17 @@ class _Protocol(QuicConnectionProtocol):
             return
         for h3_event in self.h3.handle_event(event):
             self._h3_event(h3_event)
+
+    def transmit(self):
+        """aioquic calls this after every event and on its timers (pacing, loss detection), so the sessions' own
+        queues are topped up whenever QUIC can send more."""
+        for session in list(getattr(self, "sessions", {}).values()):   # aioquic may transmit before __init__ ends
+            try:
+                session.fill()
+            except Exception as error:  # connection gone between the check and the send
+                print(f"datagrams: send failed: {error}", flush=True)
+                session.end()
+        super().transmit()
 
     def _end_session(self, stream_id):
         """The page closed the session but not the connection: a WebTransport session ends with its stream."""

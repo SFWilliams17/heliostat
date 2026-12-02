@@ -37,6 +37,7 @@ from gi.repository import GLib, Gst, GstVideo  # noqa: E402
 
 from mutter_capture import MutterCapture, node_serial  # noqa: E402
 from portal_capture import STREAM_PROPERTIES, PortalCapture  # noqa: E402
+import capture_clock  # noqa: E402
 import connection_limit  # noqa: E402
 import screen_mode  # noqa: E402
 import start_rate  # noqa: E402
@@ -521,20 +522,25 @@ class Session:
         # (rate_trim.py): the encoder is given target times trim.scale. The trim needs the frame rate in the
         # encoder's caps, so it is made when the first frame comes out.
         self.target_kbps = start
+        # A VA encoder told to use another rate control (--encoder-prop rate-control=cqp) has no bitrate to move or
+        # correct, so the frame gate, the trim and bitrate changes are off; flow control can still skip frames.
+        rate_control = dict(parse_properties(getattr(args, "x264", "") or "")).get("rate-control", "cbr")
+        self.constant_bitrate = args.encoder != "va" or rate_control == "cbr"
         # With a VA encoder, flow control lowers the output by leaving frames out before the encoder, and changes
         # the encoder's bitrate (its level) only for a big, lasting move: every change starves the picture for
         # about 1.5 s (frame_gate.py).
         self.gate = (FrameGate(args.bitrate, args.min_bitrate, start_kbps=start)
-                     if self.flow and args.encoder == "va" and args.frame_gate else None)
+                     if self.flow and args.encoder == "va" and args.frame_gate and self.constant_bitrate else None)
         self.level_kbps = self.gate.level_kbps if self.gate else start
         self.given_kbps = self.level_kbps
         self.keepalive_ms = KEEPALIVE_MS
         self.gate_dropped_seen = {"report": 0, "trim": 0}
-        self.trim_wanted = args.encoder == "va" and args.bitrate_correction
+        self.trim_wanted = args.encoder == "va" and args.bitrate_correction and self.constant_bitrate
         self.trim = None
         self.trim_timer = None
         self.encoded_bytes = 0  # what the encoder handed out since the last report, sent or skipped
         self.encoder_properties = None  # VA property readback on the first frame; not the bitstream's QPs
+        self.clock_anchor = capture_clock.Anchor()   # frame timestamps on the sound's clock (capture_clock.py)
         # Sound (audio_stream.py): Opus packets, the last few kept so each datagram can carry an earlier one too.
         self.audio = None
         self.audio_recent = {}
@@ -914,7 +920,7 @@ class Session:
         """Give the encoder the corrected figure for its level. Called with the lock held."""
         self.given_kbps = self.encoder_kbps(self.level_kbps)
         encoder = self.encoder  # stop() clears it from another thread
-        if encoder:
+        if encoder and self.constant_bitrate:
             encoder.set_property("bitrate", self.given_kbps)
 
     def adapt(self):
@@ -1039,8 +1045,9 @@ class Session:
         return Gst.PadProbeReturn.OK
 
     def frame_timestamp(self, sample, buffer):
-        """Microseconds of running time for the page, from the segment the buffer was produced under (the
-        sample's, else the sink pad's sticky one), as record_stage does for the host's own timing."""
+        """When the frame was captured, for the page: running time from the segment the buffer was produced under
+        (the sample's, else the sink pad's sticky one), as record_stage does for the host's own timing, then put on
+        the clock the sound's timestamps use (capture_clock.py), so the page can compare the two."""
         pts = buffer.pts
         if pts == Gst.CLOCK_TIME_NONE:
             return 0.0
@@ -1052,6 +1059,9 @@ class Session:
         if segment is not None:
             running = segment.to_running_time(Gst.Format.TIME, pts)
             if running != Gst.CLOCK_TIME_NONE:
+                us = self.clock_anchor.us(self.pipe, running)
+                if us is not None:
+                    return us
                 pts = running
         return pts / 1000.0
 

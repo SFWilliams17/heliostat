@@ -114,6 +114,19 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(desc.count(name + "="), 1)
         self.assertNotIn("bitrate=", desc, "a constant-QP run sets no bitrate")
 
+    async def test_a_constant_qp_encoder_has_no_gate_trim_or_bitrate_changes(self):
+        session = self.session(encoder="va", x264="rate-control=cqp qpi=20 qpp=20")
+        self.assertFalse(session.constant_bitrate)
+        self.assertIsNone(session.gate)
+        self.assertFalse(session.trim_wanted)
+        self.assertIsNotNone(session.flow, "flow control can still skip frames")
+        session.encoder = mock.Mock()
+        session.set_encoder_bitrate()
+        session.encoder.set_property.assert_not_called()
+        cbr = self.session(encoder="va")
+        self.assertTrue(cbr.constant_bitrate)
+        self.assertIsNotNone(cbr.gate)
+
     def test_encoder_properties_refuse_a_name_twice_and_a_bitrate_with_cqp(self):
         for extra in ("target-usage=4 target-usage=1", "rate-control=cqp bitrate=5000", "qpi"):
             with self.assertRaises(ValueError, msg=extra):
