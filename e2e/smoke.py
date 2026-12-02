@@ -584,6 +584,8 @@ async def match_viewer(results, browser, sender):
             results.check("the picture comes from one new capture, and the page did not take the change for a drop",
                           ok and sender.captures_started() == captures + 1 and shot["drops"] == before["drops"],
                           f"{sender.captures_started() - captures} captures started, {shot['drops']} drops")
+            if scale == 1.5:
+                await scaled_clicks(results, browser, shot)
         await pointer_round_trip(results, browser, shot)
     finally:
         await browser.call("Emulation.clearDeviceMetricsOverride")
@@ -644,6 +646,34 @@ async def decoder_recovery(results, browser, lose_request):
     results.check(name, ok, f"decoding again after {time.monotonic() - started:.1f} s, "
                             f"{shot.get('keyRequests', 0) - before['keyRequests']} key frame requests"
                   if ok else brief(shot))
+
+
+async def scaled_clicks(results, browser, shot):
+    """No preceding motion. The stream is in device pixels; hyprctl reports global logical coordinates."""
+    screen = screen_state()
+    if not screen or cursor_position() is None:
+        results.skip("clicks land at fractional scale", "no monitor or cursor position from hyprctl")
+        return
+    left, top, width, height = await browser.js(
+        "(() => { const r = document.querySelector('video').getBoundingClientRect();"
+        " return [r.left, r.top, r.width, r.height]; })()")
+    for name, fx, fy in (("centre", .5, .5), ("top left", .02, .08), ("bottom right", .98, .98),
+                         ("top right", .98, .08), ("bottom left", .02, .98)):
+        # Inset the upper corners below the page's controls. The fitted video fills this exact rectangle.
+        x, y = round(left + fx * width), round(top + fy * height)
+        target = (screen["x"] + round((x - left) * shot["width"] / width / screen["scale"]),
+                  screen["y"] + round((y - top) * shot["height"] / height / screen["scale"]))
+        for kind, buttons in (("mousePressed", 1), ("mouseReleased", 0)):
+            await browser.call("Input.dispatchMouseEvent", type=kind, x=x, y=y,
+                               button="left", buttons=buttons, clickCount=1)
+        pos = None
+        for _ in range(30):
+            pos = cursor_position()
+            if pos and max(abs(a - b) for a, b in zip(pos, target)) <= 2:
+                break
+            await asyncio.sleep(.1)
+        results.check(f"scaled click: {name}", pos is not None and max(abs(a - b) for a, b in zip(pos, target)) <= 2,
+                      f"expected {target}, cursor at {pos}")
 
 
 async def pointer_round_trip(results, browser, shot):

@@ -5,9 +5,9 @@
 // - Each datagram is filed under its frame. A frame is complete when every block has as many packets in, data and
 //   parity together, as it has data packets: any of them rebuild the block, and the missing data is worked out
 //   only then.
-// - Frames are handed on in order. A frame still incomplete when a later one is complete and 60 ms have passed, or
-//   200 ms after its first packet (a later frame's first packet, if none of its own came), is given up: the host is
-//   told, and the page waits for the next key frame.
+// - Frames are handed on in order. A stalled frame is given up after 200 ms without progress, or 60 ms if a
+//   later frame is complete. A partial frame has at most 500 ms in all, even if it is still arriving. The host
+//   is told of a loss and the page waits for the next key frame.
 // - Every frame handed on is acknowledged with a datagram, which feeds the host's flow control.
 // Input goes the other way as datagrams too (sendInput): see input_datagrams.py for the format. Each one carries the
 // pointer's latest state and every key, button and wheel event not yet acknowledged, and is sent again every
@@ -24,7 +24,8 @@ const RESEND_MS = 20;
 const INPUT_BYTES = 1000;   // keep each input datagram under Chrome's datagram size limit
 // Jitter delivers frames out of order; wait this long after a later frame completes before giving one up.
 const REORDER_MS = 60;
-const GIVE_UP_MS = 200;
+const GIVE_UP_MS = 200;        // no useful packet for this long
+const MAX_ASSEMBLY_MS = 500;   // even a frame making slow progress must not hold up the viewer indefinitely
 
 // GF(256) with the polynomial 0x11d: MUL[a << 8 | b] is a times b. COEF[r * MAX_BLOCK_DATA + j] is the coefficient
 // of a block's j-th data packet in its parity row r, built exactly as datagram_transport.py builds it.
@@ -214,15 +215,14 @@ export async function openDatagrams({ url, certHashes, onFrame, onLost, onAudio 
       // Is there a later frame already complete, and has the wait for this one run out?
       let laterSince = Infinity;
       for (const [id, c] of complete) if (id > next) laterSince = Math.min(laterSince, c.at);
-      // The frame's own first packet starts its 200 ms. If none of its packets came, the first packet of a later
-      // frame does: without that, a frame lost whole would be waited for as long as every frame after it stays
-      // incomplete, with nothing given up and no key frame asked for.
-      let firstAt = Infinity;
+      // A wholly missing frame takes its idle deadline from the first sign of a later one. For a partial
+      // frame only new packets needed by a short block count as progress, never duplicates or surplus parity.
       const partial = frames.get(next);
-      if (partial) firstAt = partial.firstAt;
-      else for (const f of frames.values()) firstAt = Math.min(firstAt, f.firstAt);
-      const stuck = now - firstAt > GIVE_UP_MS;
-      if ((laterSince !== Infinity && now - laterSince > REORDER_MS) || stuck) {
+      let progressAt = partial?.progressAt ?? Infinity;
+      if (!partial) for (const f of frames.values()) progressAt = Math.min(progressAt, f.firstAt);
+      const stalled = now - progressAt > GIVE_UP_MS;
+      const overtakenAndIdle = now - Math.max(laterSince, partial?.progressAt ?? -Infinity) > REORDER_MS;
+      if (overtakenAndIdle || stalled || (partial && now - partial.firstAt > MAX_ASSEMBLY_MS)) {
         if (first === null) first = next;
         frames.delete(next);
         stats.lost++;
@@ -309,27 +309,39 @@ export async function openDatagrams({ url, certHashes, onFrame, onLost, onAudio 
           stats.late++;
           continue;
         }
+        const receivedAt = performance.now();
         let f = frames.get(id);
         if (!f) {
           // got[b]: packets in for block b, data and parity; short: blocks with fewer in than their data packets.
           f = { key: (v.getUint8(1) & 1) === 1, dataCount, blocks, rows, length, timestamp: v.getFloat64(16, true),
-            size: pieceSize, last: lastSize, data: [], parity: [], got: new Uint16Array(blocks), short: blocks, firstAt: performance.now() };
+            size: pieceSize, last: lastSize, data: [], parity: [], got: new Uint16Array(blocks), short: blocks,
+            firstAt: receivedAt, progressAt: receivedAt };
           frames.set(id, f);
         } else if (f.dataCount !== dataCount || f.blocks !== blocks || f.length !== length || f.rows !== rows) {
           stats.bad++;
+          continue;
+        } else if (receivedAt - f.firstAt > MAX_ASSEMBLY_MS || receivedAt - f.progressAt > GIVE_UP_MS) {
+          // A timer need not have run while datagrams were queued. Don't revive an expired partial on arrival.
+          flush();
           continue;
         }
         const list = kind === KIND_DATA ? f.data : f.parity;
         if (list[index]) continue;   // a duplicate
         list[index] = payload;
         const b = index % blocks;
-        if (++f.got[b] === blockSize(f, b)) f.short--;
+        const needed = blockSize(f, b);
+        if (++f.got[b] <= needed) {
+          f.progressAt = receivedAt;
+          if (f.got[b] === needed) f.short--;
+        }
         if (f.short === 0) {
           const bytes = rebuild(f);
           frames.delete(id);
           if (bytes) {
             stats.framesIn++;
-            complete.set(id, { key: f.key, timestamp: f.timestamp, bytes, at: performance.now() });
+            const at = performance.now();
+            stats.lastAssemblyMs = +(at - f.firstAt).toFixed(2);
+            complete.set(id, { key: f.key, timestamp: f.timestamp, bytes, at });
           }
           flush();
         }

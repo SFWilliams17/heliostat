@@ -10,6 +10,7 @@ import asyncio
 import functools
 import http.server
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -24,7 +25,8 @@ except ImportError:
     aiohttp = None
 
 HERE = pathlib.Path(__file__).parent
-CHROMIUM = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+CHROMIUM = (os.environ.get("CHROMIUM") or shutil.which("chromium") or shutil.which("chromium-browser")
+            or shutil.which("google-chrome"))
 BTN_LEFT, BTN_RIGHT, KEY_LEFTSHIFT = 0x110, 0x111, 42
 
 PAGE = """<!doctype html><meta charset=utf-8>
@@ -167,6 +169,23 @@ class InputInChromeTest(ChromeTest):
         self.go(asyncio.sleep(0.2))
         messages = self.go(self.chrome.js(f"window.sent.filter((m) => m.type === '{kind}')"))
         return [(m.get("button", m.get("code")), m["down"]) for m in messages]
+
+    def test_first_click_at_fractional_scale(self):
+        self.go(self.chrome.goto("input_test.html"))
+        try:
+            self.go(self.chrome.call("Emulation.setDeviceMetricsOverride", width=1000, height=700,
+                                     deviceScaleFactor=1.5, mobile=False))
+            for x, y in ((1, 1), (798, 1), (400, 225), (1, 448), (798, 448)):
+                self.go(self.chrome.js("window.sent.length = 0"))
+                self.go(self.chrome.mouse("mousePressed", x, y, "left", 1))  # deliberately no mouseMoved
+                self.go(self.chrome.mouse("mouseReleased", x, y, "left", 0))
+                messages = self.go(self.chrome.js("window.sent"))
+                down = messages.index({"type": "button", "button": BTN_LEFT, "down": True})
+                self.assertGreater(down, 0)
+                self.assertEqual(messages[down - 1], {"type": "pointer", "x": round(x * 1920 / 800),
+                                                     "y": round(y * 1080 / 450)})
+        finally:
+            self.go(self.chrome.call("Emulation.clearDeviceMetricsOverride"))
 
     def test_second_button_while_the_first_is_held(self):
         # Chromium fires pointerdown for left, then only moves for right down and left up, then pointerup for right.

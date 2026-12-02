@@ -271,7 +271,43 @@ test('more losses than parity in a block: the frame is given up once a later one
   await s.end();
 });
 
-test('a frame that stays incomplete is given up 200 ms after its first packet', async () => {
+test('a 719 kB key frame arriving packet by packet at 25 Mbit/s is handed on intact', async () => {
+  const s = await open(), frame = randomBytes(719000);
+  for (const packet of packetize(1, frame, true, 0)) {
+    await advance(packet.length * 8 / 25000);
+    await s.feed(packet);
+  }
+  assert.deepEqual(s.got.lost, []);
+  assert.deepEqual(s.told(KIND_ACK), [1]);
+  assert.ok(s.got.frames[0].bytes.equals(frame));
+  assert.ok(s.stats.lastAssemblyMs > 200);
+  await s.end();
+});
+
+test('duplicates do not buy more time; even steady progress has an age limit', async () => {
+  const s = await open(), packets = packetize(1, randomBytes(30000), true, 0);
+  await s.feed(packets[0]);
+  await advance(150);
+  await s.feed(packets[0]);
+  await advance(70);
+  assert.deepEqual(s.got.lost, [1]);
+  const slow = packetize(2, randomBytes(30000), true, 0);
+  for (const p of slow.slice(0, 7)) { await s.feed(p); await advance(90); }
+  assert.deepEqual(s.got.lost, [1, 2]);
+  await s.end();
+});
+
+test('a late final packet does not revive a partial before the next timer tick', async () => {
+  const s = await open(), packets = packetize(1, randomBytes(500), true, 0);
+  await s.feed(packets[0]);
+  now += 220;   // the page was busy and its timer has not run
+  await s.feed(packets[1]);
+  assert.deepEqual(s.got.lost, [1]);
+  assert.deepEqual(s.got.frames, []);
+  await s.end();
+});
+
+test('a stalled frame is given up after 200 ms without progress', async () => {
   const s = await open();
   await s.feed(packetize(1, randomBytes(500), true, 0));
   await s.feed(packetize(2, randomBytes(7000), false, 0).slice(0, 3));

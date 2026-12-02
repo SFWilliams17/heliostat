@@ -52,6 +52,8 @@ python3 sender_ws.py --set-password
 python3 sender_ws.py --encoder va --codec hevc --bitrate 16000
 ```
 
+The example and service select the GPU encoder explicitly. With no flags the CLI uses x264/H.264 with an 8000 kbit/s ceiling.
+
 Then open `https://<host>:8082` in Chrome. Without `--cert` and `--key` the sender makes a self-signed certificate on
 first start, and Chrome warns about it once for the page. Datagrams still work: Chrome does not carry that exception
 over to WebTransport, so the sender gives the signed-in page the hash of a separate QUIC certificate (ECDSA P-256,

@@ -3,8 +3,9 @@
 
 The clip (gen_ref.sh) plays full screen in a loop. For each setting this starts a sender, reads its encoded video
 off the WebSocket as a viewer would, decodes the recording with ffmpeg, matches every decoded frame to the clip's
-frame by the number drawn in its corner, and scores the pairs: PSNR (numpy), SSIM (ffmpeg) and VMAF (the vmaf
-tool, if installed). It also keeps the host's own figures for the run: bitrate, frame rate, capture to sent.
+frame by the number drawn in its corner, and scores one copy of each reference ID in clip order: PSNR (numpy),
+SSIM (ffmpeg) and VMAF (the vmaf tool, if installed). Missing IDs are reported instead of ranking a partial loop.
+Bitrate and frame rate cover the recording; host timing windows distinguish encoding from transport handoff.
 
     sh e2e/quality/gen_ref.sh              once: makes ~/quality/ref.y4m (750 MB)
     sh e2e/quality/play.sh                 plays it full screen, and checks the screen against the clip
@@ -13,12 +14,12 @@ tool, if installed). It also keeps the host's own figures for the run: bitrate, 
 Needs ffmpeg, mpv, grim and numpy, a headless Hyprland at 1920x1080 and a GPU encoder. Each setting starts a
 sender and so a capture; read the warning at the top of e2e/smoke.py before running this on a desktop you use.
 chroma.py, matrix.py and convert_only.sh look into where colour is lost: see the top of each.
+The archived results-2026-12-01.jsonl used int16 squares and weighted repeats; don't compare its scores to these.
 """
 import argparse
 import asyncio
 import json
 import pathlib
-import re
 import secrets
 import shutil
 import subprocess
@@ -46,6 +47,7 @@ def cqp(codec, qp):
 SETTINGS = {}
 for _kbps in (8000, 16000, 30000, 50000, 80000):
     SETTINGS[f"hevc-cbr-{_kbps // 1000}"] = cbr("hevc", _kbps)
+SETTINGS["hevc-cbr-80-no-correction"] = {**cbr("hevc", 80000), "correct": False}
 for _kbps in (16000, 50000):
     SETTINGS[f"hevc-cbr-{_kbps // 1000}-tu4"] = cbr("hevc", _kbps, "target-usage=4")
     SETTINGS[f"hevc-cbr-{_kbps // 1000}-tu1"] = cbr("hevc", _kbps, "target-usage=1")
@@ -62,7 +64,9 @@ class Reference:
         assert header.startswith(b"YUV4MPEG2") and b"W1920 H1080" in header, header
         self.start = len(header)
         self.data = np.memmap(path, dtype=np.uint8, mode="r")
-        self.count = (len(self.data) - self.start) // (FRAME + 6)
+        self.count, trailing = divmod(len(self.data) - self.start, FRAME + 6)
+        if trailing or self.count != PART * len(PARTS):
+            raise ValueError(f"expected {PART * len(PARTS)} complete reference frames in {path}")
 
     def frame(self, n):
         at = self.start + n * (FRAME + 6) + 6
@@ -122,16 +126,27 @@ async def record(smoke, sender, password, setting, seconds, warmup, path):
         await ws.close()
     encoder = [line for line in sender.log().splitlines() if line.startswith("encoder:")]
     await sender.stop()
-    sent = [r["sent"] for r in reports if r.get("sent")]
-    return {"frames": frames, "seconds": seconds, "kbps": round(sum(sizes) * 8 / seconds / 1000),
+    return {"frames": frames, "seconds": seconds, "target_kbps": setting["kbps"],
+            "kbps": round(sum(sizes) * 8 / seconds / 1000),
             "fps": round(frames / seconds, 1), "largest_frame_kb": round(max(sizes) / 1000),
-            "capture_to_sent_avg_ms": round(sum(s["avg"] for s in sent) / len(sent), 2) if sent else None,
-            "capture_to_sent_p95_ms": max(s["p95"] for s in sent) if sent else None,
-            "encoder": encoder[-1] if encoder else ""}
+            "encoder": encoder[-1] if encoder else "",
+            "encoder_properties_at_first_frame": next((r["encoderAtFirstFrame"] for r in reports
+                                                       if "encoderAtFirstFrame" in r), None), **timings(reports)}
+
+
+def timings(reports):
+    """The host reports one-second windows; their p95s aren't a percentile over the run."""
+    result = {}
+    for stage in ("encoded", "handoff"):
+        windows = [r[stage] for r in reports if r.get(stage, {}).get("count")]  # older senders didn't count samples
+        n = sum(w["count"] for w in windows)
+        result[f"capture_to_{stage}_avg_ms"] = round(sum(w["count"] * w["avg"] for w in windows) / n, 2) if n else None
+        result[f"capture_to_{stage}_worst_window_p95_ms"] = max((w["p95"] for w in windows), default=None)
+    return result
 
 
 def mse(a, b):
-    d = a.astype(np.int16) - b
+    d = a.astype(np.int32) - b  # even 255**2 must fit before the float64 mean
     return float(np.mean(d * d, dtype=np.float64))
 
 
@@ -142,49 +157,65 @@ def psnr(value):
 def score(recording, reference, work):
     """Decode, pair each frame with the clip's, score. Returns the figures overall and for each part of the clip."""
     decoded, paired = work / "dec.yuv", work / "ref.yuv"
-    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                            "stream=codec_name,profile,pix_fmt,color_range,color_space,color_transfer,color_primaries",
-                            "-of", "json", str(recording)], capture_output=True, text=True).stdout
+    fields = "codec_name,profile,pix_fmt,color_range,color_space,color_transfer,color_primaries,chroma_location"
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", f"stream={fields}",
+                            "-of", "json", str(recording)], capture_output=True, text=True, check=True).stdout
     stream = (json.loads(probe).get("streams") or [{}])[0]
-    ffmpeg = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-i", str(recording), "-fps_mode", "passthrough",
-                               "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], stdout=subprocess.PIPE)
-    numbers, planes, unmatched = [], [], 0
+    decode = ["ffmpeg", "-loglevel", "error", "-i", str(recording), "-fps_mode", "passthrough",
+              "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]
+    # Keep the first decoded copy of each reference ID, at its canonical offset. In particular VMAF sees the
+    # same temporal order for every setting, regardless of where playback was when recording started.
+    seen, matched, unmatched = set(), 0, 0
+    planes = np.empty((reference.count, 3))
     luma = W * H
-    with open(decoded, "wb") as dec, open(paired, "wb") as ref:
+    with subprocess.Popen(decode, stdout=subprocess.PIPE) as ffmpeg, open(decoded, "wb") as dec, open(paired, "wb") as ref:
+        assert ffmpeg.stdout is not None
         while True:
             raw = ffmpeg.stdout.read(FRAME)
-            if len(raw) < FRAME:
+            if not raw:
                 break
+            if len(raw) != FRAME:
+                raise ValueError("short raw frame from ffmpeg")
             frame = np.frombuffer(raw, dtype=np.uint8)
             n = frame_number(frame)
             if n is None or n >= reference.count:
                 unmatched += 1
                 continue
+            matched += 1
+            if n in seen:
+                continue
+            seen.add(n)
             original = reference.frame(n)
-            numbers.append(n)
-            planes.append((mse(frame[:luma], original[:luma]),
-                           mse(frame[luma:luma + luma // 4], original[luma:luma + luma // 4]),
-                           mse(frame[luma + luma // 4:], original[luma + luma // 4:])))
+            planes[n] = (mse(frame[:luma], original[:luma]),
+                         mse(frame[luma:luma + luma // 4], original[luma:luma + luma // 4]),
+                         mse(frame[luma + luma // 4:], original[luma + luma // 4:]))
+            dec.seek(n * FRAME)
             dec.write(raw)
-            ref.write(original.tobytes())
-    ffmpeg.wait()
-    result = {"stream": stream, "matched": len(numbers), "unmatched": unmatched,
-              "distinct": len(set(numbers)), "repeats": len(numbers) - len(set(numbers))}
-    if not numbers:
-        return result
+            ref.seek(n * FRAME)
+            ref.write(original)
+    if ffmpeg.returncode:
+        raise RuntimeError("ffmpeg failed to decode the recording")
+    missing = sorted(set(range(reference.count)) - seen)
+    have_vmaf = shutil.which("vmaf") is not None
+    result = {"stream": stream, "matched": matched, "unmatched": unmatched, "distinct": len(seen),
+              "repeats": matched - len(seen), "missing_frame_ids": missing, "vmaf_available": have_vmaf}
+    if missing or not seen:
+        # Do not silently rank a row over an easier subset (or feed holes to a temporal metric).
+        decoded.unlink()
+        paired.unlink()
+        return {**result, "all": None}
     raw_input = ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{W}x{H}", "-r", "60"]
     ssim_log = work / "ssim.log"
-    subprocess.run(["ffmpeg", "-loglevel", "error", *raw_input, "-i", str(decoded), *raw_input, "-i", str(paired),
-                    "-lavfi", f"ssim=stats_file={ssim_log}", "-f", "null", "-"], check=True, cwd=work)
-    ssim = [float(re.search(r" Y:([0-9.]+)", line).group(1)) for line in ssim_log.read_text().splitlines()]
+    subprocess.run(["ffmpeg", "-loglevel", "error", *raw_input, "-i", decoded.name, *raw_input, "-i", paired.name,
+                    "-lavfi", "ssim=stats_file=ssim.log", "-f", "null", "-"], check=True, cwd=work)
+    ssim = [float(line.split(" Y:", 1)[1].split()[0]) for line in ssim_log.read_text().splitlines()]
     vmaf = None
-    if shutil.which("vmaf"):
+    if have_vmaf:
         out = work / "vmaf.json"
         subprocess.run(["vmaf", "-r", str(paired), "-d", str(decoded), "-w", str(W), "-h", str(H), "-p", "420",
                         "-b", "8", "--threads", "4", "--json", "-o", str(out), "-q"], check=True)
         vmaf = [f["metrics"]["vmaf"] for f in json.loads(out.read_text())["frames"]]
-    numbers = np.array(numbers)
-    planes = np.array(planes)
+    numbers = np.arange(reference.count)
 
     def figures(mask):
         if not mask.any():
@@ -235,9 +266,11 @@ async def run(args):
             with open(out / "results.jsonl", "a") as f:
                 f.write(json.dumps(result) + "\n")
             a = result.get("all") or {}
+            vmaf = a.get("vmaf", "–") if result.get("vmaf_available") else "unavailable"
             print(f"{name:20} {result.get('kbps', '-'):>7} kbit/s {result.get('fps', '-'):>5} fps  "
-                  f"PSNR-Y {a.get('psnr_y', '-')}  SSIM {a.get('ssim_y', '-')}  VMAF {a.get('vmaf', '-')}  "
-                  f"sent {result.get('capture_to_sent_avg_ms', '-')} ms  matched {result.get('matched', '-')}"
+                  f"PSNR-Y {a.get('psnr_y', '-')}  SSIM {a.get('ssim_y', '-')}  VMAF {vmaf}  "
+                  f"encoded {result.get('capture_to_encoded_avg_ms', '-')} ms  matched {result.get('matched', '-')}"
+                  f"  missing {len(result['missing_frame_ids']) if 'missing_frame_ids' in result else '-'}"
                   f"{'  ' + result['error'] if 'error' in result else ''}", flush=True)
             await asyncio.sleep(args.pause)
     finally:
@@ -253,7 +286,7 @@ def main():
     parser.add_argument("--e2e", default=str(here.parent), help="directory with smoke.py (its Sender is used)")
     parser.add_argument("--ref", default="~/quality/ref.y4m")
     parser.add_argument("--out", default="~/quality/out")
-    parser.add_argument("--seconds", type=float, default=6)
+    parser.add_argument("--seconds", type=float, default=8, help="recording duration (8 s is two reference loops)")
     parser.add_argument("--warmup", type=float, default=4)
     parser.add_argument("--pause", type=float, default=8, help="seconds between senders (each starts a capture)")
     parser.add_argument("--keep", action="store_true", help="keep the recordings")

@@ -268,6 +268,7 @@ function connect() {
   ws = sock;
   sock.onopen = () => {
     if (sock !== ws) return;
+    if (audio) audio.resetSession();
     window.heliostat.state = 'connected';
     lastMessageAt = net.connectedAt = performance.now();
     heardFromHost = false;
@@ -336,9 +337,9 @@ function onMessage(event) {
       openDatagrams({
         url: `https://${location.host}/wt?token=${encodeURIComponent(data.token)}`,
         certHashes: data.certHashes,
-        onFrame: (id, key, timestamp, bytes) => handleFrame(key, timestamp, bytes),
-        onLost: () => { askForKeyFrame(); },
-        onAudio: (seq, timestamp, bytes, copy) => { if (audio) audio.onPacket(seq, timestamp, bytes, copy); },
+        onFrame: (id, key, timestamp, bytes) => { if (offeredOn === ws) handleFrame(key, timestamp, bytes); },
+        onLost: () => { if (offeredOn === ws) askForKeyFrame(); },
+        onAudio: (seq, timestamp, bytes, copy) => { if (offeredOn === ws && audio) audio.onPacket(seq, timestamp, bytes, copy); },
       }).then((session) => {
         // The WebSocket may have dropped while this was opening. A session that belongs to an old socket must
         // not take the place of the current one: input would go to a host session that has ended.
@@ -461,14 +462,14 @@ setInterval(() => {
   const h = window.heliostat;
   const f = h.frames;
   const line = (label, s) => s ? `${label} avg ${s.avg}  p95 ${s.p95}  max ${s.max} ms` : `${label} –`;
-  const sent = h.host && h.host.sent;
   meter.textContent = [
     `${h.state}  WebCodecs  ${video.videoWidth}x${video.videoHeight} ${h.exact ? 'pixel for pixel' : 'scaled to fit'}  ${f.shownFps} fps shown`,
     line('decode           ', f.decode),
     line('receive → present', f.receiveToPresent),
     line('receive → display', f.receiveToDisplay),
-    sent ? `host capture → sent avg ${sent.avg}  p95 ${sent.p95}  max ${sent.max} ms  (${h.host.capturedFps} fps captured)` : 'host –',
-    `${h.host ? h.host.transport : '–'}` + (h.datagram ? ` (packets ${h.datagram.packets}, rebuilt ${h.datagram.recovered}, frames lost ${h.datagram.lost})` : '') +
+    line('host capture → encoded', h.host?.encoded) + (h.host ? `  (${h.host.capturedFps} fps captured)` : ''),
+    line('host capture → transport handoff', h.host?.handoff),
+    `${h.host ? h.host.transport : '–'}` + (dt?.stats.open ? ` (packets ${dt.stats.packets}, rebuilt ${dt.stats.recovered}, frames lost ${dt.stats.lost}, last assembly ${dt.stats.lastAssemblyMs ?? '–'} ms)` : '') +
       (h.datagramError ? `  datagrams unavailable: ${h.datagramError}` : ''),
     `link ${net.window.kbps} kbit/s  longest gap ${net.window.longestGapMs ?? '–'} ms  drops ${net.drops}` +
       (h.host && h.host.flow ? `  ack ${h.host.flow.ackMs} ms (floor ${h.host.flow.ackFloorMs})  queue ${h.host.flow.queueMs} ms  target ${h.host.flow.targetKbps} kbit/s  skipped ${h.host.droppedForQueue}` : ''),

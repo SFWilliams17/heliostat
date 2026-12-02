@@ -309,10 +309,10 @@ class DatagramSession:
             self.owner.detach_datagrams(self)
 
     def send_frame(self, frame_id, frame, key, timestamp_us):
-        """Call on the event loop thread."""
+        """Call on the event loop thread. True once all data and parity have been handed to QUIC (not ACKed)."""
         if self.closed:
             self.owner.on_datagram_done(frame_id)  # handed over just before the session ended: not sent, see end()
-            return
+            return False
         try:
             self.last_frame = frame_id
             for part in frame_packets(frame_id, frame, key, timestamp_us):   # data, then parity
@@ -323,6 +323,8 @@ class DatagramSession:
         except Exception as error:  # connection gone between the check and the send
             print(f"datagrams: send failed: {error}", flush=True)
             self.end()
+            return False
+        return True
 
     def stats(self):
         """QUIC's view of the path, for the sender's report. Reads aioquic internals; any of them may be missing."""

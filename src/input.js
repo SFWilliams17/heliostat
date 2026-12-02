@@ -56,18 +56,23 @@ export function setupInput({ video, send, controls }) {
 
   // pointerrawupdate fires as soon as the OS reports motion, before the next animation frame.
   const moveEvent = flags.get('raw') !== '0' && 'onpointerrawupdate' in video ? 'pointerrawupdate' : 'pointermove';
+  function sendPosition(e) {
+    const p = toStream(e.clientX, e.clientY);
+    if (!(p.x >= 0 && p.y >= 0 && p.x < p.vw && p.y < p.vh)) return false;
+    send({ type: 'pointer', x: p.x, y: p.y });
+    return true;
+  }
   video.addEventListener(moveEvent, (e) => {
     if (locked()) {
       if (e.movementX || e.movementY) send({ type: 'move', dx: e.movementX, dy: e.movementY });
-    } else {
-      const p = toStream(e.clientX, e.clientY);
-      if (p.x >= 0 && p.y >= 0 && p.x < p.vw && p.y < p.vh) send({ type: 'pointer', x: p.x, y: p.y });
-    }
+    } else sendPosition(e);
     if (held) syncButtons(e.buttons);   // after the position, so the button change lands where the pointer is
   });
   if (moveEvent !== 'pointermove') video.addEventListener('pointermove', (e) => { if (held) syncButtons(e.buttons); });
   video.addEventListener('pointerdown', (e) => {
     video.focus();
+    // A click need not be preceded by motion. Ignore a press in the letterbox rather than click the old position.
+    if (!locked() && !sendPosition(e)) return;
     // Keep this pointer's events coming here while a button is down, so a drag that ends off the video (over the
     // page's own buttons, or outside the window) still delivers its release.
     try { video.setPointerCapture(e.pointerId); } catch { /* not a pointer that can be captured */ }

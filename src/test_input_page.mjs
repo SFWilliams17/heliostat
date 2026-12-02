@@ -144,6 +144,20 @@ test('a release the page never saw is put right by the next press', () => {
   assert.deepEqual(p.buttons(), [[BTN_LEFT, true], [BTN_LEFT, false], [BTN_RIGHT, true]]);
 });
 
+test('a first unlocked click sends its scaled position before the button, without a move', () => {
+  for (const [x, y] of [[0, 0], [1279, 0], [640, 360], [0, 719], [1279, 719]]) {
+    const p = page();
+    p.video.getBoundingClientRect = () => ({ left: 10, top: 20, width: 1280, height: 720 });
+    p.pointer('pointerdown', 1, { clientX: x + 10, clientY: y + 20 });
+    assert.deepEqual(p.sent, [{ type: 'pointer', x: Math.round(x * 1.5), y: Math.round(y * 1.5) },
+      { type: 'button', button: BTN_LEFT, down: true }]);
+  }
+  const p = page();
+  p.document.pointerLockElement = p.video;
+  p.pointer('pointerdown', 1);
+  assert.deepEqual(p.sent, [{ type: 'button', button: BTN_LEFT, down: true }]);
+});
+
 test('a button change arrives after the position it happened at', () => {
   const p = page();
   p.pointer('pointerdown', 1, { button: 0 });
@@ -172,6 +186,8 @@ test('letterboxed video: positions are in stream pixels', () => {
   p.pointer('pointerrawupdate', 0, { clientX: 500, clientY: 500 });
   assert.deepEqual(p.sent, [{ type: 'pointer', x: 960, y: 540 }]);
   p.pointer('pointerrawupdate', 0, { clientX: 500, clientY: 100 });                          // in the top bar
+  p.pointer('pointerdown', 1, { clientX: 500, clientY: 100 });                               // in the top bar
+  p.pointer('pointerup', 0);
   assert.equal(p.sent.length, 1);
 });
 

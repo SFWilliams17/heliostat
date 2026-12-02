@@ -106,8 +106,9 @@ class AudioInChromeTest(AudioPage):
 
     def test_stream_that_starts_again_at_one_is_played(self):
         # What a reconnect does: the host makes a new stream numbered from 1, the page is the same one.
-        self.feed(1, 300)
+        self.feed(1, 80)
         before = self.stats()
+        self.go(self.chrome.js("window.audio.resetSession()"))
         self.feed(1, 200)
         stats = self.stats()
         self.assertEqual(stats["decoded"] - before["decoded"], 200, stats)

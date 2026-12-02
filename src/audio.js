@@ -9,11 +9,7 @@
 // times how long until the click comes out, from the audio clock. "To output" is when Chrome hands the click to the
 // sound device; "heard" adds the device's own latency as Chrome reports it.
 const WAIT_MS = 25;
-// A packet numbered this far behind the one expected is not a late one: the host's stream began again. Every
-// reconnect makes a new stream on the host that counts from 1 (and a very long one wraps at 2^32), while this page
-// and its count live on. Without this, sound stayed off after a reconnect until the new stream's numbers passed the
-// old one's, as long again as the old stream had run.
-const RESTART_BEHIND = 100;
+// Each new WebSocket owns a new audio stream. Within it the sequence numbers are unsigned 32-bit counters.
 
 export function createAudio({ send }) {
   const stats = { state: 'starting', packets: 0, recovered: 0, skipped: 0, late: 0, decoded: 0, errors: 0,
@@ -91,16 +87,19 @@ export function createAudio({ send }) {
   }
   setInterval(drain, 5);
 
+  function resetSession() {
+    if (next !== null) stats.restarts++;
+    pending.clear();
+    next = null;
+    missingSince = 0;
+  }
+
   // One packet: seq, timestamp in microseconds, Opus bytes. `copy` is true for the earlier packet a datagram carries.
   function onPacket(seq, timestamp, data, copy = false) {
     if (!copy) stats.packets++;
     if (next === null) next = seq;
-    if (seq < next - RESTART_BEHIND) {
-      stats.restarts++;
-      pending.clear();              // what is left of the old stream
-      missingSince = 0;
-      next = seq;
-    }
+    // Unwrap around next, so a delayed packet from just before 2^32 is late, not billions of packets ahead.
+    seq = next + ((seq - next) | 0);
     if (seq < next) { if (!copy) stats.late++; return; }
     if (pending.has(seq)) return;
     if (copy) stats.recovered++;
@@ -148,5 +147,5 @@ export function createAudio({ send }) {
   }
 
   setInterval(() => { if (ctx) stats.outputLatencyMs = +((ctx.outputLatency || 0) * 1000).toFixed(1); }, 1000);
-  return { stats, onPacket, resume, measureAudioDelay };
+  return { stats, onPacket, resetSession, resume, measureAudioDelay };
 }

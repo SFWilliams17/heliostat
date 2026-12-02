@@ -22,6 +22,7 @@ import asyncio
 import json
 import pathlib
 import re
+import shlex
 import statistics
 import struct
 import threading
@@ -98,8 +99,8 @@ ENCODE_PIPELINE = (
 # no B-frames, no look-ahead, constant bitrate, one long key frame interval (the page asks for a key frame when it
 # needs one).
 ENCODERS = {
-    "x264": "x264enc tune=zerolatency speed-preset={preset} bitrate={bitrate} key-int-max=3600 {extra}",
-    "va": "{va} rate-control=cbr bitrate={bitrate} key-int-max=1024 b-frames=0 ref-frames=1 target-usage=7 {extra}",
+    "x264": "x264enc tune=zerolatency speed-preset={preset} bitrate={bitrate} key-int-max=3600",
+    "va": "{va} rate-control=cbr bitrate={bitrate} key-int-max=1024 b-frames=0 ref-frames=1 target-usage=7",
 }
 # HEVC needs the GPU encoder; it matches H.264 at half the bitrate or less and encodes faster (measured on an
 # AMD Radeon 780M). Viewers whose Chrome cannot decode it get H.264.
@@ -469,6 +470,7 @@ class Session:
         self.trim = None
         self.trim_timer = None
         self.encoded_bytes = 0  # what the encoder handed out since the last report, sent or skipped
+        self.encoder_properties = None  # VA property readback on the first frame; not the bitstream's QPs
         # Sound (audio_stream.py): Opus packets, the last few kept so each datagram can carry an earlier one too.
         self.audio = None
         self.audio_recent = {}
@@ -476,9 +478,12 @@ class Session:
 
     def start(self):
         args = self.args
-        encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=self.encoder_kbps(self.level_kbps),
-                                                extra=args.x264,
-                                                va=VA_ELEMENTS[self.codec])
+        defaults = ENCODERS[args.encoder].format(preset=args.preset, bitrate=self.encoder_kbps(self.level_kbps),
+                                                 va=VA_ELEMENTS[self.codec]).split()
+        # Preserve the caller's GStreamer quoting, but don't set a default and then set its override as well.
+        overrides = {token.split("=", 1)[0] for token in shlex.split(args.x264) if "=" in token}
+        encoder = " ".join([defaults[0], *(p for p in defaults[1:] if p.split("=", 1)[0] not in overrides),
+                            args.x264]).rstrip()
         description = ENCODE_PIPELINE.format(encoder=encoder,
                                              encoded_caps=ENCODED_CAPS[self.codec].format(profile=args.profile))
         print("encoder:", description, flush=True)
@@ -486,8 +491,6 @@ class Session:
         self.encoder = encode.get_by_name("enc")
         self.sink = encode.get_by_name("sink")
         self.sink.connect("new-sample", self.on_sample)
-        both = Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST
-        self.encoder.get_static_pad("src").add_probe(both, self.stage_probe, "encoded")
         self.capture = self.captures.acquire(self, encode, self.screen)
         self.pipe = self.capture.pipe
         size = self.capture.size
@@ -686,11 +689,19 @@ class Session:
             return Gst.FlowReturn.OK
         buffer = sample.get_buffer()
         key = not buffer.has_flags(Gst.BufferFlags.DELTA_UNIT)
-        self.record_stage(sink.get_static_pad("sink"), buffer, "sent")
+        captured_ns = self.record_stage(sink.get_static_pad("sink"), buffer, "encoded")
         with self.lock:
             if key:
                 self.key_due = False
             self.encoded_bytes += buffer.get_size()
+            encoder = self.encoder
+            if self.args.encoder == "va" and self.encoder_properties is None and encoder is not None:
+                properties = {}
+                for name in ("rate-control", "target-usage", "bitrate", "qpi", "qpp"):
+                    if encoder.find_property(name) is not None:
+                        value = encoder.get_property(name)
+                        properties[name] = getattr(value, "value_nick", value)
+                self.encoder_properties = properties
             if self.trim_wanted and self.trim is None:
                 self.make_trim()
             if self.trim:
@@ -739,14 +750,15 @@ class Session:
                 self.pending -= 1  # no send completion to wait for on this path
                 if self.flow:
                     self.flow.on_send(frame_id, len(frame))
-            self.loop.call_soon_threadsafe(dt.send_frame, frame_id, frame, key, buffer.pts / 1000.0)
+            self.loop.call_soon_threadsafe(self.send_datagram_frame, dt, frame_id, frame, key, buffer.pts / 1000.0,
+                                           captured_ns)
             return Gst.FlowReturn.OK
         payload = HEADER.pack(1, FLAG_KEY if key else 0, 0, frame_id, buffer.pts / 1000.0) + frame
         if self.flow:
             with self.lock:
                 self.flow.on_send(frame_id, len(payload))
         future = asyncio.run_coroutine_threadsafe(self.ws.send_bytes(payload), self.loop)
-        future.add_done_callback(self.on_sent)
+        future.add_done_callback(lambda done: self.on_sent(done, captured_ns))
         return Gst.FlowReturn.OK
 
     # Datagram session events (called on the event loop thread)
@@ -793,8 +805,8 @@ class Session:
         with self.lock:
             self.lost_frames += 1
             if self.flow:
-                # Done with, but no delay sample: the page gives up 60 to 200 ms after the frame should have come,
-                # and that wait is its own timeout, not a queue. note_loss is how loss reaches the bitrate.
+                # Done with, but no delay sample: the page's reassembly timeout is not a queue.
+                # note_loss is how loss reaches the bitrate.
                 self.flow.on_done(frame_id)
                 self.flow.note_loss()
         self.want_key_frame()
@@ -895,9 +907,21 @@ class Session:
         self.gate_dropped_seen[reader] = self.gate.dropped
         return count
 
-    def on_sent(self, _future):
+    def record_handoff(self, captured_ns):
+        if captured_ns is not None:
+            elapsed = (time.monotonic_ns() - captured_ns) / 1e6
+            with self.lock:
+                self.stage_ms.setdefault("handoff", []).append(elapsed)
+
+    def send_datagram_frame(self, dt, frame_id, frame, key, timestamp_us, captured_ns):
+        if dt.send_frame(frame_id, frame, key, timestamp_us):
+            self.record_handoff(captured_ns)
+
+    def on_sent(self, future, captured_ns):
         with self.lock:
             self.pending -= 1
+        if not future.cancelled() and future.exception() is None:
+            self.record_handoff(captured_ns)
 
     # Host-side timing: how long after capture a frame reaches each stage.
 
@@ -954,17 +978,21 @@ class Session:
         """Capture stamps each frame with the pipeline's running time; x264enc shifts timestamps, so the pad's
         segment turns a timestamp back into running time before comparing it with the clock."""
         pipe = self.pipe
-        clock = pipe.get_clock() if pipe else None
+        clock = pipe.get_clock() if pipe is not None else None
         segment_event = pad.get_sticky_event(Gst.EventType.SEGMENT, 0)
-        if clock is None or segment_event is None or buffer.pts == Gst.CLOCK_TIME_NONE:
+        if pipe is None or clock is None or segment_event is None or buffer.pts == Gst.CLOCK_TIME_NONE:
+            return
+        stamped = segment_event.parse_segment().to_running_time(Gst.Format.TIME, buffer.pts)
+        if stamped == Gst.CLOCK_TIME_NONE:
             return
         if self.last_pts.get(stage) == buffer.pts:
             return
         self.last_pts[stage] = buffer.pts
-        stamped = segment_event.parse_segment().to_running_time(Gst.Format.TIME, buffer.pts)
-        elapsed = (clock.get_time() - pipe.get_base_time() - stamped) / 1e6
+        elapsed_ns = clock.get_time() - pipe.get_base_time() - stamped
+        captured_ns = time.monotonic_ns() - elapsed_ns  # carry only a timestamp across threads, not the Gst buffer
         with self.lock:
-            self.stage_ms.setdefault(stage, []).append(elapsed)
+            self.stage_ms.setdefault(stage, []).append(elapsed_ns / 1e6)
+        return captured_ns
 
     def report(self):
         with self.lock:
@@ -987,6 +1015,8 @@ class Session:
         if self.trim:
             stats["encoderScale"] = round(self.trim.scale, 2)
             stats["encoderPace"] = round(self.trim.pace, 2)
+        if self.encoder_properties is not None:
+            stats["encoderAtFirstFrame"] = self.encoder_properties
         stats["transport"] = "datagram" if self.dt else "websocket"
         if self.dt:
             try:
@@ -999,8 +1029,9 @@ class Session:
         for stage, samples in stages.items():
             samples.sort()
             stats[stage] = {
+                "count": len(samples),
                 "avg": round(statistics.fmean(samples), 2),
-                "p95": round(samples[max(0, int(len(samples) * 0.95) - 1)], 2),
+                "p95": round(samples[(95 * len(samples) - 1) // 100], 2),  # nearest rank
                 "max": round(samples[-1], 2),
             }
         self.send_json(stats)

@@ -88,8 +88,9 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
 
     def encoder_description(self, **changes):
         """The encoder description a session builds on start(), with GStreamer and the shared capture replaced."""
-        session = self.session(audio=False, input="none", preset="superfast", x264="", convert="", caps="",
-                               format="I420", profile="constrained-baseline", **changes)
+        defaults = dict(audio=False, input="none", preset="superfast", x264="", convert="", caps="",
+                        format="I420", profile="constrained-baseline")
+        session = self.session(**{**defaults, **changes})
         session.captures = mock.Mock()
         session.captures.acquire.return_value.size = (1920, 1080)
         with mock.patch.object(sender_ws.Gst, "parse_bin_from_description") as launch:
@@ -104,6 +105,55 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         for _ in range(int(seconds * 4)):
             self.clock += 0.25
             session.adapt()
+
+    async def test_va_overrides_replace_defaults_instead_of_setting_properties_twice(self):
+        _, desc = self.encoder_description(encoder="va", x264="rate-control=cqp qpi=20 qpp=20 target-usage=1")
+        self.assertIn("rate-control=cqp qpi=20 qpp=20 target-usage=1", desc)
+        for name in ("rate-control", "target-usage", "bitrate"):
+            self.assertEqual(desc.count(name + "="), 1)
+
+    async def test_a_skipped_frame_is_encoded_but_has_no_transport_handoff(self):
+        assert sender_ws is not None
+        session = self.session(encoder="va", adapt=False, bitrate_correction=False)
+        session.pending = sender_ws.MAX_PENDING_SENDS
+        sink = mock.Mock()
+        buffer = sink.emit.return_value.get_buffer.return_value
+        buffer.pts = 30_000_000
+        session.pipe = mock.Mock()
+        session.pipe.get_clock.return_value.get_time.return_value = 55_000_000
+        session.pipe.get_base_time.return_value = 20_000_000
+        segment = sink.get_static_pad.return_value.get_sticky_event.return_value.parse_segment.return_value
+        segment.to_running_time.return_value = buffer.pts
+        buffer.has_flags.return_value = True  # delta frame
+        buffer.get_size.return_value = 100
+        session.encoder = mock.Mock()
+        session.encoder.get_property.side_effect = {"rate-control": "cqp", "target-usage": 1,
+                                                    "bitrate": 8000, "qpi": 20, "qpp": 20}.__getitem__
+        session.on_sample(sink)
+        self.assertEqual(session.stage_ms, {"encoded": [5]})
+        self.assertEqual((session.dropped, session.frame_id), (1, 0))
+        self.assertEqual((session.encoder_properties or {}).get("rate-control"), "cqp")
+        buffer.map.assert_not_called()
+
+    async def test_only_successful_transport_handoffs_contribute_samples(self):
+        session = self.session()
+        captured = int(self.clock * 1e9) - 7_000_000
+        session.pending = 3
+        for state in ("ok", "failed", "cancelled"):
+            f = asyncio.get_running_loop().create_future()
+            if state == "ok":
+                f.set_result(None)
+            elif state == "failed":
+                f.set_exception(ConnectionError())
+            else:
+                f.cancel()
+            session.on_sent(f, captured)
+        self.assertEqual(session.pending, 0)
+        for ok in (False, True):
+            dt = mock.Mock()
+            dt.send_frame.return_value = ok
+            session.send_datagram_frame(dt, 1, b"frame", True, 0, captured)
+        self.assertEqual(session.stage_ms["handoff"], [7, 7])
 
     async def test_the_first_stream_starts_at_a_quarter_of_the_maximum(self):
         session = self.session(bitrate=16000)
