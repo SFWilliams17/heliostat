@@ -171,6 +171,14 @@ class ThemeTest(unittest.TestCase):
             self.assertEqual(load_theme("mine", 24, [base])[0].width, 24)
             self.assertEqual(load_theme("missing", 24, [base]), [])
 
+    def test_every_frame_of_an_animated_cursor_is_loaded(self):
+        frames = [arrow().bgra, bar().bgra, arrow().bgra]   # the third repeats the first
+        with tempfile.TemporaryDirectory() as base:
+            base = pathlib.Path(base)
+            (base / "mine/cursors").mkdir(parents=True)
+            (base / "mine/cursors/wait").write_bytes(xcursor_file([(12, 12, 12, 6, 6, f) for f in frames]))
+            self.assertEqual([c.bgra for c in load_theme("mine", 12, [base])], frames[:2])
+
 
 class ShapesTest(unittest.TestCase):
     def shape(self, value):

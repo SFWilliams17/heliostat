@@ -84,7 +84,9 @@ try {
   if (steps.has('shapes')) {
     for (const [name, [x, y]] of Object.entries(SPOTS)) {
       const p = await mouseTo(x, y);
-      await sleep(600);
+      await sleep(300);
+      await mouseTo(x + 1, y);   // a real mouse keeps moving; an app's own cursor is only seen after a move
+      await sleep(500);
       const shape = await saveShape(name);
       out({ step: 'shape', at: name, stream: [x, y], scale: +p.scale.toFixed(3), cursor: await json('window.heliostat.cursor'), shape });
     }
@@ -112,12 +114,12 @@ try {
   if (steps.has('distance')) {
     out({ step: 'round trip', ...(await evaluate('window.heliostat.measureRoundTrip(50)')) });
     for (const speed of [500, 2000, 5000])
-      out({ step: 'distance', ...(await json(`await window.heliostat.measureCursorDistance({ seconds: 6, speed: ${speed} })`)) });
+      out({ step: 'distance', ...JSON.parse(await evaluate(`window.heliostat.measureCursorDistance({ seconds: 6, speed: ${speed} }).then(JSON.stringify)`)) });
   }
 
   if (steps.has('change')) {
     const [ax, ay] = SPOTS.terminal, [bx, by] = SPOTS.edge;
-    out({ step: 'shape change', ...(await json(`await window.heliostat.measureShapeChange({ a: { x: ${ax}, y: ${ay} }, b: { x: ${bx}, y: ${by} }, count: 20 })`)) });
+    out({ step: 'shape change', ...JSON.parse(await evaluate(`window.heliostat.measureShapeChange({ a: { x: ${ax}, y: ${ay} }, b: { x: ${bx}, y: ${by} }, count: 20 }).then(JSON.stringify)`)) });
   }
 
   if (steps.has('locked')) {
@@ -138,12 +140,14 @@ try {
       for (let i = 0; i < 40; i++) { x += 10; y += 5; await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, movementX: 10, movementY: 5 }); await sleep(8); }
       const predicted = await json('window.heliostat.cursor.overlay');
       await sleep(500);
+      // A real mouse over this window moves the locked pointer too, so the numbers are only (1000, 700) when the
+      // PC's mouse is still. What must always hold: once the host has caught up, the page draws where the host says.
       out({ step: 'locked move', predictedAtOnce: predicted, afterHostReports: await json('window.heliostat.cursor.overlay'),
-        positions: await evaluate('window.heliostat.cursor.positions') });
+        host: await json('window.heliostat.cursor.hostPosition'), positions: await evaluate('window.heliostat.cursor.positions') });
       await screenshot('page-locked');
       for (let i = 0; i < 60; i++) { x += 50; await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, movementX: 50, movementY: 0 }); await sleep(8); }
       await sleep(500);
-      out({ step: 'locked at the edge', overlay: await json('window.heliostat.cursor.overlay') });
+      out({ step: 'locked at the edge', overlay: await json('window.heliostat.cursor.overlay'), host: await json('window.heliostat.cursor.hostPosition') });
       await evaluate('document.exitPointerLock()');
       await sleep(300);
     }

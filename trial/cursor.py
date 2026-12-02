@@ -13,7 +13,9 @@ cursor session of ext_image_copy_capture delivers a blank picture on Hyprland 0.
 3. The pair is checked against the cursor theme's pictures (XCursor files). A theme picture that explains every
    pixel of the difference is used, so the page gets the exact picture with its transparency. A cursor that is in
    no theme (an app's own) is cut out of the difference: right in shape, but its soft edge keeps the colour that
-   was behind it and any pixel that had the colour of its background is missing.
+   was behind it and any pixel that had the colour of its background is missing. Hyprland paints an app's own
+   cursor into a screenshot only once the pointer has moved after the change, so such a cursor reaches the page at
+   the pointer's next move.
 
 Messages for the page (JSON, sent over the WebSocket):
     {"type": "cursor", "id": 3, "w": 24, "h": 24, "hx": 3, "hy": 1, "png": "<base64>"}   a picture, sent once
@@ -195,7 +197,7 @@ def theme_folders(theme, bases=None):
 
 
 def load_theme(theme=None, size=None, bases=None):
-    """Every distinct picture of a cursor theme at one size: the first frame of each cursor file."""
+    """Every distinct picture of a cursor theme at one size, each frame of an animated cursor included."""
     theme = theme or os.environ.get("XCURSOR_THEME") or "default"
     size = size or int(os.environ.get("XCURSOR_SIZE") or 24)
     cursors, seen_files, seen_pictures = [], set(), set()
@@ -212,11 +214,11 @@ def load_theme(theme=None, size=None, bases=None):
             if not images:
                 continue
             nearest = min(abs(image[0] - size) for image in images)
-            nominal, width, height, hx, hy, _delay, pixels = next(i for i in images if abs(i[0] - size) == nearest)
-            key = (width, height, hx, hy, pixels)
-            if key not in seen_pictures:
-                seen_pictures.add(key)
-                cursors.append(ThemeCursor(path.name, width, height, hx, hy, pixels))
+            for nominal, width, height, hx, hy, _delay, pixels in images:
+                key = (width, height, hx, hy, pixels)
+                if abs(nominal - size) == nearest and key not in seen_pictures:
+                    seen_pictures.add(key)
+                    cursors.append(ThemeCursor(path.name, width, height, hx, hy, pixels))
     return cursors
 
 
@@ -245,7 +247,7 @@ def find_cursor(with_cursor, without, width, height, stride, pointer, theme, sla
                 continue    # the difference does not lie inside this picture's visible part
             if cursor.explains(with_cursor, without, width, height, stride, left, top):
                 return {"w": cursor.width, "h": cursor.height, "hx": cursor.hx, "hy": cursor.hy,
-                        "rgba": straight_rgba(cursor.bgra), "exact": True, "name": cursor.name}
+                        "rgba": straight_rgba(cursor.bgra), "exact": True, "name": cursor.name, "picture": cursor}
     return {"w": x1 - x0, "h": y1 - y0, "hx": px - x0, "hy": py - y0,
             "rgba": cut_out(with_cursor, without, stride, box), "exact": False, "name": ""}
 
@@ -464,6 +466,8 @@ class CursorWatcher:
         self.next_look = 0.0
         self.retries = 0
         self.changed_at = time.monotonic()
+        self.may_recheck = True     # one more look is allowed after the pointer next moves
+        self.recheck_from = None    # where the pointer was when that look was asked for
         last_sent_position = None
         last_poll = 0.0
         next_position = 0.0
@@ -472,6 +476,11 @@ class CursorWatcher:
             if not self.session and not self.pair and now - last_poll > 0.25:
                 last_poll = now     # no change events: look four times a second
                 self.dirty = True
+            if self.recheck_from is not None and not self.dirty and not self.pair and self._pointer() != self.recheck_from:
+                self.recheck_from = None
+                self.dirty = True
+                self.changed_at = now
+                self.retries = 0
             if self.dirty and not self.pair and now >= self.next_look:
                 self._look()
             if self.want_positions and now >= next_position:
@@ -538,6 +547,7 @@ class CursorWatcher:
             self.changed_at = time.monotonic()
         self.dirty = True
         self.retries = 0
+        self.may_recheck = True
 
     # Screenshot pairs
 
@@ -632,6 +642,16 @@ class CursorWatcher:
                 self.next_look = time.monotonic() + RETRY_AFTER
             if found == "busy":
                 return
+        if found and found["exact"]:
+            # Start the next search at this picture: an animated cursor's next frame follows it in the list.
+            at = self.theme.index(found["picture"])
+            self.theme = self.theme[at:] + self.theme[:at]
+        if self.may_recheck and self.session and not (found and found["exact"]):
+            # Hyprland 0.55.2 sizes the cursor it paints into a screenshot only when the pointer moves. Until
+            # then a cursor an app has just set as its own picture is missing, or drawn at the last one's size.
+            # So after a change that gave no cursor or no theme picture, look once more when the pointer moves.
+            self.recheck_from = after
+        self.may_recheck = False
         self._publish(found)
 
     def _publish(self, found):

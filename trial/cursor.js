@@ -15,7 +15,7 @@ export function setupCursor({ video, send, sendInput }) {
   const scaled = new Map();   // "id@scale@dpr" -> { url, w, h, hx, hy }
   let current = null;         // id of the shape to show; 0 hidden; null nothing heard from the host yet
   const stats = { state: 'waiting for the host', id: null, shapes: 0, changes: 0, exact: null, hostLookMs: null,
-    cssCursor: '', tooLarge: 0, locked: false, positions: 0, overlay: null, lastChangeAt: 0 };
+    cssCursor: '', tooLarge: 0, locked: false, positions: 0, hostPosition: null, overlay: null, lastChangeAt: 0 };
   const listeners = new Set();
 
   const overlay = document.createElement('canvas');
@@ -120,6 +120,7 @@ export function setupCursor({ video, send, sendInput }) {
     if (data.type === 'cursorpos') {
       host.x = data.x; host.y = data.y; host.ax = data.ax; host.ay = data.ay;
       stats.positions++;
+      stats.hostPosition = { x: data.x, y: data.y, motionNotYetApplied: { x: sent.x - data.ax, y: sent.y - data.ay } };
       for (const listener of listeners) listener(data, now);
       drawOverlay();
       return;
