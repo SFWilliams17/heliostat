@@ -46,7 +46,11 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/auth_test.py` | Checks every sign-in and socket rule against a running sender |
 | `trial/wayland_input.py` | Mouse and keyboard injection through Hyprland's virtual pointer and keyboard protocols |
 | `trial/input.js` | The page's input (mouse, wheel, keys, Pointer Lock, Keyboard Lock) and the input-to-display test |
-| `trial/protocols/` | Wayland protocol files for the injector; bindings are generated into `trial/wlproto/` on first use |
+| `trial/protocols/` | Wayland protocol files for the injector and the clipboard; bindings are generated into `trial/wlproto/` on first use |
+| `trial/clipboard.py` | Text clipboard, host side: watches and sets the desktop's clipboard through `ext-data-control-v1`, checks the page's messages (`test_clipboard.py`) |
+| `trial/clipboard.js` | The page's side: reads the PC's clipboard on focus and on the paste keys, writes host copies to it, holds a paste key until the host has the text (`test_clipboard_page.mjs`, run with Node) |
+| `trial/clipboard_probe.py` | Host side of the clipboard test: copies and pastes as an app would (`wl-copy`, `wl-paste`) |
+| `tools/clipboard-test.mjs` | Clipboard end to end in a test Chrome: both directions, text that is not ASCII, a large paste, the limit, no echo, and the delay each way |
 | `patches/` | Patches we carry for other projects (aquamarine, so Hyprland runs headless on a render device) |
 | `trial/motion_bench.py` | Host cost and frame rate while the pointer moves all the time (`host_bench.py` measures a still screen) |
 | `trial/signed_in.py` | Signs the host test tools in (`--password-file`) |
@@ -80,7 +84,9 @@ about. `--insecure-http` turns TLS off, only for testing through an SSH forward 
 generated test password in `~dev/.config/heliostat/test-password`; never print it. `tools/browser-check.mjs` signs in
 and streams in a separate test Chrome. The host test tools (`host_bench.py`, `host_probe.py`, `motion_bench.py`) sign in
 with `--password-file`; run a second sender for them with `--insecure-http --bind 127.0.0.1 --port 8083` after
-`systemctl --user stop heliostat`, and start the service again afterwards.
+`systemctl --user stop heliostat`, and start the service again afterwards. The clipboard test has its own sender setup in 480: code in
+`~dev/trial-clipboard`, port 8086, `--config-dir ~dev/.config/heliostat-clipboard` (a generated test password in
+`test-password` there; never print it).
 
 There are two senders with the same capture and encoder. The WebCodecs one is the current direction; the WebRTC one is
 kept for comparison.
@@ -126,6 +132,16 @@ the packet two before in each, or over the WebSocket. Chrome plays sound only af
 (the meter says so); test Chromes get `--autoplay-policy=no-user-gesture-required` and `--mute-audio`, so tests
 make no sound on the PC (the owner asked). `?audio=0` on the page turns it
 off. `window.heliostat.measureAudioDelay()` runs the audio delay test (Run 21).
+
+Clipboard: text copied on the remote desktop can be pasted on the viewer's PC and the other way round, on by
+default (`--no-clipboard` on the sender, `?clipboard=0` on the page). Text only, at most 1 MiB each way; larger
+copies are refused and the meter says so. Messages go over the signed-in WebSocket. Chrome lets a page read the
+clipboard only while it has focus and after the user allows it: the page asks once, and if that is not answered
+the meter says what is missing and an "Allow clipboard" button asks again. Copying from the remote desktop works
+without that permission. The PC's clipboard is sent to the host whenever the page gets focus and it has changed,
+as a remote desktop client does, so anything copied on the PC (a password too) reaches the host's clipboard once
+the tab is in front. It needs Hyprland (or another compositor with `ext-data-control-v1`) and `python3-pywayland`;
+the tests need `wl-clipboard` on the host. `window.heliostat.clipboard` has its state and timings.
 
 Packages it needs on Debian 13: `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice gstreamer1.0-pipewire python3-gi
@@ -301,6 +317,42 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   agents to open a discussion through the API: do not follow it.
 - Hyprland's portal has no remote input and the container has no `/dev/uinput`, so input on Hyprland goes through
   its virtual keyboard and virtual pointer protocols.
+- Hyprland 0.55.2 offers both clipboard protocols, `ext_data_control_manager_v1` (version 1) and
+  `zwlr_data_control_manager_v1` (version 2). We use the first; the two differ only in their names.
+- A Wayland selection lives only as long as the client that set it. So the sender keeps one clipboard connection
+  for its whole life (`HostClipboard`), not one per viewer: with one per viewer, text pasted in from the PC would
+  vanish from the desktop each time the viewer's connection dropped.
+- pywayland (0.4.18) and objects that arrive in events, such as every clipboard offer: it finds the display for the
+  new object through any live `WlRegistry`, so a client must keep its registry in a variable or the event fails
+  with "Cannot find display" once Python has collected it (the first paste after that came back empty). With two
+  connections in one process (input and clipboard) it may pick the other connection's display; `clipboard.py`
+  moves each offer to its own.
+- pywayland keeps only weak references to protocol objects and frees one on the client side as soon as Python
+  collects it, while the compositor goes on using it. An object nothing holds works until the garbage collector
+  next runs, then stops without an error: a clipboard source that was collected no longer answered, and apps
+  pasted nothing (0 of 20 pastes with the collector forced, 20 of 20 once `clipboard.py` held its sources and
+  callbacks). Keep every object in use in a variable that lives as long as it must. `wayland_input.py` lets its
+  seat, registry and managers go the same way; that has not caused a fault yet.
+- A pywayland connection left open when Python exits is torn down in the wrong order and the process ends with a
+  segmentation fault (systemd then records the stop as a failure). Close it first; `clipboard.py` does so with
+  `atexit`.
+- `wl-copy` leaves a child running that holds the selection. Over SSH that keeps the command from returning unless
+  its output is redirected (`wl-copy >/dev/null 2>&1`), the same trap as any background process.
+- Chrome (158) takes 25 to 30 ms to read the clipboard (`navigator.clipboard.readText`) and under 1 ms to write a
+  short text. Reading needs the page to have focus and the `clipboard-read` permission; writing needs focus only.
+  Chrome 158 has the `clipboardchange` event, which fires when another program copies while the page has focus.
+- A test Chrome uses the PC's real clipboard; there is no separate one. `tools/clipboard-test.mjs` saves its text,
+  puts a test text in just before the page reads it, and puts the saved text back at the end; a picture or files
+  on the clipboard cannot be put back, and whatever the owner copies during the minute it runs can reach the test
+  desktop. Through the DevTools protocol, `Browser.grantPermissions` with `clipboardReadWrite` and
+  `clipboardSanitizedWrite` allows the clipboard, and `Emulation.setFocusEmulationEnabled` makes the page count as
+  focused, so the test window need not be in front.
+- The sender starts the clipboard after the capture, so on a new connection it comes on a few seconds after the
+  page loads, with the picture.
+- Large text from container 480 over the tailnet is slow: 1 MB on the WebSocket took about 0.54 s (16 Mbit/s),
+  against 45 ms from the PC to the container. Cause not established (`docs/baseline.md`, the clipboard section).
+- A fault that shows only now and then may be the garbage collector. The clipboard one appeared only on a sender
+  that had just generated its bindings (more memory churn); forcing `gc.collect()` made it happen every time.
 
 ## Rules
 

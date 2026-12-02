@@ -23,6 +23,7 @@ No echo: a selection this process set carries a private type (`MARKER`), so when
 is recognised and not sent to the page as a new copy. Text only; other kinds of copy (images, files) are left alone.
 """
 import asyncio
+import atexit
 import json
 import os
 import pathlib
@@ -150,14 +151,19 @@ class HostClipboard:
         self.marker = MARKER_PREFIX + secrets.token_hex(8)
         self.sessions = []
         self.error = None
+        # pywayland keeps only weak references to protocol objects, and frees one on this side as soon as Python
+        # collects it, while the compositor still uses it. Everything in use is therefore held here: a source
+        # that was collected stopped answering, and apps pasted nothing.
         self.display = None
         self.registry = None
+        self.seat = None
         self.manager = None
         self.device = None
-        self.offers = []          # announced and not yet destroyed; pywayland keeps only weak references
+        self.offers = []          # announced and not yet destroyed
+        self.sources = []         # our selections: the current one, and older ones not yet cancelled
         self.reading = None
         self.writing = {}         # fd -> what is left to write to an app that asked for our text
-        self.waiting = []         # callbacks of set_text calls the compositor has not confirmed yet
+        self.waiting = {}         # set_text calls the compositor has not confirmed yet: done -> its sync callback
         self.current = None       # the text the desktop's clipboard holds, when we know it
         self.ours = None          # the text of our own latest set_text
         self.settling = False
@@ -170,7 +176,7 @@ class HostClipboard:
     def attach(self, session):
         self.sessions.append(session)
         if self.display is None and self.retry is None:
-            self.connect()
+            self.connect(announce=False)   # the session says hello itself
 
     def detach(self, session):
         if session in self.sessions:
@@ -178,7 +184,7 @@ class HostClipboard:
 
     # Connection
 
-    def connect(self):
+    def connect(self, announce=True):
         self.retry = None
         try:
             generate_bindings()
@@ -200,9 +206,9 @@ class HostClipboard:
             for needed in ("wl_seat", "ext_data_control_manager_v1"):
                 if needed not in found:
                     raise RuntimeError(f"compositor does not offer {needed}")
-            seat = registry.bind(found["wl_seat"], WlSeat, 1)
+            self.seat = registry.bind(found["wl_seat"], WlSeat, 1)
             self.manager = registry.bind(found["ext_data_control_manager_v1"], ExtDataControlManagerV1, 1)
-            self.device = self.manager.get_data_device(seat)
+            self.device = self.manager.get_data_device(self.seat)
             self.device.dispatcher["data_offer"] = self.on_data_offer
             self.device.dispatcher["selection"] = self.on_selection
             self.device.dispatcher["primary_selection"] = self.on_primary_selection
@@ -224,8 +230,9 @@ class HostClipboard:
             return False
         print("clipboard: watching the desktop's clipboard", flush=True)
         self.error = None
-        for session in list(self.sessions):
-            session.on_host_state()
+        if announce:
+            for session in list(self.sessions):
+                session.on_host_state()
         return True
 
     def retry_later(self):
@@ -247,7 +254,7 @@ class HostClipboard:
         self.cancel_read()
         for fd in list(self.writing):
             self.end_write(fd)
-        waiting, self.waiting = self.waiting, []
+        waiting, self.waiting = self.waiting, {}
         for done in waiting:
             done(False)
         if self.display is not None:
@@ -256,8 +263,9 @@ class HostClipboard:
                 self.display.disconnect()
             except Exception:
                 pass
-        self.display = self.registry = self.manager = self.device = None
+        self.display = self.registry = self.seat = self.manager = self.device = None
         self.offers = []
+        self.sources = []
         self.current = None
         self.settling = False
 
@@ -304,12 +312,13 @@ class HostClipboard:
         if offer is None:       # the clipboard was emptied
             self.current = None
             return
-        if self.marker in offer.user_data:   # our own set_text, announced back
+        types = offer.user_data or []
+        if self.marker in types:   # our own set_text, announced back
             self.current = self.ours
             self.release(offer)
             return
         self.current = None
-        kind = None if self.settling or not self.sessions else pick_text_type(offer.user_data)
+        kind = None if self.settling or not self.sessions else pick_text_type(types)
         if kind is None:
             self.release(offer)
             return
@@ -376,22 +385,28 @@ class HostClipboard:
             for name in (self.marker,) + TEXT_TYPES:
                 source.offer(name)
             source.dispatcher["send"] = lambda _source, _name, fd: self.start_write(fd, data)
-            source.dispatcher["cancelled"] = lambda this: this.destroy()   # something else was copied since
+            source.dispatcher["cancelled"] = self.on_cancelled
+            self.sources.append(source)
             self.device.set_selection(source)
             self.current = self.ours = data
-            self.waiting.append(done)
             callback = self.display.sync()   # answered after the compositor has handled set_selection
             callback.dispatcher["done"] = lambda _callback, _serial: self.confirmed(done)
+            self.waiting[done] = callback
             self.display.flush()
         except Exception as error:
-            if done in self.waiting:
-                self.waiting.remove(done)
+            if self.waiting.pop(done, None) is not None:
                 done(False)
             self.lost(error)
 
+    def on_cancelled(self, source):
+        """Something else was copied since: this selection of ours is over."""
+        if source in self.sources:
+            self.sources.remove(source)
+        if not source.destroyed:
+            source.destroy()
+
     def confirmed(self, done):
-        if done in self.waiting:
-            self.waiting.remove(done)
+        if self.waiting.pop(done, None) is not None:
             done(True)
 
     def start_write(self, fd, data):
@@ -439,6 +454,9 @@ def open_session(loop, ws, display_name=None):
     host = _shared.get(display_name)
     if host is None:
         host = _shared[display_name] = HostClipboard(loop, display_name)
+        # Left open, the connection is torn down in the wrong order when Python exits, and the sender ends with
+        # a segmentation fault instead of a clean stop.
+        atexit.register(host.close)
 
     async def send_text(text):
         try:
