@@ -13,6 +13,7 @@ import random
 import shutil
 import subprocess
 import tempfile
+import types
 import unittest
 
 try:
@@ -30,17 +31,21 @@ NODE = shutil.which("node") or shutil.which("nodejs")
 
 
 class Protocol:
-    """Collects what a DatagramSession sends."""
+    """Collects what a DatagramSession sends. Like the real one (_Protocol.transmit), transmit takes what the
+    sessions have waiting."""
 
     def __init__(self):
         self.h3 = self
+        self._quic = types.SimpleNamespace()   # no _datagrams_pending: a session hands over everything
+        self.sessions = {}
         self.sent = []
 
     def send_datagram(self, _stream_id, data):
         self.sent.append(data)
 
     def transmit(self):
-        pass
+        for session in self.sessions.values():
+            session.fill()
 
 
 class Owner:
@@ -141,6 +146,7 @@ class CrossCheckTest(unittest.TestCase):
         self.assertIsNotNone(self.sent, self.node.stdout + self.node.stderr)
         owner, protocol = Owner(), Protocol()
         session = dt.DatagramSession(protocol, 0, owner)
+        protocol.sessions[0] = session
         for datagram in self.sent:
             session.on_datagram(datagram)
         whole = [f["id"] for f in self.frames if f["whole"]]
