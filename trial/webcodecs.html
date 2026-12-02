@@ -21,6 +21,7 @@
 import { setupInput, setupLatencyTest } from './input.js';
 import { openDatagrams } from './datagram.js';
 import { createAudio } from './audio.js';
+import { createClipboard } from './clipboard.js';
 // Frames arrive over a WebSocket, are decoded here with WebCodecs and handed straight to a <video> element through
 // a track generator. There is no jitter buffer in this path.
 const video = document.getElementById('video');
@@ -202,6 +203,7 @@ function onMessage(event) {
         .catch((e) => { window.heliostat.datagramError = String(e); });
       return;
     }
+    if (data.type === 'clipboard') { if (clipboard) clipboard.onMessage(data); return; }
     if (data.type === 'host') {
       window.heliostat.host = data;
       if (data.probes && data.probes.length && window.heliostat.hostProbes) window.heliostat.hostProbes.push(...data.probes);
@@ -268,7 +270,11 @@ video.requestVideoFrameCallback(onFrame);
 const controls = document.getElementById('controls');
 const params = new URLSearchParams(location.search);
 // ?noinput=1 leaves input off, to compare display timing with and without it.
-if (params.get('noinput') !== '1') setupInput({ video, send: sendInput, controls });
+// Text clipboard both ways (clipboard.js): ?clipboard=0 leaves it off. It holds a paste key back until the host
+// has this PC's clipboard, so input passes through its gate.
+const clipboard = params.get('clipboard') === '0' ? null : createClipboard({ send, controls });
+if (clipboard) window.heliostat.clipboard = clipboard.stats;
+if (params.get('noinput') !== '1') setupInput({ video, send: clipboard ? clipboard.gate(sendInput) : sendInput, controls });
 setupLatencyTest({ video, send: sendInput, controls, hooks });
 codecsChecked.then(connect);
 
@@ -321,6 +327,7 @@ setInterval(() => {
     h.audio ? `audio ${h.audio.state}  buffer ${h.audio.bufferedMs} ms (target ${h.audio.targetMs})  device ${h.audio.outputLatencyMs} ms  ` +
       `underruns ${h.audio.underruns}  rebuilt ${h.audio.recovered}  skipped ${h.audio.skipped}` +
       (h.audio.state === 'suspended' ? '  (click the page for sound)' : '') : 'audio off',
+    `clipboard ${h.clipboard ? h.clipboard.state : 'off'}`,
   ].join('\n');
 }, 1000);
 </script>

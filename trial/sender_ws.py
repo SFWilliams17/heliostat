@@ -51,6 +51,11 @@ except ImportError:
     audio_stream = None
 
 try:
+    import clipboard
+except ImportError:
+    clipboard = None
+
+try:
     from wayland_input import WaylandInput
 except ImportError:  # pywayland or xkbcommon missing: video only
     WaylandInput = None
@@ -140,6 +145,7 @@ class Session:
         self.audio = None
         self.audio_recent = {}
         self.clicker = None
+        self.clipboard = None   # text clipboard both ways (clipboard.py)
 
     def start(self):
         args = self.args
@@ -198,6 +204,8 @@ class Session:
                     print("input: virtual pointer and keyboard ready", flush=True)
                 except Exception as error:  # the stream still works without input
                     print(f"input: not available: {error}", flush=True)
+        if args.clipboard and clipboard is not None:
+            self.clipboard = clipboard.open_session(self.loop, self.ws, args.wayland_display or None)
 
     def stop(self):
         if self.stats_timer:
@@ -221,6 +229,9 @@ class Session:
         if self.input:
             self.input.close()
             self.input = None
+        if self.clipboard:
+            self.clipboard.stop()
+            self.clipboard = None
         self.capture.stop()
 
     def request_key_frame(self):
@@ -240,6 +251,10 @@ class Session:
             return
         if kind == "audioprobe":  # the audio delay test: play a click into the desktop's sound output
             GLib.idle_add(self.click)
+            return
+        if kind == "clipboard":
+            if self.clipboard:
+                self.clipboard.on_message(message)
             return
         if kind == "ping":  # round trip over the same socket as video and input
             asyncio.ensure_future(self.ws.send_str(json.dumps({"type": "pong", "t": message.get("t")})))
@@ -625,6 +640,10 @@ async def audio_worklet_script(_request):
     return web.FileResponse(HERE / "audio-worklet.js", headers={"Content-Type": "text/javascript"})
 
 
+async def clipboard_script(_request):
+    return web.FileResponse(HERE / "clipboard.js", headers={"Content-Type": "text/javascript"})
+
+
 async def input_script(_request):
     return web.FileResponse(HERE / "input.js", headers={"Content-Type": "text/javascript"})
 
@@ -659,6 +678,8 @@ def main():
     parser.add_argument("--audio-device", default="@DEFAULT_MONITOR@",
                         help="PulseAudio source to capture; default: the monitor of the default output")
     parser.add_argument("--audio-bitrate", type=int, default=96, help="kbit/s for Opus")
+    parser.add_argument("--clipboard", action=argparse.BooleanOptionalAction, default=True,
+                        help="share the text clipboard with the viewer, both ways (clipboard.py; Hyprland)")
     parser.add_argument("--adapt", action=argparse.BooleanOptionalAction, default=True,
                         help="adjust bitrate and skip frames from the page's acknowledgements (--no-adapt: fixed)")
     parser.add_argument("--capture", choices=["portal", "mutter"], default="portal",
@@ -711,6 +732,7 @@ def main():
             app.on_startup.append(start_datagrams)
     app.add_routes([web.get("/", index), web.get("/input.js", input_script), web.get("/datagram.js", datagram_script),
                     web.get("/audio.js", audio_script), web.get("/audio-worklet.js", audio_worklet_script),
+                    web.get("/clipboard.js", clipboard_script),
                     web.get("/ws", websocket)])
     scheme = "https" if ssl_context else "http"
     web.run_app(app, host=args.bind, port=args.port, ssl_context=ssl_context,
