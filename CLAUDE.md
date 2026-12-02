@@ -21,6 +21,10 @@ Set by the owner on 29 Nov 2026, "for now":
   virtual keyboard and pointer protocols. Hyprland packages: Arch 0.57.2, Debian 13 backports 0.55.2, Ubuntu 26.04
   0.53.3.
 - Current Debian, Ubuntu and Arch.
+- The main target is a headless GPU server, not someone's own desktop with a monitor (owner, 2 Dec 2026). So the
+  aquamarine patch in `patches/` is part of the normal setup.
+- The host program stays in Python (owner, 2 Dec 2026). Do not propose a move to Rust.
+- A clipboard shared between the viewer and the remote desktop is mandatory (owner, 2 Dec 2026).
 - Gaming should be possible, but only once Heliostat outperforms Wolf (Games on Whales, streaming to Moonlight) on
   the same host and link (owner, 30 Nov 2026). What "outperforms" means is in `README.md`; no Wolf measurement exists
   yet.
@@ -126,6 +130,10 @@ the packet two before in each, or over the WebSocket. Chrome plays sound only af
 (the meter says so); test Chromes get `--autoplay-policy=no-user-gesture-required` and `--mute-audio`, so tests
 make no sound on the PC (the owner asked). `?audio=0` on the page turns it
 off. `window.heliostat.measureAudioDelay()` runs the audio delay test (Run 21).
+
+Unit tests: `python3 -m unittest discover -s trial -p "test_*.py"` from the repo's top folder runs all of them. Run
+it on the VM or the GPU container; on the Windows PC the two that need `aioquic` and `python3-gi` fail to load and
+the other four files (39 tests) pass.
 
 Packages it needs on Debian 13: `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice gstreamer1.0-pipewire python3-gi

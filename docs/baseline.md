@@ -605,7 +605,7 @@ What it shows:
 - On the bad profile (3% loss and 60 ± 25 ms), it helps but does not fix it: 45 fps with 10 freezes, and the slowest
   moves still near 0.65 s. Allowing the bitrate down to 200 kbit/s instead of 500 made it worse (36 fps, 17 freezes,
   p95 937 ms), so 500 stays the floor. This is the limit of sending video over TCP: a lost packet holds up everything
-  behind it until it is sent again. Datagrams with error correction (roadmap item 5) are the fix.
+  behind it until it is sent again. Datagrams with error correction (done since, Runs 17 and 18) are the fix.
 - Caveat: netem's jitter reorders packets, and TCP treats reordering like loss. Real networks reorder less, so the
   mobile and bad rows are probably harsher than a real phone link with the same delay and loss.
 

@@ -1,76 +1,42 @@
 # Heliostat roadmap
 
-Ranked by payoff against effort, best first. The base is GStreamer. Paths marked (new) do not exist yet and are
-proposed names. `trial/` holds the first working stream; see `docs/baseline.md` for its numbers.
+What is left, in the order we mean to do it: the thing that makes daily use unsafe first, then features by payoff
+against effort. Brought up to date on 2 Dec 2026. Paths marked (new) do not exist yet and are proposed names.
+Numbers are in `docs/baseline.md`.
 
-Where the delay is now (`docs/baseline.md`, Run 4): switching from WebRTC to WebCodecs over a WebSocket cut Chrome's
-part from about 30 ms to under 10 ms. The host now takes the larger share, about 11 to 15 ms from capture to sent,
-against about 3 ms in Selkies. That puts host speed near the top.
+Where the delay is now: on the tailnet with the GPU encoder at 120 Hz, a pointer move takes about 20 to 27 ms from
+the page sending it to the moved cursor being displayed (Run 26). The host's pipeline takes 3 to 5 ms a frame and is
+not the limit. Chrome takes 8 ms or more from a frame arriving to showing it (Runs 4 and 10).
+
+Decided by the owner on 2 Dec 2026: the main target is a headless GPU server, the host program stays in Python, and
+a clipboard is mandatory.
 
 ## Done
 
-- WebCodecs decode in Chrome, frames over a WebSocket (29 Nov 2026). Before and after in `docs/baseline.md`. The
-  WebSocket is TCP, so a lost packet holds up the frames behind it; item 5 replaces it for internet use.
+- WebCodecs decode in Chrome instead of WebRTC's media path (29 Nov 2026, Run 4): Chrome's part fell from about
+  30 ms to under 10 ms. The WebRTC sender is kept for comparison only.
+- A fast host pipeline (Runs 6, 9, 13, 26): on real hardware it is level with Selkies, and with the GPU encoder a
+  120 Hz output costs 8% of a core.
+- Capture through the desktop portal on Hyprland, headless on a render device with our aquamarine patch (Run 7).
+- Mouse and keyboard, Pointer Lock with raw movement, Keyboard Lock, and the input-to-display test (Run 8).
+- HTTPS and a password sign-in, and the service on the owner's tailnet with a real certificate (Runs 11 and 12).
+- Coping with unreliable connections (Runs 15 to 20): flow control from per-frame acknowledgements, automatic
+  reconnect, video and input as WebTransport datagrams with our own error correction. On 3% loss with jitter: no
+  freezes over 250 ms, where the WebSocket had 15.
+- Desktop sound (Run 21).
+- HEVC for viewers whose Chrome decodes it, H.264 for the rest (Run 22).
+- The VA encoder kept at its target bitrate, and flow control that leaves frames out instead of restarting the
+  encoder (Runs 23 to 25).
 
-- Coping with unreliable connections, first part (30 Nov 2026): flow control from per-frame acknowledgements
-  (bitrate and frame skipping), automatic reconnect, sign-ins that survive a restart, a heartbeat for vanished
-  viewers. Before and after on six network profiles in `docs/baseline.md`, Run 15.
-- Video over unreliable datagrams with our own error correction (30 Nov 2026): WebTransport through aioquic, XOR
-  parity over interleaved groups, a QUIC window that does not shrink on loss. On 3% loss with jitter: no freezes over
-  250 ms (15 on the WebSocket), slowest moves 284 ms (640). Runs 17 and 18 in `docs/baseline.md`. Input as
-  datagrams too (Runs 19 and 20): with loss on the input path, the slowest moves on burst loss drop from about 260 ms
-  to 40 to 90 ms. Holds up with loss in both directions after a fix for lost acknowledgements.
-- HTTPS and a password sign-in (30 Nov 2026). Self-signed certificate by default; a real one can be supplied.
-  No measurable delay added (`docs/baseline.md`, Run 11). Reached from anywhere over the owner's tailnet with a
-  Let's Encrypt certificate from Tailscale (Run 12).
+## 1. Hyprland must not crash when a viewer disconnects
 
-## 0a. Faster host pipeline
+Hyprland 0.55.2 can die when a screen cast ends (Runs 16, 24 and 25). The service brings it back, but everything
+open on the desktop is lost.
 
-Mostly answered by Run 6: on real hardware the pipeline is level with Selkies, about 15 ms from capture to on screen
-with either the CPU or the GPU encoder. The gap measured in the VM came from the VM. Left to do: stop the GPU
-encoder filling its bitrate on a still screen (it sent 7.5 Mbit/s where x264 sent 2.7), and choose between the CPU
-encoder (about 3 ms quicker on the host) and the GPU encoder (a tenth of the CPU, steadier frame rate) per host.
-Run 13 adds: with the GPU encoder a 120 Hz output costs little (8% of a core for the sender) and cuts the host's part
-of a pointer move from about 17 ms to about 8 ms; x264 cannot keep up at 120 Hz.
-
-Notes from the VM runs, kept for the CPU fallback: Tuning GStreamer's stock elements on the CPU did not help (Run 5): the
-time is 3.5 to 3.8 ms converting colour and 6 to 7 ms encoding, and no converter or x264 setting moved it beyond the
-noise. What is left needs more than settings:
-
-- On a host with a GPU: convert and encode on the GPU (`vapostproc` and `vah264enc` for AMD and Intel,
-  `nvh264enc` for NVIDIA). This is the main target, since hosts are expected to have a GPU. It can only be measured
-  on a Linux machine with a GPU; the dev VM has none.
-- On the CPU fallback: pass the compositor's damage to x264 so unchanged blocks are skipped, and use a faster
-  colour converter, as Selkies does. Stock `x264enc` cannot do this, so it means a small encoder element or calling
-  x264 directly.
-- Payoff: up to about 9 ms. Effort: medium for the GPU path, larger for the CPU path.
-- Files: `trial/sender_ws.py`, an encoder element (new).
-- Tooling: `trial/host_bench.py` measures host settings without a browser; `sender_ws.py` takes `--convert`,
-  `--format`, `--preset` and `--x264` to switch them.
-
-## 0. Turn the trial into the real sender (prerequisite)
-
-The trial proves the path works. Before features pile on, it needs a decided language and structure, and a capture
-path that works on a real user's desktop. (Desktop sound is in the trial since 30 Nov 2026, Run 21; sending the
-viewer's microphone to the host is not.)
-
-- Open decision, hard to undo: the language of the host program. Python (what the trial uses: quick to change, the
-  heavy work stays inside GStreamer), or Rust (what GStreamer's newer WebRTC parts are written in: more work, more
-  control, one binary to install). Recommendation to come with the first feature proposal.
-- Capture on a real desktop goes through the desktop portal, which asks the user once. The trial uses GNOME's own
-  interface, which suits a test desktop.
-- Files: `trial/sender.py`, `trial/mutter_capture.py`, `trial/index.html`, `host/` (new), `web/` (new).
-
-## 1. Keyboard Lock and Pointer Lock with raw mouse input
-
-Send mouse and keyboard from Chrome to the host. Keyboard Lock sends keys like Alt+Tab and Esc to the host; Pointer
-Lock with `unadjustedMovement` gives raw mouse movement.
-
-- Payoff: high. Without input it is a viewer, not a remote desktop. It also unlocks the input-to-display test.
-- Effort: small to medium. The data channel already exists. The host injects input through GNOME's RemoteDesktop
-  interface or the portal's.
-- Files: `trial/index.html` (capture input, lock APIs), `trial/sender.py` (receive it), `host/input.py` (new).
-- Note: Keyboard Lock only works in fullscreen, and both need a secure (https) page.
+- Payoff: high. It is the one defect that makes daily use unsafe, and it has spoiled test runs.
+- Effort: small to medium. Keep one screen cast open for the sender's whole life, so a disconnect never ends one.
+  Also find out whether a newer Hyprland fixed it.
+- Files: `trial/sender_ws.py`, `trial/portal_capture.py`.
 
 ## 2. Local cursor
 
@@ -78,54 +44,84 @@ The host stops drawing the cursor into the video and sends its shape and positio
 movement shows with no network delay.
 
 - Payoff: high. Cursor lag is the most noticeable delay in a remote desktop.
-- Effort: medium. GNOME's screen cast can deliver the cursor as metadata beside the frames. The wlroots portal
-  cannot (it offers hidden or drawn-in only), so wlroots desktops need another way or keep a drawn-in cursor.
-- Files: `trial/mutter_capture.py` (cursor mode), `host/cursor.py` (new: read cursor metadata from PipeWire),
-  `trial/sender.py` (send it), `trial/index.html` (draw it).
+- Effort: medium. First find out whether Hyprland's portal can deliver the cursor beside the frames. If not, capture
+  with the cursor hidden and get the shape another way; in absolute mode the page already knows the position.
+- Files: `trial/portal_capture.py` (cursor mode), `trial/cursor.py` (new), `trial/cursor.js` (new).
 
-## 3. WebRTC low-latency mode (dropped for video)
+## 3. Clipboard
 
-Video no longer goes through WebRTC's media path, so the playout-delay and jitter-buffer settings no longer apply to
-it. With them on, WebRTC still added about 17 ms that WebCodecs does not (Runs 2 and 4). They may still matter for
-audio if audio goes over WebRTC; that is decided with audio in item 0.
+Text copied on one side can be pasted on the other. Mandatory (owner, 2 Dec 2026).
+
+- Payoff: high. A remote desktop without copy and paste is not usable for work.
+- Effort: medium. On the host, Wayland's data-control protocol through pywayland, as input does. In the page,
+  Chrome's Clipboard API, which asks the user for permission to read.
+- Text first. Images and files later, if wanted.
+- Files: `trial/clipboard.py` (new), `trial/clipboard.js` (new).
 
 ## 4. Host resolution follows the browser window
 
 Resizing the Chrome window changes the host screen to match, so the picture is never scaled.
 
 - Payoff: high, since scaled text is blurry.
-- Effort: medium on GNOME, where a virtual screen takes its size from the stream. Unknown on KDE and wlroots, which
-  each do it differently.
-- Files: `trial/mutter_capture.py` (record a virtual screen instead of a monitor), `trial/sender.py` (renegotiate
-  size), `trial/index.html` (report window size).
+- Effort: probably small on a headless Hyprland, where the output's size is a setting; the capture and encoder must
+  follow the change. Not tried yet.
+- Files: `trial/sender_ws.py` (renegotiate size), `trial/webcodecs.html` (report window size).
 
-## 5. Datagrams, the rest
-
-Video and input go as datagrams now (see Done). Left:
-
-- Fewer given-up frames on lossy links: each one waits for a key frame. Options: more parity on key frames, or
-  frames that refer back only to frames the page has confirmed (needs the encoder's reference control).
-- Payoff: medium on bad links. Effort: medium. Files: `trial/datagram_transport.py`, `trial/datagram.js`,
-  `trial/sender_ws.py`.
-- UDP reaches the container through Tailscale's userspace mode, so no tun device was needed.
-
-## 6. Encode only on change, and build to lossless
+## 5. Encode only on change, and build to lossless
 
 Send no frames while the screen is still. When it stops changing, sharpen the last frame until it is pixel-exact.
 
 - Payoff: medium to high for desktop work. Idle bandwidth drops to near zero and still text becomes perfectly sharp.
-- Effort: medium. Capture already delivers frames only on change. The rest is per-frame quality control, which each
-  encoder part exposes differently.
-- Files: `trial/sender.py` (encoder control), `host/encoder.py` (new).
+- Effort: medium. Capture already delivers frames only on change. The rest is per-frame quality control, and the VA
+  encoder restarts its rate control on every bitrate change (Run 25), so this is the fiddliest desktop item.
+- Files: `trial/sender_ws.py`, `trial/frame_gate.py`, `trial/rate_trim.py`.
 
-## 7. 4:4:4 chroma for text
+## 6. Flow control under real congestion
+
+Run 25 set flow control's target by hand on a clear link. Its whole loop, with the frame gate, has not been run
+against a link that is really too small.
+
+- Payoff: medium. It confirms or corrects what Runs 23 to 25 built.
+- Effort: small. The network profiles and scoring exist (`trial/netem.sh`, `tools/net-profiles.sh`). Shaping slows
+  everything to and from container 480, so this runs when nothing else is using it.
+
+## 7. Fewer given-up frames on lossy links
+
+Each frame the page gives up on waits for a key frame. Options: more parity on key frames, or frames that refer back
+only to frames the page has confirmed (needs the encoder's reference control).
+
+- Payoff: medium on bad links. Effort: medium.
+- Files: `trial/datagram_transport.py`, `trial/datagram.js`, `trial/sender_ws.py`.
+
+## 8. A second GPU vendor
+
+"Any GPU" has only ever run on one AMD chip (Radeon 780M). The Intel and NVIDIA paths are untested.
+
+- Payoff: medium; it is a stated rule of the project. Effort: small once there is a machine. Needs hardware from
+  the owner.
+
+## 9. Measure Wolf
+
+Gaming waits until Heliostat measures better than Wolf on the same host and link (`README.md`). No Wolf measurement
+exists.
+
+- Payoff: none for desktop work; it unlocks gaming features (gamepads, for one).
+- Effort: medium. Wolf runs in Docker and needs more than container 480 has, so the owner decides where it runs.
+
+## 10. 4:4:4 chroma for text
 
 Full colour resolution, which removes the coloured fringes on small text.
 
 - Payoff: high for text.
-- Effort: large and uncertain. It depends on what each GPU can encode and what Chrome can decode, and probably
-  needs item 5.
+- Effort: large and uncertain. It depends on what each GPU can encode and what Chrome can decode.
 - First step: a short test of what Chrome decodes in 4:4:4 through WebCodecs.
+
+## Later, for the CPU fallback
+
+x264 is about 3 ms quicker on the host than the GPU encoder at 60 Hz but cannot keep up at 120 Hz (Run 13). Tuning
+GStreamer's stock parts did not help (Run 5). What is left needs a small encoder element or calling x264 directly:
+pass the compositor's damage to x264 so unchanged blocks are skipped, and use a faster colour converter, as Selkies
+does. Not planned while every host we test has a GPU.
 
 ## Reference
 

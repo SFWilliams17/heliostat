@@ -12,10 +12,13 @@ It is built on GStreamer. It does not use Sunshine's code and does not talk to M
 ## In scope
 
 - Hosts: current Debian, Ubuntu and Arch, Wayland only. Hyprland first; GNOME also works.
+- The main target is a headless GPU server: a machine with no monitor, whose desktop exists only for the viewer
+  (owner, 2 Dec 2026). Someone's own desktop with a monitor may work but is not what we test.
 - Any GPU vendor, with a CPU fallback. No feature may depend on one vendor.
 - Client: desktop Chrome.
 - Video, desktop sound, keyboard and mouse, including Keyboard Lock (shortcuts like Alt+Tab go to the host) and raw
   mouse movement through Pointer Lock.
+- A clipboard shared between the viewer's PC and the remote desktop. Mandatory (owner, 2 Dec 2026).
 - Use over the internet, including bad links: loss, jitter and changing bandwidth.
 - Desktop work: a cursor drawn in the browser, the host screen sized to the browser window, sharp still text
   (encode only on change, build up to lossless, possibly 4:4:4 colour). See `docs/ROADMAP.md`.
@@ -51,14 +54,13 @@ owner's tailnet, with GPU encoding, HEVC or H.264, sound, input, flow control an
 for every change are in `docs/baseline.md`; what comes next, ranked, is in `docs/ROADMAP.md`. How to run it is in
 `CLAUDE.md`.
 
-The host program's final language (keep Python, or move to Rust) is not decided.
+The host program stays in Python (owner, 2 Dec 2026). The heavy work happens inside GStreamer, so Python costs
+little; a move to Rust is off the table unless that changes.
 
 ## Open questions
 
-- Is the main target a headless GPU server, or someone's own desktop with a monitor? The aquamarine patch in
-  `patches/` is only needed for the headless case.
 - Is Heliostat only for the owner, or for other people to install? That decides whether packaging and an install
   story are in scope, and raises the security bar.
 - What delay counts as "feels local" for desktop work, in milliseconds, on which network profile?
-- Clipboard, file transfer, the viewer's microphone, several monitors: in or out?
+- File transfer, the viewer's microphone, several monitors: in or out?
 - One viewer at a time, or several?
