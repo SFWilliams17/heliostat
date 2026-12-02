@@ -2,16 +2,20 @@
 
 A remote desktop for Linux in a Chrome tab, built to feel local over the internet.
 
-The host captures a Wayland desktop through the desktop portal, encodes it on the GPU with GStreamer (VA-API, HEVC or
-H.264; or x264 on the CPU, chosen with `--encoder`), and sends video, sound and input to the browser. The viewer
-installs nothing: it is a web page behind HTTPS and a password, decoding with WebCodecs.
+The host captures a Hyprland desktop through the desktop portal, encodes it on the GPU with GStreamer (VA-API, HEVC
+or H.264), and sends video, sound and input to the browser. The viewer installs nothing: it is a web page behind
+HTTPS and a password, decoding with WebCodecs.
+
+Hyprland with a GPU encoder is the one setup the project is built and tested for. `--encoder x264` encodes on the
+CPU and is there for testing on a machine with no GPU, not for use. `mutter_capture.py` captures through GNOME's
+own interface; it is in the tree but is not being tested or kept up for now.
 
 ## How it works
 
-- **Capture:** `xdg-desktop-portal` screen cast into PipeWire (`portal_capture.py`), or GNOME's own interface
-  (`mutter_capture.py`). A frame is sent only when the screen changes, up to the display's refresh rate. One
-  capture serves the viewers one after another and is kept for a while after the last leaves (`--capture-linger`),
-  so a reconnect does not start a new one; a viewer that connects takes over from the one before.
+- **Capture:** `xdg-desktop-portal` screen cast into PipeWire (`portal_capture.py`). A frame is sent only when the
+  screen changes, up to the display's refresh rate. One capture serves the viewers one after another and is kept
+  for a while after the last leaves (`--capture-linger`), so a reconnect does not start a new one; a viewer that
+  connects takes over from the one before.
 - **Encode:** low-delay settings throughout: no B-frames, no look-ahead, constant bitrate, a key frame only when the
   page asks for one. `rate_trim.py` corrects VA encoders' real output to the bitrate asked for.
 - **Transport:** WebTransport datagrams with Reed-Solomon forward error correction in interleaved blocks
@@ -27,9 +31,8 @@ installs nothing: it is a web page behind HTTPS and a password, decoding with We
 
 ## Requirements
 
-- Host: Linux with a Wayland compositor that offers the screen cast portal (developed on Hyprland, also works on
-  GNOME), PipeWire, GStreamer 1.26 with the `va` and `pipewire` plugins, Python 3 with PyGObject, `aiohttp`,
-  `aioquic`, `pywayland` and `xkbcommon`.
+- Host: Linux with Hyprland and its screen cast portal, a GPU with a VA-API encoder, PipeWire, GStreamer 1.26 with
+  the `va` and `pipewire` plugins, Python 3 with PyGObject, `aiohttp`, `aioquic`, `pywayland` and `xkbcommon`.
 - Viewer: desktop Chrome.
 
 `patches/aquamarine-headless-render-node.patch` lets Hyprland run headless on a GPU render node, for a host with no
@@ -51,8 +54,8 @@ valid 10 days, replaced about every 3 days and kept in memory only), which Chrom
 certificate. `python3 sender_ws.py --help` lists every option.
 
 Tests: `python3 -m unittest discover -s src -p 'test_*.py'`. End to end, with headless Chromium against a sender it
-starts itself (needs `chromium`): `python3 e2e/smoke.py`. `--no-va` leaves out the GPU cases; read the warning at
-the top of that file before running them on a desktop you use.
+starts itself (needs `chromium`): `python3 e2e/smoke.py` runs two cases with the GPU encoder, `--all` runs every
+case. Read the warning at the top of that file before running the GPU cases on a desktop you use.
 
 ## Status
 

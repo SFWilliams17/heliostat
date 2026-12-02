@@ -6,12 +6,13 @@ How to run it
 On a machine that can run the sender (a Wayland compositor whose screen cast portal answers without a person,
 PipeWire, GStreamer, the sender's Python modules) and has Chromium installed (`apt install chromium`):
 
-    python3 e2e/smoke.py                    every case this machine can run
+    python3 e2e/smoke.py                    the short run: the two cases marked * below (GPU encoder, Hyprland)
+    python3 e2e/smoke.py --all              every case this machine can run
     python3 e2e/smoke.py --list             name the cases
     python3 e2e/smoke.py x264-websocket     only the cases named
     python3 e2e/smoke.py --keep             keep the sender's and Chromium's logs and say where they are
     python3 e2e/smoke.py --src DIR          test the sender and page in DIR instead of ../src
-    python3 e2e/smoke.py --no-va            leave out the GPU encoder cases (see the warning below)
+    python3 e2e/smoke.py --all --no-va      leave out the GPU encoder cases (see the warning below)
 
 It starts its own sender from ../src on a free port of 127.0.0.1, with its own --config-dir in a temporary
 directory and a password it makes up, so it needs nothing from a real setup and changes nothing in one. A sender
@@ -28,20 +29,23 @@ where you run this, add --chromium-flag=--no-sandbox.
 
 Cases
 -----
+The short run is the path the project is built for: Hyprland, the GPU encoder, datagrams. The x264 cases are for
+a machine with no GPU and for the parts that do not depend on the encoder; they run only with --all or by name.
+
     x264-websocket          video over the WebSocket (the page opened with ?transport=websocket)
     x264-webtransport       video over WebTransport datagrams
     x264-webtransport-fails the host offers datagrams, the page cannot open them: video stays on the WebSocket
     x264-cert-rotation      the sender's QUIC certificate lasts 12 s: a viewer connected across replacements keeps
                             its datagram session, and a viewer that connects after them gets datagrams with the
                             new certificate
-    va-webtransport         as x264-webtransport with the GPU encoder (H.264); only with a render node in /dev/dri
+  * va-webtransport         as x264-webtransport with the GPU encoder (H.264); only with a render node in /dev/dri
     x264-takeover           a second tab opens the page: it takes over, the first says so and does not reconnect,
     va-takeover             and reloading the first takes the stream back, all on the one capture
     x264-capture-dies       the capture's PipeWire node is destroyed (pw-cli), with a viewer and then while the
     va-capture-dies         capture is kept with none: each time the next frames come from a new capture
     va-hevc-fallback        the page is made to say it decodes HEVC, which headless Chromium cannot: after three
                             decoder errors it must reconnect asking for H.264 and show a picture
-    va-hevc-stream          the GPU encoder's HEVC stream read by a scripted viewer, not a browser: headless
+  * va-hevc-stream          the GPU encoder's HEVC stream read by a scripted viewer, not a browser: headless
                             Chromium has no HEVC decoder, so HEVC decoding in the page is not covered
 
 Each browser case checks, in order: the page asks for the password first; after signing in, frames arrive, decode
@@ -59,8 +63,9 @@ Not covered: sound, the keyboard, HEVC decoding in a browser, a slow or lossy ne
 Warning for the GPU encoder cases: with a VA encoder the capture hands over DMA-BUFs, and Hyprland 0.55.2 has
 crashed in its own screen sharing code (CScreenshareFrame::copyDmabuf) when one such capture started soon after
 another ended. The sender keeps one capture across viewers so that reconnects do not start one, but each case
-starts its own sender and so its own capture, and the capture-dies cases start new ones on purpose. A compositor
-crash ends the desktop session of the machine the test runs on, so use --no-va on a desktop you care about. When a
+starts its own sender and so its own capture (two in the short run), and the capture-dies cases start new ones
+on purpose. A compositor crash ends the desktop session of the machine the test runs on, so on a desktop you care
+about run the x264 cases by name, or --all --no-va. When a
 case fails because the capture could not start, the sender's own words for it are printed under the case.
 """
 import argparse
@@ -96,7 +101,7 @@ CASES = {
     "x264-cert-rotation": {"sender": ["--encoder", "x264", "--quic-cert-lifetime", "12"], "query": "",
                            "transport": "datagram", "short": True, "rotation": True},
     "va-webtransport": {"sender": ["--encoder", "va"], "query": "", "transport": "datagram", "va": True,
-                        "then": "close-datagrams", "reconnects": True},
+                        "then": "close-datagrams", "reconnects": True, "smoke": True},
     "x264-takeover": {"sender": ["--encoder", "x264"], "query": "", "transport": "datagram", "short": True,
                       "takeover": True},
     "va-takeover": {"sender": ["--encoder", "va"], "query": "", "transport": "datagram", "va": True, "short": True,
@@ -107,7 +112,7 @@ CASES = {
                         "short": True, "capture_dies": True},
     "va-hevc-fallback": {"sender": ["--encoder", "va", "--codec", "hevc"], "query": "?e2e=claim-hevc",
                          "transport": "datagram", "va": True, "short": True, "hevc_fallback": True},
-    "va-hevc-stream": {"sender": ["--encoder", "va", "--codec", "hevc"], "va": True, "scripted": True},
+    "va-hevc-stream": {"sender": ["--encoder", "va", "--codec", "hevc"], "va": True, "scripted": True, "smoke": True},
 }
 
 # Loaded into the page before its own scripts. It counts what the page does (frames given to the decoder, frames
@@ -868,7 +873,7 @@ async def scripted_case(results, name, case, sender, password):
 
 async def run(args):
     results = Results()
-    names = args.cases or list(CASES)
+    names = args.cases or [name for name, case in CASES.items() if args.all or case.get("smoke")]
     va = have_va()
     chromium = args.chromium or next((shutil.which(n) for n in CHROMIUM_NAMES if shutil.which(n)), None)
     work = pathlib.Path(tempfile.mkdtemp(prefix="heliostat-e2e-"))
@@ -929,8 +934,9 @@ async def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description="Heliostat end-to-end smoke test; see the top of this file.")
-    parser.add_argument("cases", nargs="*", metavar="case", help="cases to run (default: all)")
-    parser.add_argument("--list", action="store_true", help="name the cases and exit")
+    parser.add_argument("cases", nargs="*", metavar="case", help="cases to run (default: the short run)")
+    parser.add_argument("--all", action="store_true", help="run every case, not only the short run")
+    parser.add_argument("--list", action="store_true", help="name the cases and exit; * marks the short run")
     parser.add_argument("--keep", action="store_true", help="keep the temporary directory with the logs")
     parser.add_argument("--chromium", default="", help="Chromium binary (default: the first found on PATH)")
     parser.add_argument("--chromium-flag", action="append", default=[], metavar="FLAG",
@@ -941,7 +947,7 @@ def main():
                         help="compositor socket for input (default: $WAYLAND_DISPLAY, else the first one found)")
     args = parser.parse_args()
     if args.list:
-        print("\n".join(CASES))
+        print("\n".join(f"{'*' if case.get('smoke') else ' '} {name}" for name, case in CASES.items()))
         return 0
     if args.src:
         global SRC
