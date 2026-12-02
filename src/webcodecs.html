@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <title>Heliostat</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px/1.5 ui-monospace, Consolas, monospace; }
-  video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #111; color: #ddd; font: 13px/1.5 ui-monospace, Consolas, monospace; }
+  video { display: block; width: 100%; height: 100%; object-fit: contain; background: #000; }
   #meter { position: fixed; top: 8px; left: 8px; padding: 8px 10px; background: rgba(0, 0, 0, .75); white-space: pre; pointer-events: none; }
   #controls { position: fixed; top: 8px; right: 8px; display: flex; gap: 6px; }
   #controls button { font: inherit; padding: 4px 8px; }
@@ -193,8 +193,77 @@ let lastMessageAt = 0;
 let heardFromHost = false;
 let retry = 0;
 let reconnectTimer = null;
+
+// The host's screen takes this window's size in device pixels, its display's refresh rate and its scale
+// (screen_mode.py), so that the picture is shown pixel for pixel. The figures go in the WebSocket's URL, and when
+// the window changes the page reconnects with the new ones. ?fit=0 leaves the host's screen as it is.
+const fitScreen = new URLSearchParams(location.search).get('fit') !== '0';
+// The display's refresh rate is not given anywhere, so 20 animation frames are timed. A hidden tab gets none, and
+// then the host keeps the rate its screen has.
+const RATES = [24, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 180, 200, 240, 360];
+let refreshHz = 0;
+function measureRefresh() {
+  return new Promise((resolve) => {
+    const times = [];
+    let over = false;
+    const done = (hz) => { if (over) return; over = true; clearTimeout(timer); refreshHz = hz; resolve(hz); };
+    const timer = setTimeout(() => done(0), 1000);
+    const tick = (t) => {
+      if (over) return;
+      times.push(t);
+      if (times.length < 21) { requestAnimationFrame(tick); return; }
+      const gaps = times.slice(1).map((v, i) => v - times[i]).sort((a, b) => a - b);
+      const hz = 1000 / gaps[10];
+      const near = RATES.reduce((a, b) => (Math.abs(b - hz) < Math.abs(a - hz) ? b : a));
+      done(Math.abs(near - hz) / near < 0.04 ? near : Math.round(hz));
+    };
+    requestAnimationFrame(tick);
+  });
+}
+function screenQuery() {
+  if (!fitScreen) return '';
+  const dpr = window.devicePixelRatio || 1;
+  return `&screen=${Math.round(innerWidth * dpr)}x${Math.round(innerHeight * dpr)}&scale=${+dpr.toFixed(4)}` +
+    (refreshHz ? `&hz=${refreshHz}` : '');
+}
+// The picture is shown pixel for pixel when it is this window's size, or smaller by the little the host rounds a
+// size down: the element is then the picture's size, in the top left corner, where it lies on whole device pixels.
+// Any other picture is scaled to fit the window.
+const FIT_SLACK = 24;   // device pixels
+function fitVideo() {
+  const dpr = window.devicePixelRatio || 1;
+  const spareX = Math.round(innerWidth * dpr) - video.videoWidth;
+  const spareY = Math.round(innerHeight * dpr) - video.videoHeight;
+  const exact = video.videoWidth > 0 && spareX >= 0 && spareY >= 0 && spareX <= FIT_SLACK && spareY <= FIT_SLACK;
+  video.style.width = exact ? `${video.videoWidth / dpr}px` : '';
+  video.style.height = exact ? `${video.videoHeight / dpr}px` : '';
+  window.heliostat.exact = exact;
+}
+video.addEventListener('resize', fitVideo);
+// A window being dragged to a new size sends a resize event per frame, and every new mode is a new capture on the
+// host: wait until the window has kept its size for half a second.
+let askedScreen = '';
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  fitVideo();
+  if (!fitScreen) return;
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(async () => {
+    await measureRefresh();
+    // Not connected: the next connect() carries the new figures anyway.
+    if (screenQuery() === askedScreen || !ws || reconnectTimer) return;
+    const old = ws;
+    if (dt) { dt.close(); dt = null; }
+    ws = null;   // so that its close is not taken for a drop
+    try { old.close(); } catch { /* already closing */ }
+    window.heliostat.state = 'fitting the host screen to this window';
+    connect();
+  }, 500);
+});
+
 function connect() {
-  const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?codecs=${viewerCodecs}`);
+  askedScreen = screenQuery();
+  const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?codecs=${viewerCodecs}${askedScreen}`);
   sock.binaryType = 'arraybuffer';
   ws = sock;
   sock.onopen = () => {
@@ -355,7 +424,7 @@ const params = new URLSearchParams(location.search);
 // ?noinput=1 leaves input off, to compare display timing with and without it.
 if (params.get('noinput') !== '1') setupInput({ video, send: sendInput, controls });
 setupLatencyTest({ video, send: sendInput, controls, hooks });
-codecsChecked.then(connect);
+Promise.all([codecsChecked, fitScreen ? measureRefresh() : null]).then(connect);
 
 function summarize(values) {
   values = values.filter((v) => Number.isFinite(v));
@@ -394,7 +463,7 @@ setInterval(() => {
   const line = (label, s) => s ? `${label} avg ${s.avg}  p95 ${s.p95}  max ${s.max} ms` : `${label} –`;
   const sent = h.host && h.host.sent;
   meter.textContent = [
-    `${h.state}  WebCodecs  ${video.videoWidth}x${video.videoHeight}  ${f.shownFps} fps shown`,
+    `${h.state}  WebCodecs  ${video.videoWidth}x${video.videoHeight} ${h.exact ? 'pixel for pixel' : 'scaled to fit'}  ${f.shownFps} fps shown`,
     line('decode           ', f.decode),
     line('receive → present', f.receiveToPresent),
     line('receive → display', f.receiveToDisplay),

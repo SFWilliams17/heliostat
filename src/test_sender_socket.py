@@ -28,8 +28,9 @@ class FakeSession:
     made = []
     fail = None
 
-    def __init__(self, ws, loop, args, datagrams=None, viewer_codecs=(), captures=None):
+    def __init__(self, ws, loop, args, datagrams=None, viewer_codecs=(), captures=None, screen=None):
         self.ws, self.loop, self.handled, self.stopped, self.ended = ws, loop, [], False, None
+        self.screen = screen
         FakeSession.made.append(self)
 
     def start(self):
@@ -63,6 +64,18 @@ class SocketTest(unittest.IsolatedAsyncioTestCase):
         self.client = TestClient(TestServer(self.app))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
+
+    async def test_the_viewers_window_reaches_its_session(self):
+        asked = "/ws?codecs=h264&screen=1707x933&hz=60&scale=1"
+        await self.client.ws_connect(asked)
+        self.assertIsNone(FakeSession.made[0].screen, "without --match-viewer the screen is not the viewer's to set")
+        self.app["args"].match_viewer, self.app["args"].match_limit = True, (3840, 2160, 120)
+        await self.client.ws_connect(asked)
+        self.assertEqual(FakeSession.made[1].screen, sender_ws.screen_mode.Mode(1706, 932, 60, 1.0))
+        await self.client.ws_connect("/ws?codecs=h264")
+        self.assertIsNone(FakeSession.made[2].screen, "a page that names no window")
+        await self.client.ws_connect("/ws?screen=1707x933,0x0,1&hz=60")
+        self.assertIsNone(FakeSession.made[3].screen)
 
     async def test_text_that_is_not_json_is_skipped(self):
         ws = await self.client.ws_connect("/ws")

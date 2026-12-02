@@ -47,6 +47,9 @@ a machine with no GPU and for the parts that do not depend on the encoder; they 
                             decoder errors it must reconnect asking for H.264 and show a picture
   * va-hevc-stream          the GPU encoder's HEVC stream read by a scripted viewer, not a browser: headless
                             Chromium has no HEVC decoder, so HEVC decoding in the page is not covered
+    va-match-viewer         the sender run with --match-viewer (every other case runs it without): the screen takes
+                            the size and scale of the page's window, again when the window changes, and the picture
+                            is shown pixel for pixel. Needs a headless Hyprland output; its mode is put back after
 
 Each browser case checks, in order: the page asks for the password first; after signing in, frames arrive, decode
 and are presented; the transport is the one expected; the page's acknowledgements reach the host's flow control;
@@ -113,6 +116,8 @@ CASES = {
     "va-hevc-fallback": {"sender": ["--encoder", "va", "--codec", "hevc"], "query": "?e2e=claim-hevc",
                          "transport": "datagram", "va": True, "short": True, "hevc_fallback": True},
     "va-hevc-stream": {"sender": ["--encoder", "va", "--codec", "hevc"], "va": True, "scripted": True, "smoke": True},
+    "va-match-viewer": {"sender": ["--encoder", "va", "--match-viewer"], "query": "", "transport": "datagram",
+                        "va": True, "short": True, "match": True},
 }
 
 # Loaded into the page before its own scripts. It counts what the page does (frames given to the decoder, frames
@@ -190,6 +195,7 @@ SNAPSHOT = r"""
   return { path: location.pathname, state: h.state || null, codec: h.codec || null, errors: h.errors || 0,
     transport: h.host ? h.host.transport : null, flow: h.host && h.host.flow ? h.host.flow : null,
     shown: h.frames ? h.frames.count : 0, width: v ? v.videoWidth : 0, height: v ? v.videoHeight : 0,
+    exact: !!h.exact,
     outputs: t.outputs || 0, keys: t.decoded.key || 0, deltas: t.decoded.delta || 0,
     keyRequests: t.keyRequests || 0, acks: t.acks || 0, decoders: t.decoders || 0,
     hashes: t.transports && t.transports.length ? t.transports.at(-1).e2eHashes : null, datagram: h.datagram || null, datagramError: h.datagramError || null,
@@ -287,7 +293,9 @@ class Sender:
         self.runs += 1
         self.log_path = self.work / f"sender-{self.runs}.log"
         command = [sys.executable, "-X", "faulthandler", str(SRC / "sender_ws.py"), "--port", str(self.port),
-                   "--bind", "127.0.0.1", "--config-dir", str(self.config), "--bitrate", "3000", *arguments]
+                   "--bind", "127.0.0.1", "--config-dir", str(self.config), "--bitrate", "3000",
+                   # The screen keeps its mode: these cases are not about it, and the test browser's window is small.
+                   "--no-match-viewer", *arguments]
         if self.display:
             command += ["--wayland-display", self.display]
         with open(self.log_path, "wb") as log:
@@ -519,6 +527,69 @@ def cursor_position():
     return None
 
 
+def hyprctl(*arguments):
+    """hyprctl's output, from the Hyprland this shell belongs to or else the first one running; None without one."""
+    if not shutil.which("hyprctl"):
+        return None
+    for instance in ([], ["-i", "0"]):
+        try:
+            out = subprocess.run(["hyprctl", *instance, *arguments], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if "HYPRLAND_INSTANCE_SIGNATURE" not in out:
+            return out
+    return None
+
+
+def screen_state():
+    """The focused output as hyprctl describes it, or None."""
+    try:
+        return next(m for m in json.loads(hyprctl("-j", "monitors")) if m.get("focused"))
+    except (TypeError, ValueError, StopIteration):
+        return None
+
+
+def restore_screen(state):
+    hyprctl("keyword", "monitor", f"{state['name']},{state['width']}x{state['height']}@{state['refreshRate']:.0f},"
+                                  f"{state['x']}x{state['y']},{state['scale']:g}")
+
+
+async def match_viewer(results, browser, sender):
+    """With --match-viewer the screen is the page's window: its size in device pixels and its scale. When the window
+    changes, the page reconnects, the screen follows and the picture comes from a new capture."""
+    async def fitted(what, seconds=30):
+        window = await browser.js("[Math.round(innerWidth * devicePixelRatio),"
+                                  " Math.round(innerHeight * devicePixelRatio), devicePixelRatio]")
+        ok, shot = await browser.until(
+            lambda s: s["state"] == "connected" and s["exact"] and 0 <= window[0] - s["width"] <= 24
+            and 0 <= window[1] - s["height"] <= 24, seconds)
+        screen = screen_state() or {}
+        same = ((screen.get("width"), screen.get("height")) == (shot.get("width"), shot.get("height"))
+                and abs(screen.get("scale", 0) - window[2]) < 0.011)
+        results.check(what, ok and same,
+                      f"window {window[0]}x{window[1]} at {window[2]:g}, picture {shot.get('width')}x"
+                      f"{shot.get('height')}, screen {screen.get('width')}x{screen.get('height')}@"
+                      f"{screen.get('refreshRate', 0):g} scale {screen.get('scale')}"
+                      + ("" if ok else f", page: {brief(shot)}"))
+        return shot
+
+    shot = await fitted("the screen has the size of the page's window, and the picture is shown pixel for pixel")
+    try:
+        for width, height, scale in ((1500, 844, 1.5), (1024, 700, 1)):
+            captures, before = sender.captures_started(), shot
+            await browser.call("Emulation.setDeviceMetricsOverride", width=width, height=height,
+                               deviceScaleFactor=scale, mobile=False)
+            shot = await fitted(f"a window changed to {width}x{height} at scale {scale:g} gets a screen to match")
+            ok, shot = await browser.until(lambda s: s["outputs"] >= before["outputs"] + 10, 10)
+            results.check("the picture comes from one new capture, and the page did not take the change for a drop",
+                          ok and sender.captures_started() == captures + 1 and shot["drops"] == before["drops"],
+                          f"{sender.captures_started() - captures} captures started, {shot['drops']} drops")
+        await pointer_round_trip(results, browser, shot)
+    finally:
+        await browser.call("Emulation.clearDeviceMetricsOverride")
+    await fitted("back at its first size, the window gets its first screen again")
+
+
 async def without_sign_in(results, sender):
     """What a visitor who has not signed in gets, checked without the browser."""
     connector = aiohttp.TCPConnector(ssl=False)
@@ -705,6 +776,9 @@ async def capture_dies(results, browser, sender, query):
 
 
 async def browser_case(results, name, case, browser, sender, password):
+    if case.get("match") and not (screen_state() or {}).get("name", "").startswith("HEADLESS-"):
+        results.skip(name, "needs a headless Hyprland output: a real monitor's mode is not the test's to change")
+        return
     await sender.start(case["sender"])
     await without_sign_in(results, sender)
     browser.page_errors.clear()
@@ -750,6 +824,8 @@ async def browser_case(results, name, case, browser, sender, password):
         await takeover(results, browser, sender, case["query"])
     if case.get("capture_dies"):
         await capture_dies(results, browser, sender, case["query"])
+    if case.get("match"):
+        await match_viewer(results, browser, sender)
 
     if case.get("reconnects"):
         captures = sender.captures_started()
@@ -893,6 +969,7 @@ async def run(args):
             if not case.get("scripted") and chromium is None:
                 results.check("Chromium is installed", False, "none of " + ", ".join(CHROMIUM_NAMES))
                 continue
+            screen = screen_state() if case.get("match") else None
             try:
                 if case.get("scripted"):
                     await scripted_case(results, name, case, sender, password)
@@ -913,6 +990,8 @@ async def run(args):
                 results.check(f"{name} ran to its end", False, f"{type(error).__name__}: {error}")
             finally:
                 await sender.stop()
+                if screen is not None:
+                    restore_screen(screen)      # the mode the case found
                 if browser is not None:
                     # Left on the page, it would reconnect to the next case's sender (same port, still signed
                     # in) and, as the newest viewer, take the stream from that case's own viewer.

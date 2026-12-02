@@ -16,6 +16,12 @@ own interface; it is in the tree but is not being tested or kept up for now.
   screen changes, up to the display's refresh rate. One capture serves the viewers one after another and is kept
   for a while after the last leaves (`--capture-linger`), so a reconnect does not start a new one; a viewer that
   connects takes over from the one before.
+- **Screen:** nobody looks at the host's own screen, so a headless Hyprland output is given the mode of the
+  viewer's browser window: its size in device pixels, its display's refresh rate and its scale
+  (`screen_mode.py`). The page then shows the picture pixel for pixel instead of scaling it to fit, and follows the
+  window when it is resized (the picture stops for about a tenth of a second while a new capture starts). A real
+  monitor is never changed. `--no-match-viewer` leaves the screen as it is, `--match-limit` caps the size and
+  refresh rate (default 3840x2160@120), and opening the page with `?fit=0` asks for nothing.
 - **Encode:** low-delay settings throughout: no B-frames, no look-ahead, constant bitrate, a key frame only when the
   page asks for one. `rate_trim.py` corrects VA encoders' real output to the bitrate asked for.
 - **Transport:** WebTransport datagrams with Reed-Solomon forward error correction in interleaved blocks
@@ -55,9 +61,11 @@ certificate. `python3 sender_ws.py --help` lists every option.
 
 Tests: `python3 -m unittest discover -s src -p 'test_*.py'`. End to end, with headless Chromium against a sender it
 starts itself (needs `chromium`): `python3 e2e/smoke.py` runs two cases with the GPU encoder, `--all` runs every
-case. Read the warning at the top of that file before running the GPU cases on a desktop you use.
+case, and `python3 e2e/smoke.py va-match-viewer` checks that the screen follows the page's window. Read the warning
+at the top of that file before running the GPU cases on a desktop you use.
 
 ## Status
 
-A working prototype in Python. It streams a 1920x1080 desktop at up to 120 Hz, with GPU encoding at about 4 ms a
-frame on an AMD Radeon 780M.
+A working prototype in Python. It streams a desktop the size of the viewer's window (1920x1080 unless the screen
+follows the viewer, up to 3840x2160) at up to 120 Hz, with GPU encoding at about 4 ms a frame at 1920x1080 on an AMD
+Radeon 780M.

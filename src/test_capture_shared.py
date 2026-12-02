@@ -49,6 +49,23 @@ class FakeSession:
         self.loop = loop
 
 
+class FakeScreen:
+    """screen_mode.HyprlandScreen: a screen that takes any mode, or with `error` one that cannot be set."""
+
+    def __init__(self, events, error=None):
+        self.events, self.error, self.mode = events, error, None
+
+    def change(self, mode):
+        if self.error:
+            raise sender_ws.screen_mode.ScreenError(self.error)
+        return None if mode == self.mode else mode
+
+    def apply(self, mode):
+        self.mode = mode
+        self.events.append(f"screen set to {mode.width}x{mode.height}")
+        return f"HEADLESS-2 {mode.width}x{mode.height}"
+
+
 @unittest.skipIf(sender_ws is None, "the sender's modules are not installed here")
 class SharedCaptureTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -132,6 +149,45 @@ class SharedCaptureTest(unittest.IsolatedAsyncioTestCase):
         FakeCapture.fail = None
         shared.acquire(FakeSession(loop), "encoder")
         self.assertIsNotNone(shared.capture)
+
+    async def test_viewer_with_another_window_gets_a_new_capture_on_the_new_mode(self):
+        # A mode change ends a running capture's stream, so the kept capture is stopped before the screen is set
+        # and the new one started after.
+        shared, loop = self.shared(600), asyncio.get_running_loop()
+        events = []
+        shared.screen = FakeScreen(events)
+        patch = mock.patch.object(FakeCapture, "start", lambda capture: events.append("capture started"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        mode = sender_ws.screen_mode.Mode(1920, 1080, 60, 1.0)
+        first = FakeSession(loop)
+        capture = shared.acquire(first, "encoder", mode)
+        self.assertEqual(events, ["screen set to 1920x1080", "capture started"])
+        shared.release(first, capture)
+        again = FakeSession(loop)
+        self.assertIs(shared.acquire(again, "encoder", mode), capture, "the same window: the capture is reused")
+        shared.release(again, capture)
+        self.assertIs(shared.acquire(FakeSession(loop), "encoder"), capture, "a page that asks for no mode")
+        shared.release(shared.capture.session, capture)
+        del events[:]
+        resized = shared.acquire(FakeSession(loop), "encoder", mode._replace(width=2560, height=1440))
+        self.assertIsNot(resized, capture)
+        self.assertEqual(capture.stopped, 1)
+        self.assertEqual(events, ["screen set to 2560x1440", "capture started"])
+        self.assertEqual(len(FakeCapture.made), 2)
+
+    async def test_screen_that_cannot_be_set_keeps_the_capture(self):
+        shared, loop = self.shared(600), asyncio.get_running_loop()
+        shared.screen = FakeScreen([], error="DP-1 is a real monitor")
+        mode = sender_ws.screen_mode.Mode(1280, 720, 60, 1.0)
+        with mock.patch("builtins.print") as said:
+            for _ in range(3):
+                viewer = FakeSession(loop)
+                capture = shared.acquire(viewer, "encoder", mode)
+                shared.release(viewer, capture)
+        self.assertEqual((len(FakeCapture.made), capture.stopped), (1, 0))
+        lines = [call.args[0] for call in said.call_args_list if call.args[0].startswith("screen:")]
+        self.assertEqual(lines, ["screen: left as it is: DP-1 is a real monitor"], "said once, not per viewer")
 
     async def test_close_lets_go_at_once(self):
         shared, loop = self.shared(600), asyncio.get_running_loop()

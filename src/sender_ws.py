@@ -37,6 +37,7 @@ from gi.repository import GLib, Gst, GstVideo  # noqa: E402
 from mutter_capture import MutterCapture, node_serial  # noqa: E402
 from portal_capture import STREAM_PROPERTIES, PortalCapture  # noqa: E402
 import connection_limit  # noqa: E402
+import screen_mode  # noqa: E402
 import start_rate  # noqa: E402
 import web_auth  # noqa: E402
 from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
@@ -314,12 +315,17 @@ class SharedCapture:
         self.viewer = None      # the session that has the desktop; websocket() hands it over
         self.timer = None
         self.closing = False
+        self.screen = None      # the compositor's output, once a viewer has asked for a mode (screen_mode.py)
+        self.screen_said = None
 
-    def acquire(self, session, encode):
-        """Link a viewer's encoder to the capture, starting a capture if none is running. Returns the capture."""
+    def acquire(self, session, encode, mode=None):
+        """Link a viewer's encoder to the capture, starting a capture if none is running. Returns the capture.
+        `mode` is the screen mode the viewer asks for (screen_mode.Mode), if any."""
         if self.timer is not None:
             self.timer.cancel()
             self.timer = None
+        if mode is not None:
+            self.fit_screen(mode)
         capture = self.capture
         if capture is None or capture.dead:
             if capture is not None:
@@ -335,6 +341,30 @@ class SharedCapture:
             self.linger(session.loop)
             raise
         return capture
+
+    def fit_screen(self, mode):
+        """Give the screen the viewer's mode before the viewer's capture starts (no viewer is linked here: the one
+        before was stopped first). A mode change ends a running capture's stream, with an error from pipewiresrc,
+        so a capture that is kept is stopped before the change and acquire() starts a new one after it. Measured
+        on Hyprland 0.55.2 with the VA encoder and the pointer moving: 80 viewers one after another, each with
+        another window (up to 3840x2054), 80 changes, no crash, the first frame 123 ms (median) after the viewer
+        connected. If the screen cannot be set it stays as it is and the page scales the picture to fit."""
+        try:
+            if self.screen is None:
+                self.screen = screen_mode.HyprlandScreen(getattr(self.args, "wayland_display", ""),
+                                                         getattr(self.args, "output", ""))
+            change = self.screen.change(mode)
+            if change is None:
+                return
+            capture, self.capture = self.capture, None
+            if capture is not None:
+                capture.stop()
+            print(f"screen: {self.screen.apply(change)}, for the viewer's window", flush=True)
+            self.screen_said = None
+        except screen_mode.ScreenError as error:
+            if str(error) != self.screen_said:   # once, not at every reconnect
+                self.screen_said = str(error)
+                print(f"screen: left as it is: {error}", flush=True)
 
     def release(self, session, capture):
         capture.unlink(session)
@@ -379,8 +409,9 @@ class SharedCapture:
 class Session:
     """One viewer: its encoder on the shared capture, its WebSocket, input and sound."""
 
-    def __init__(self, ws, loop, args, datagrams=None, viewer_codecs=(), captures=None):
+    def __init__(self, ws, loop, args, datagrams=None, viewer_codecs=(), captures=None, screen=None):
         self.ws = ws
+        self.screen = screen    # the screen mode the viewer's window asks for (screen_mode.Mode), or None
         self.codec = "hevc" if args.codec == "hevc" and "hevc" in viewer_codecs else "h264"
         # Datagram path (datagram_transport.py): when the page opens a WebTransport session with the token this
         # session gives it, frames go out as datagrams with error correction instead of over the WebSocket.
@@ -457,7 +488,7 @@ class Session:
         self.sink.connect("new-sample", self.on_sample)
         both = Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST
         self.encoder.get_static_pad("src").add_probe(both, self.stage_probe, "encoded")
-        self.capture = self.captures.acquire(self, encode)
+        self.capture = self.captures.acquire(self, encode, self.screen)
         self.pipe = self.capture.pipe
         size = self.capture.size
         self.stats_timer = GLib.timeout_add(1000, self.report)
@@ -989,7 +1020,11 @@ async def websocket(request):
     datagrams = request.app.get("datagrams")
     viewer_codecs = request.query.get("codecs", "h264").split(",")
     captures = request.app["captures"]
-    session = Session(ws, asyncio.get_running_loop(), request.app["args"], datagrams, viewer_codecs, captures)
+    args = request.app["args"]
+    # The viewer's window: with --match-viewer the screen takes its size, refresh rate and scale (screen_mode.py).
+    screen = (screen_mode.wanted(request.query, args.match_limit)
+              if getattr(args, "match_viewer", False) else None)
+    session = Session(ws, asyncio.get_running_loop(), args, datagrams, viewer_codecs, captures, screen)
     request.app["sessions"].add(session)
     try:
         # The newest viewer takes over. The one before is stopped first, so its encoder leaves the capture before
@@ -1099,6 +1134,16 @@ def main():
                         help="keep the screen capture this long after the last viewer leaves, so a reconnect does "
                              "not start a new one (Hyprland 0.55.2 can crash when one starts soon after another "
                              "ended); 0 lets it go at once")
+    parser.add_argument("--match-viewer", action=argparse.BooleanOptionalAction, default=True,
+                        help="give a headless Hyprland screen the size, refresh rate and scale of the viewer's "
+                             "window, so the picture is shown pixel for pixel (screen_mode.py); a real monitor is "
+                             "never changed. --no-match-viewer leaves the screen as it is")
+    parser.add_argument("--match-limit", default="3840x2160@120", metavar="WxH@HZ",
+                        help="the largest screen and highest refresh rate --match-viewer sets; a larger window "
+                             "gets a screen of its shape within this")
+    parser.add_argument("--output", default="",
+                        help="the Hyprland output --match-viewer sets, which should be the one captured "
+                             "(default: the only output, or with several the focused one)")
     parser.add_argument("--input", choices=["wayland", "none"], default="wayland",
                         help="wayland: inject mouse and keyboard through the compositor's virtual input protocols")
     parser.add_argument("--wayland-display", default="",
@@ -1129,6 +1174,12 @@ def main():
             parser.error(f"--{name.replace('_', '-')} must be more than 0")
     if not 0 <= args.capture_linger < 1e9:
         parser.error("--capture-linger must be 0 or more")
+    try:
+        args.match_limit = screen_mode.parse_limit(args.match_limit)
+    except ValueError as error:
+        parser.error(f"--match-limit: {error}")
+    if args.capture != "portal":
+        args.match_viewer = False   # the output's name and mode are asked of Hyprland
     config_dir = pathlib.Path(args.config_dir)
     if args.set_password:
         web_auth.set_password(config_dir)
