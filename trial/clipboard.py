@@ -168,6 +168,7 @@ class HostClipboard:
         self.ours = None          # the text of our own latest set_text
         self.settling = False
         self.retry = None
+        self.unsupported = False  # the compositor has no ext-data-control (GNOME): trying again will not help
 
     @property
     def available(self):
@@ -175,7 +176,7 @@ class HostClipboard:
 
     def attach(self, session):
         self.sessions.append(session)
-        if self.display is None and self.retry is None:
+        if self.display is None and self.retry is None and not self.unsupported:
             self.connect(announce=False)   # the session says hello itself
 
     def detach(self, session):
@@ -205,6 +206,7 @@ class HostClipboard:
             display.roundtrip()
             for needed in ("wl_seat", "ext_data_control_manager_v1"):
                 if needed not in found:
+                    self.unsupported = True
                     raise RuntimeError(f"compositor does not offer {needed}")
             self.seat = registry.bind(found["wl_seat"], WlSeat, 1)
             self.manager = registry.bind(found["ext_data_control_manager_v1"], ExtDataControlManagerV1, 1)
@@ -236,13 +238,14 @@ class HostClipboard:
         return True
 
     def retry_later(self):
-        if self.sessions and self.retry is None:
+        if self.sessions and self.retry is None and not self.unsupported:
             self.retry = self.loop.call_later(RETRY_SECONDS, self.connect)
 
     def lost(self, error):
         """The compositor went away (Hyprland restarted). Try again for as long as somebody is watching."""
         if self.display is None:
             return
+        self.unsupported = False   # whatever starts in its place may differ
         print(f"clipboard: lost the compositor: {error}", flush=True)
         self.drop()
         self.error = str(error)
