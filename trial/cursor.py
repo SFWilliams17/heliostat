@@ -220,7 +220,7 @@ def load_theme(theme=None, size=None, bases=None):
     return cursors
 
 
-def find_cursor(with_cursor, without, width, height, stride, pointer, theme, slack=0):
+def find_cursor(with_cursor, without, width, height, stride, pointer, theme, slack=0, largest=MAX_CURSOR):
     """What a screenshot pair shows. `pointer` is where the pointer was in the pictures; `slack` is how many
     pixels that may be off (the pointer was moving). Returns None when the pictures do not differ (no cursor), else
     {"w", "h", "hx", "hy", "rgba", "exact"}, or "busy" when the difference is too large to be a cursor."""
@@ -228,7 +228,7 @@ def find_cursor(with_cursor, without, width, height, stride, pointer, theme, sla
     if box is None:
         return None
     x0, y0, x1, y1 = box
-    if x1 - x0 > MAX_CURSOR or y1 - y0 > MAX_CURSOR:
+    if x1 - x0 > largest or y1 - y0 > largest:
         return "busy"
     px, py = pointer
     for cursor in theme:

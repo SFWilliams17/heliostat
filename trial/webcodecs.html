@@ -21,6 +21,7 @@
 import { setupInput, setupLatencyTest } from './input.js';
 import { openDatagrams } from './datagram.js';
 import { createAudio } from './audio.js';
+import { setupCursor } from './cursor.js';
 // Frames arrive over a WebSocket, are decoded here with WebCodecs and handed straight to a <video> element through
 // a track generator. There is no jitter buffer in this path.
 const video = document.getElementById('video');
@@ -142,7 +143,7 @@ let lastMessageAt = 0;
 let retry = 0;
 let reconnectTimer = null;
 function connect() {
-  const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?codecs=${viewerCodecs}`);
+  const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?codecs=${viewerCodecs}${cursor ? '&cursor=local' : ''}`);
   sock.binaryType = 'arraybuffer';
   ws = sock;
   sock.onopen = () => {
@@ -202,6 +203,7 @@ function onMessage(event) {
         .catch((e) => { window.heliostat.datagramError = String(e); });
       return;
     }
+    if (cursor && (data.type === 'cursor' || data.type === 'cursorpos')) { cursor.onMessage(data); return; }
     if (data.type === 'host') {
       window.heliostat.host = data;
       if (data.probes && data.probes.length && window.heliostat.hostProbes) window.heliostat.hostProbes.push(...data.probes);
@@ -268,7 +270,9 @@ video.requestVideoFrameCallback(onFrame);
 const controls = document.getElementById('controls');
 const params = new URLSearchParams(location.search);
 // ?noinput=1 leaves input off, to compare display timing with and without it.
-if (params.get('noinput') !== '1') setupInput({ video, send: sendInput, controls });
+// ?cursor=local (and a host started with --cursor local): the browser draws the pointer itself (cursor.js).
+const cursor = params.get('cursor') === 'local' ? setupCursor({ video, send, sendInput }) : null;
+if (params.get('noinput') !== '1') setupInput({ video, send: cursor ? cursor.sendInput : sendInput, controls });
 setupLatencyTest({ video, send: sendInput, controls, hooks });
 codecsChecked.then(connect);
 
@@ -321,6 +325,8 @@ setInterval(() => {
     h.audio ? `audio ${h.audio.state}  buffer ${h.audio.bufferedMs} ms (target ${h.audio.targetMs})  device ${h.audio.outputLatencyMs} ms  ` +
       `underruns ${h.audio.underruns}  rebuilt ${h.audio.recovered}  skipped ${h.audio.skipped}` +
       (h.audio.state === 'suspended' ? '  (click the page for sound)' : '') : 'audio off',
+    h.cursor ? `cursor ${h.cursor.state}  shape ${h.cursor.id ?? '–'} of ${h.cursor.shapes}` +
+      (h.cursor.exact === false ? ' (cut out)' : '') + (h.cursor.locked ? '  locked' : '') : 'cursor in the video',
   ].join('\n');
 }, 1000);
 </script>
