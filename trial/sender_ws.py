@@ -33,8 +33,7 @@ gi.require_version("GstVideo", "1.0")
 from aiohttp import web  # noqa: E402
 from gi.repository import GLib, Gst, GstVideo  # noqa: E402
 
-from mutter_capture import MutterCapture, node_serial  # noqa: E402
-from portal_capture import STREAM_PROPERTIES, PortalCapture  # noqa: E402
+from capture_keeper import CaptureKeeper  # noqa: E402
 import web_auth  # noqa: E402
 from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
 from frame_gate import KEEPALIVE_GATED_MS, KEEPALIVE_MS, FrameGate  # noqa: E402
@@ -60,10 +59,10 @@ HEADER = struct.Struct("<BBHId")   # WebSocket binary messages: type (1 video, 2
 FLAG_KEY = 1
 MAX_PENDING_SENDS = 4
 
-PIPELINE = (
-    "pipewiresrc name=src {source} do-timestamp=true keepalive-time={keepalive} "
-    "! {convert} name=conv ! {caps} "
-    "! {encoder} name=enc "
+# A viewer's part of the pipeline. The capture part (pipewiresrc, the converter, a tee) is shared and kept between
+# viewers: capture_keeper.py.
+BRANCH = (
+    "{encoder} name=enc "
     "! {encoded_caps} "
     "! appsink name=sink emit-signals=true sync=false max-buffers=2 drop=false"
 )
@@ -86,10 +85,18 @@ CAPS = {"va": "video/x-raw(memory:VAMemory),format=NV12"}
 
 
 class Session:
-    """One viewer: a capture, a pipeline and a WebSocket."""
+    """One viewer: an encoder behind the shared capture, and a WebSocket."""
 
-    def __init__(self, ws, loop, args, datagrams=None, viewer_codecs=()):
+    def __init__(self, ws, loop, args, keeper, datagrams=None, viewer_codecs=()):
         self.ws = ws
+        self.keeper = keeper
+        self.branch = None
+        self.enc = None
+        self.generation = 0
+        self.probes = []
+        self.silent_seconds = 0
+        self.capture_lock = threading.Lock()
+        self.stopped = False
         self.codec = "hevc" if args.codec == "hevc" and "hevc" in viewer_codecs else "h264"
         # Datagram path (datagram_transport.py): when the page opens a WebTransport session with the token this
         # session gives it, frames go out as datagrams with error correction instead of over the WebSocket.
@@ -99,7 +106,6 @@ class Session:
         self.lost_frames = 0
         self.loop = loop
         self.args = args
-        self.capture = PortalCapture() if args.capture == "portal" else MutterCapture()
         self.pipe = None
         self.sink = None
         self.frame_id = 0
@@ -143,36 +149,8 @@ class Session:
 
     def start(self):
         args = self.args
-        if args.capture == "portal":
-            fd, serial, size = self.capture.start()
-            print(f"capturing through the portal: PipeWire stream {serial}, size {size}", flush=True)
-            source = f'fd={fd} target-object={serial} stream-properties="{STREAM_PROPERTIES}"'
-        else:
-            node, connector = self.capture.start()
-            print(f"capturing {connector} from PipeWire node {node}", flush=True)
-            source = f"target-object={node_serial(node)}"
-        encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=self.encoder_kbps(args.bitrate),
-                                                extra=args.x264,
-                                                va=VA_ELEMENTS[self.codec])
-        convert = args.convert or CONVERTERS[args.encoder]
-        caps = args.caps or (f"video/x-raw,format={args.format}" if args.encoder == "x264" else CAPS[args.encoder])
-        description = PIPELINE.format(source=source, keepalive=KEEPALIVE_MS, convert=convert, caps=caps,
-                                      encoder=encoder,
-                                      encoded_caps=ENCODED_CAPS[self.codec].format(profile=args.profile))
-        print("pipeline:", description, flush=True)
-        self.pipe = Gst.parse_launch(description)
-        self.sink = self.pipe.get_by_name("sink")
-        self.sink.connect("new-sample", self.on_sample)
-        both = Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST
-        self.pipe.get_by_name("src").get_static_pad("src").add_probe(both, self.on_captured)
-        for element, pad, stage in (("conv", "sink", "toConvert"), ("conv", "src", "converted"),
-                                    ("enc", "src", "encoded")):
-            self.pipe.get_by_name(element).get_static_pad(pad).add_probe(both, self.stage_probe, stage)
-        if self.trim_wanted or self.gate:
-            self.pipe.get_by_name("conv").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.on_offered)
-        self.pipe.get_bus().add_signal_watch()
-        self.pipe.get_bus().connect("message::error", self.on_error)
-        self.pipe.set_state(Gst.State.PLAYING)
+        with self.capture_lock:
+            self.attach_capture()
         self.stats_timer = GLib.timeout_add(1000, self.report)
         if self.flow:
             self.adapt_timer = GLib.timeout_add(int(TICK_SECONDS * 1000), self.adapt)
@@ -199,6 +177,58 @@ class Session:
                 except Exception as error:  # the stream still works without input
                     print(f"input: not available: {error}", flush=True)
 
+    def attach_capture(self):
+        """Put this viewer's encoder behind the shared capture. Called with capture_lock held."""
+        args = self.args
+        encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=self.encoder_kbps(args.bitrate),
+                                                extra=args.x264,
+                                                va=VA_ELEMENTS[self.codec])
+        description = BRANCH.format(encoder=encoder, encoded_caps=ENCODED_CAPS[self.codec].format(profile=args.profile))
+        print("encoder:", description, flush=True)
+        self.pipe, self.branch, self.generation = self.keeper.attach(description)
+        self.enc = self.branch.get_by_name("enc")
+        self.sink = self.branch.get_by_name("sink")
+        self.sink.connect("new-sample", self.on_sample)
+        both = Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST
+
+        def probe(element, name, kinds, callback, *extra):
+            pad = element.get_static_pad(name)
+            self.probes.append((pad, pad.add_probe(kinds, callback, *extra)))
+
+        conv = self.pipe.get_by_name("conv")
+        probe(self.pipe.get_by_name("src"), "src", both, self.on_captured)
+        probe(conv, "sink", both, self.stage_probe, "toConvert")
+        probe(conv, "src", both, self.stage_probe, "converted")
+        probe(self.enc, "src", both, self.stage_probe, "encoded")
+        if self.trim_wanted or self.gate:
+            probe(self.enc, "sink", Gst.PadProbeType.BUFFER, self.on_offered)
+        self.silent_seconds = 0
+        self.keeper.start(self.branch)
+
+    def detach_capture(self):
+        """Take this viewer's encoder away; the capture stays for the next viewer. Called with capture_lock held."""
+        for pad, probe_id in self.probes:
+            pad.remove_probe(probe_id)
+        self.probes = []
+        if self.branch is not None:
+            self.keeper.detach(self.branch)
+        self.pipe = self.branch = self.enc = self.sink = None
+
+    def recapture(self):
+        """The screen cast is gone (the desktop restarted): get on a new one. report() tries each second."""
+        with self.capture_lock:
+            if self.stopped:
+                return
+            self.detach_capture()
+            with self.lock:
+                self.trim = None
+                self.last_pts = {}
+            try:
+                self.attach_capture()
+            except Exception as error:  # the desktop or its portal is not back yet
+                print(f"capture: no screen cast yet: {error}", flush=True)
+                self.detach_capture()
+
     def stop(self):
         if self.stats_timer:
             GLib.source_remove(self.stats_timer)
@@ -209,9 +239,9 @@ class Session:
         if self.trim_timer:
             GLib.source_remove(self.trim_timer)
             self.trim_timer = None
-        if self.pipe:
-            self.pipe.set_state(Gst.State.NULL)
-            self.pipe = None
+        with self.capture_lock:
+            self.stopped = True
+            self.detach_capture()
         if self.audio:
             self.audio.stop()
             self.audio = None
@@ -221,7 +251,6 @@ class Session:
         if self.input:
             self.input.close()
             self.input = None
-        self.capture.stop()
 
     def request_key_frame(self):
         if self.sink:
@@ -263,10 +292,6 @@ class Session:
             self.input.key(int(message["code"]), bool(message["down"]))
         elif kind == "release":
             self.input.release_all()
-
-    def on_error(self, _bus, message):
-        error, debug = message.parse_error()
-        print("pipeline error:", error.message, debug, flush=True)
 
     def click(self):
         if audio_stream is None:
@@ -395,7 +420,7 @@ class Session:
 
     def make_trim(self):
         """Called with the lock held, on the first encoded frame: read the encoder's frame rate and start the trim."""
-        caps = self.pipe.get_by_name("enc").get_static_pad("sink").get_current_caps() if self.pipe else None
+        caps = self.enc.get_static_pad("sink").get_current_caps() if self.enc else None
         # The capture's caps say framerate=0/1 (frames come when the screen changes) and max-framerate=120/1; the
         # encoder budgets each frame for the maximum. This PyGObject's structures have no get_fraction, so read the
         # caps string.
@@ -425,8 +450,8 @@ class Session:
     def set_encoder_bitrate(self):
         """Give the encoder the corrected figure for its level. Called with the lock held."""
         self.given_kbps = self.encoder_kbps(self.level_kbps)
-        if self.pipe:
-            self.pipe.get_by_name("enc").set_property("bitrate", self.given_kbps)
+        if self.enc:
+            self.enc.set_property("bitrate", self.given_kbps)
 
     def adapt(self):
         """Every quarter second: let flow control pick the bitrate."""
@@ -446,9 +471,10 @@ class Session:
                 self.set_encoder_bitrate()
         if self.gate:
             # While frames are left out, the last frame of a burst may be one of them: repeat the screen sooner.
-            if keepalive != self.keepalive_ms and self.pipe:
+            pipe = self.pipe
+            if keepalive != self.keepalive_ms and pipe:
                 self.keepalive_ms = keepalive
-                self.pipe.get_by_name("src").set_property("keepalive-time", keepalive)
+                pipe.get_by_name("src").set_property("keepalive-time", keepalive)
             if level and self.args.log_bitrate:
                 print(f"bitrate: encoder level {level} kbit/s for a target of {self.target_kbps}", flush=True)
         return True
@@ -531,7 +557,8 @@ class Session:
     def record_stage(self, pad, buffer, stage):
         """Capture stamps each frame with the pipeline's running time; x264enc shifts timestamps, so the pad's
         segment turns a timestamp back into running time before comparing it with the clock."""
-        clock = self.pipe.get_clock() if self.pipe else None
+        pipe = self.pipe  # a viewer leaving clears self.pipe from another thread
+        clock = pipe.get_clock() if pipe else None
         segment_event = pad.get_sticky_event(Gst.EventType.SEGMENT, 0)
         if clock is None or segment_event is None or buffer.pts == Gst.CLOCK_TIME_NONE:
             return
@@ -539,7 +566,7 @@ class Session:
             return
         self.last_pts[stage] = buffer.pts
         stamped = segment_event.parse_segment().to_running_time(Gst.Format.TIME, buffer.pts)
-        elapsed = (clock.get_time() - self.pipe.get_base_time() - stamped) / 1e6
+        elapsed = (clock.get_time() - pipe.get_base_time() - stamped) / 1e6
         with self.lock:
             self.stage_ms.setdefault(stage, []).append(elapsed)
 
@@ -547,6 +574,13 @@ class Session:
         with self.lock:
             stages, self.stage_ms = self.stage_ms, {}
             frames, self.frames = self.frames, 0
+        # The capture repeats the screen at least once a second, so three seconds with nothing mean the cast is dead.
+        self.silent_seconds = 0 if frames else self.silent_seconds + 1
+        if self.silent_seconds >= 3 and self.branch is not None:
+            self.keeper.give_up(self.generation)
+        if self.branch is None or self.keeper.stale(self.generation):
+            self.recapture()
+        with self.lock:
             dropped, self.dropped = self.dropped, 0
             encoded, self.encoded_bytes = self.encoded_bytes, 0
         with self.lock:
@@ -596,7 +630,8 @@ async def websocket(request):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     datagrams = request.app.get("datagrams")
     viewer_codecs = request.query.get("codecs", "h264").split(",")
-    session = Session(ws, asyncio.get_running_loop(), request.app["args"], datagrams, viewer_codecs)
+    session = Session(ws, asyncio.get_running_loop(), request.app["args"], request.app["capture"], datagrams,
+                      viewer_codecs)
     try:
         session.start()
         if datagrams is not None:
@@ -697,6 +732,14 @@ def main():
     threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
     app = web.Application()
     app["args"] = args
+    # One screen cast for the sender's whole life: ending one can crash Hyprland (capture_keeper.py).
+    convert = args.convert or CONVERTERS[args.encoder]
+    caps = args.caps or (f"video/x-raw,format={args.format}" if args.encoder == "x264" else CAPS[args.encoder])
+    app["capture"] = CaptureKeeper(args, convert, caps, KEEPALIVE_MS)
+
+    async def close_capture(_app):
+        _app["capture"].close()
+    app.on_cleanup.append(close_capture)
     web_auth.install(app, auth, tls=ssl_context is not None)
     if ssl_context is not None and args.datagrams:
         if DatagramServer is None:
