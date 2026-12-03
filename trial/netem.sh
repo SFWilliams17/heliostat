@@ -17,6 +17,11 @@
 #   cable     15 ms delay, 3 ms jitter, 0.1% loss
 #   mobile    35 ms delay, 12 ms jitter, 1% loss
 #   bad       60 ms delay, 25 ms jitter, 3% loss
+#   wifi-inorder, bad-inorder
+#             the same, but packets stay in order. With jitter alone netem delays each packet on its own and
+#             reorders them heavily, which real links rarely do, and Chrome then loses about a tenth of the
+#             WebTransport datagrams before the page sees them (docs/baseline.md, flow control on a link that is too
+#             small). A rate makes netem queue each packet behind the one before; the delay then sits near its top.
 #   burst     15 ms delay, losses in short bursts (about 1% of packets, several in a row)
 #   slow      15 ms delay, capped at 4 Mbit/s
 #   tight     15 ms delay, capped at 1.5 Mbit/s
@@ -58,6 +63,8 @@ case "${1:-status}" in
   cable)   apply delay 15ms 3ms distribution normal loss 0.1% ;;
   mobile)  apply delay 35ms 12ms distribution normal loss 1% ;;
   bad)     apply delay 60ms 25ms distribution normal loss 3% ;;
+  wifi-inorder) apply delay 4ms 3ms distribution normal loss 0.2% rate 1gbit limit 10000 ;;
+  bad-inorder)  apply delay 60ms 25ms distribution normal loss 3% rate 1gbit limit 10000 ;;
   burst)   apply delay 15ms loss gemodel 1% 30% 70% 0.1% ;;
   slow)    apply delay 15ms rate 4mbit limit 1000 ;;
   tight)   apply delay 15ms rate 1500kbit limit 1000 ;;

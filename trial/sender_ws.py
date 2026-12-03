@@ -430,6 +430,7 @@ class Session:
             if self.flow:
                 skip, ask = self.flow.should_skip(key)
                 if skip:
+                    self.keys.on_skipped(key)
                     if ask and self.keys.want(time.monotonic()):
                         GLib.idle_add(self.request_key_frame)
                     self.dropped += 1
@@ -511,7 +512,7 @@ class Session:
             if self.flow:
                 # Not an acknowledgement: the time it took to give the frame up says nothing about the link.
                 self.flow.on_done(frame_id)
-                self.flow.note_loss()
+                self.flow.note_loss(time.monotonic())
         self.ask_key_frame(frame_id)
 
     def encoder_kbps(self, kbps):

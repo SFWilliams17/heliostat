@@ -42,6 +42,12 @@ class KeyFrames:
             self.asked_at = None
             self.pending = False
 
+    def on_skipped(self, key):
+        """A frame the encoder made was left out (flow control skipped it). If it was the key frame asked for, it never
+        reached the viewer, so the next request must not be dropped as already on its way."""
+        if key:
+            self.asked_at = None
+
     def want(self, now, lost_id=None):
         """A request for a key frame (lost_id: the frame given up, if known). Returns whether to ask the encoder."""
         self.asked += 1

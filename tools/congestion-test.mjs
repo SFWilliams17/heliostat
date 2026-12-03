@@ -16,7 +16,7 @@ import { startChrome } from './test-chrome.mjs';
 const [url, cookieArg, profile, seconds = '150', inputAt = '', query = ''] = process.argv.slice(2);
 if (!url || !cookieArg?.startsWith('cookie:') || !profile) throw new Error('usage: congestion-test.mjs <url> cookie:<file> <profile-dir> <seconds> [input times] [query]');
 const cookie = readFileSync(cookieArg.slice(7), 'utf8').trim();
-const port = Number(process.env.CDP_PORT || 9337);   // another test Chrome on the same port would be driven instead
+const port = Number(process.env.CDP_PORT || 9347);   // its own port: another test Chrome on it would be driven instead
 const { chrome, target } = await startChrome({ profile, port, args: ['--window-position=32,94', '--window-size=1157,1048',
   ...(process.env.CHROME_ARGS || '').split(' ').filter(Boolean)] });
 const ws = new WebSocket(target.webSocketDebuggerUrl);

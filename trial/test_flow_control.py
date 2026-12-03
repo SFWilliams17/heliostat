@@ -209,6 +209,19 @@ class SmallLinkDecisionsTest(unittest.TestCase):
         t, _ = stream_into(flow, 100000, 10, start=t, first_id=10000)  # 3000 to 16000 in about 7 s
         self.assertEqual(flow.target_kbps, 16000)
 
+    def test_skipping_asks_again_until_a_key_frame_comes(self):
+        flow = FlowControl(8000)
+        flow.on_send(1, 10000, 0.0)
+        skip, _ = flow.should_skip(False, 0.5)    # backlog: skipping
+        self.assertTrue(skip)
+        flow.on_ack(1, 0.55)
+        skip, ask = flow.should_skip(False, 0.6)
+        self.assertTrue(skip and ask)
+        skip, ask = flow.should_skip(False, 0.7)
+        self.assertTrue(skip and not ask)
+        skip, ask = flow.should_skip(False, 1.1)  # the key frame never came: ask again
+        self.assertTrue(skip and ask)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

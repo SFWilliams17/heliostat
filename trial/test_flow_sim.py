@@ -10,7 +10,8 @@ The model, kept close to what Run 31 measured on the real thing (docs/baseline.m
 - On the wire a frame costs WIRE_TIMES its size (error correction, headers) and sound takes SOUND_KBPS of the link
   all the time. The link sends one thing at a time at its rate, then adds a fixed delay each way; its queue has no
   limit (netem's held 1000 packets and dropped none in any run).
-- The page hands frames on in order, acknowledges each when it has all of it, and can lose a whole frame (loss).
+- The page hands frames on in order, acknowledges each when it has all of it, and loses a frame when its packets are
+  lost beyond what the error correction rebuilds (loss is per packet, so a larger frame is lost more often).
   A frame lost is given up once a later one is complete; the page then asks for a key frame, and shows nothing until
   one comes.
 """
@@ -44,8 +45,20 @@ class Link:
         video_kbps = max(50, self.kbps - SOUND_KBPS)
         start = max(now, self.free_at)
         self.free_at = start + size * WIRE_TIMES * 8 / (video_kbps * 1000)
-        lost = self.random.random() < self.loss
-        return self.free_at + self.delay + max(0.0, self.random.gauss(0, self.jitter)), lost
+        return self.free_at + self.delay + max(0.0, self.random.gauss(0, self.jitter)), self.frame_lost(size)
+
+    def frame_lost(self, size):
+        """loss is per packet. As datagram_transport.py sends them: 1000 bytes a packet, one XOR parity packet for
+        each group of up to 5, interleaved; a frame is lost when a group loses two of its packets."""
+        if not self.loss:
+            return False
+        data = max(1, -(-size // 1000))
+        groups = max(1, -(-data // 5))
+        for g in range(groups):
+            members = len(range(g, data, groups)) + 1
+            if sum(self.random.random() < self.loss for _ in range(members)) > 1:
+                return True
+        return False
 
 
 class Run:
@@ -87,6 +100,7 @@ class Run:
         skip, ask = self.flow.should_skip(key, now)
         if skip:
             self.count(now, "skips")
+            self.keys.on_skipped(key)
             if ask and self.keys.want(now):
                 self.force_key = True
             return
@@ -146,7 +160,7 @@ class Run:
                         self.flow.on_ack(fid, at)
                     elif kind == "lost":
                         self.flow.on_done(fid, at)
-                        self.flow.note_loss()
+                        self.flow.note_loss(at)
                         if self.keys.want(at, fid):
                             self.force_key = True
                 self.page(now)
@@ -265,7 +279,10 @@ class SmallLinkTest(unittest.TestCase):
         keys = run.total("keys", 0, 30)
         # Every frame lost costs at most one key frame, and losses that a key frame on its way cures cost none.
         self.assertLessEqual(keys, lost + 3)
-        self.assertGreater(len(run.page_shown) / 30, 40)
+        # Smaller frames lose fewer packets each: the rate comes down until frames are rarely lost (the version that
+        # cut only on two losses in one tick lost 2 frames a second here and froze 28 times a minute).
+        self.assertLess(lost / 30, 1.0)
+        self.assertGreater(len(run.page_shown) / 30, 30)
 
 
 if __name__ == "__main__":

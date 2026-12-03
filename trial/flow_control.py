@@ -75,8 +75,13 @@ SKIP_MS = 250              # a backlog longer than this starts a skip
 SKIP_KEY_TIMES = 2.0       # and longer than this many times what the key frame that ends it would take to send
 BRAKE_SECONDS = 0.2        # sent more than BRAKE_TIMES what was acknowledged over this long, with the oldest frame out
 BRAKE_TIMES = 2.0          # waiting past the queue threshold: the link is far smaller than the stream; skip at once
+HELD_SECONDS = 0.5         # after a frame is reported lost: acknowledgements held behind it say nothing of the link
+ASK_AGAIN_SECONDS = 0.5    # skipping and waiting for a key frame: ask again this often until one comes
 STALL_SECONDS = 1.0        # frames out, nothing acknowledged or reported done for this long: given up
-LOSS_CUT = 0.7             # two or more frames lost in a tick: smaller frames lose fewer packets each
+LOSS_CUT = 0.7             # LOSS_COUNT frames lost within LOSS_SECONDS: smaller frames lose fewer packets each
+LOSS_COUNT = 2
+LOSS_SECONDS = 2.0         # two in a tick, as it was, almost never happened at 1 to 2 losses a second
+LOSS_EVERY = 1.0           # at most one loss cut this often
 EARLY = 0.05               # ticks come every TICK_SECONDS give or take a little; a wait of n ticks allows for this
 
 
@@ -102,6 +107,8 @@ class FlowControl:
         self.key_target_s = 0.0                    # and its size in seconds of the target it was sent at
         self.link_kbps = None                      # what the link delivered when it last had a queue
         self.link_at = None
+        self.loss_kbps = None                      # the target when losses last forced a cut
+        self.loss_at = None
         self.draining = False                      # a cut was made and its effect has not shown yet
         self.cut_id = 0                            # the last frame sent before that cut
         self.drained_at = None
@@ -110,8 +117,10 @@ class FlowControl:
         self.moved_at = None                       # when a frame was last sent, acknowledged or reported done
         self.skipping = False
         self.braked = False                        # braking() stopped a frame since the last tick
-        self.asked_since_clear = False
+        self.asked_at = None                       # when this skip last asked for a key frame
         self.losses = 0
+        self.loss_times = collections.deque()      # when frames were reported lost, for the loss rate
+        self.lost_at = None                        # when the page last reported a frame given up
         self.bytes_acked = 0
         self.decreases = 0
         self.given_up = 0
@@ -162,6 +171,8 @@ class FlowControl:
         # later frame look queued (a false cut each time a key frame went out on a clear link). So a sample is never
         # below the shortest delay measured.
         sample = max(delay - send_ms, min(d for _, d in self.raw_history))
+        if self._held(now):
+            return
         paused = self.last_ack_at is None or now - self.last_ack_at >= PAUSE_SECONDS
         self.last_ack_at = now
         # After a pause the average is of frames from before it and says nothing about the link now.
@@ -169,9 +180,11 @@ class FlowControl:
             self.recent_ms = sample
         else:
             # The spread is the link's jitter; a queue building makes each sample far from the average too, and
-            # counted in, it raised the threshold as fast as the queue grew, so the queue was never seen.
+            # counted in, it raised the threshold as fast as the queue grew, so the queue was never seen. Left out only
+            # while there is other evidence of a queue (a cut draining, a skip): left out always, a jittery link's
+            # spread stayed small and its jitter read as a queue.
             floor = self.floor_ms()
-            if floor is None or sample - floor <= self.queue_cut_ms():
+            if floor is None or sample - floor <= self.queue_cut_ms() or not (self.draining or self.skipping):
                 self.spread_ms = (1 - SMOOTH) * self.spread_ms + SMOOTH * abs(sample - self.recent_ms)
             self.recent_ms = (1 - SMOOTH) * self.recent_ms + SMOOTH * sample
         self.smooth_history.append((now, self.recent_ms))
@@ -202,9 +215,16 @@ class FlowControl:
             self.moved_at = now
         return count
 
-    def note_loss(self):
-        """A frame was lost for good on the datagram path (more loss than its error correction could repair)."""
+    def note_loss(self, now=None):
+        """A frame was lost for good on the datagram path (more loss than its error correction could repair).
+        The page acknowledges frames in order, so every later frame's acknowledgement waited behind it until the
+        page gave it up (60 to 200 ms): a stall that looks like a queue and a link far slower than it is."""
         self.losses += 1
+        self.loss_times.append(_clock(now))
+        self.lost_at = _clock(now)
+
+    def _held(self, now):
+        return self.lost_at is not None and now - self.lost_at < HELD_SECONDS
 
     # Signals
 
@@ -305,14 +325,17 @@ class FlowControl:
         self.braked = self.braked or brake
         if brake or backlog > self.skip_limit_ms():
             self.skipping = True
-            self.asked_since_clear = False
+            self.asked_at = None
             return True, False
         if self.skipping:
             if not key:
                 # Backlog cleared, but a delta frame cannot be decoded after skipped ones: ask for a key frame now
-                # (one asked for earlier may itself have been skipped) and skip until it comes.
-                ask = not self.asked_since_clear
-                self.asked_since_clear = True
+                # (one asked for earlier may itself have been skipped) and skip until it comes. Asked only once,
+                # a request that the key frame rules dropped (one was already on its way, then skipped) left the
+                # stream skipping for good: 15 s until the run ended.
+                ask = self.asked_at is None or now - self.asked_at >= ASK_AGAIN_SECONDS - EARLY
+                if ask:
+                    self.asked_at = now
                 return True, ask
             self.skipping = False
         return False, False
@@ -339,16 +362,21 @@ class FlowControl:
         queue = self.queue_ms()
         backlog = self.backlog_ms(now)
         delivered = self.delivered_kbps(now)
-        lossy = self.losses >= 2
+        while self.loss_times and now - self.loss_times[0] > LOSS_SECONDS:
+            self.loss_times.popleft()
+        lossy = len(self.loss_times) >= LOSS_COUNT
         self.losses = 0
-        # A brake stops the queue before the acknowledgements show it, and is as sure a sign.
-        queued = queue > self.queue_cut_ms() or backlog > self.skip_limit_ms() or self.braked
+        # A brake skips at once, but a frame lost on its way stalls the acknowledgements just the same, so for the
+        # target it takes the backlog limit (or the delay) to show a queue.
+        queued = queue > self.queue_cut_ms() or backlog > self.skip_limit_ms()
         self.braked = False
-        if queued and delivered is not None:
+        if queued and delivered is not None and not self._held(now):
             # With a queue standing, frames arrive at the link's pace: that is what it carries.
             self.link_kbps, self.link_at = delivered, now
         if self.link_at is not None and now - self.link_at > LINK_FORGET_SECONDS:
             self.link_kbps = None
+        if self.loss_at is not None and now - self.loss_at > LINK_FORGET_SECONDS:
+            self.loss_kbps = None
         if self.draining and now - self.last_decrease > DRAIN_MOST_SECONDS:
             self.draining = False   # the cut did not drain the queue; if it is still there, cut again below
         if queued and not self.draining:
@@ -360,8 +388,10 @@ class FlowControl:
             aim = self._aim(queued)
             if self.target_kbps > RECUT_ABOVE * aim:
                 self._cut(aim, now)
-        elif lossy and now - self.last_decrease > 0.5:
-            self._cut(self.target_kbps * LOSS_CUT, now, drain=False)
+        elif lossy:
+            if now - self.last_decrease >= LOSS_EVERY - EARLY:
+                self.loss_kbps, self.loss_at = self.target_kbps, now
+                self._cut(self.target_kbps * LOSS_CUT, now, drain=False)
         elif not queued and not self.draining and queue < self.queue_low_ms():
             self._raise(now)
         return self.target_kbps if self.target_kbps != old else None
@@ -392,7 +422,10 @@ class FlowControl:
         # what the link carries.
         if self.sent_kbps(now) < USED_SHARE * self.target_kbps:
             return
-        link = self.link_kbps
+        # A rate at which losses forced a cut is a limit too: on a lossy link more bitrate is more packets a frame
+        # and more frames lost. Ramping straight back at the fast step after each loss cut swung the target from 500
+        # to 5600 and restarted the encoder 15 times in two minutes (3% loss, in order).
+        link = min((r for r in (self.link_kbps, self.loss_kbps) if r is not None), default=None)
         if link is None or self.target_kbps >= NEAR_TO * link:
             step = FAST_STEP     # past the old limit with no queue: the link got faster, or the cap lifted
         elif self.target_kbps >= NEAR_FROM * link:
