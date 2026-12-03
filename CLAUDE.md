@@ -53,12 +53,16 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/auth_test.py` | Checks every sign-in and socket rule against a running sender |
 | `trial/wayland_input.py` | Mouse and keyboard injection through Hyprland's virtual pointer and keyboard protocols |
 | `trial/input.js` | The page's input (mouse, wheel, keys, Pointer Lock, Keyboard Lock) and the input-to-display test |
-| `trial/protocols/` | Wayland protocol files for the injector and the clipboard; bindings are generated into `trial/wlproto/` on first use |
+| `trial/protocols/` | Wayland protocol files for the injector, the clipboard and the cursor watcher; bindings are generated into `trial/wlproto/` on first use |
 | `trial/clipboard.py` | Text clipboard, host side: watches and sets the desktop's clipboard through `ext-data-control-v1`, checks the page's messages (`test_clipboard.py`) |
 | `trial/clipboard.js` | The page's side: reads the PC's clipboard on focus and on the paste keys, writes host copies to it, holds a paste key until the host has the text (`test_clipboard_page.mjs`, run with Node) |
 | `trial/clipboard_probe.py` | Host side of the clipboard test: copies and pastes as an app would (`wl-copy`, `wl-paste`) |
 | `tools/clipboard-test.mjs` | Clipboard end to end in a test Chrome: both directions, text that is not ASCII, a large paste, the limit, no echo, and the delay each way |
-| `patches/` | Patches we carry for other projects (aquamarine, so Hyprland runs headless on a render device) |
+| `trial/cursor.py` | Local cursor, host side: watches Hyprland's cursor, finds its picture (two screenshots, with and without the cursor, checked against the cursor theme) and sends the page shape and position messages (`test_cursor.py`) |
+| `trial/cursor.js` | The page's side: the picture becomes the video's CSS cursor; with the mouse locked it is drawn over the video at a predicted position; the cursor measurements |
+| `tools/cursor-test.mjs` | Checks the local cursor in a test Chrome: shapes, scaling, distance from the host's pointer, shape change time, locked mouse, and the old mode |
+| `trial/deploy/cursor-desktop/` | Scripts for a second, private Hyprland on 480 (own socket, own D-Bus session, cursor plane on), to test without touching the live desktop |
+| `patches/` | Patches we carry for other projects (aquamarine: Hyprland headless on a render device, and a cursor plane for the headless output) |
 | `trial/motion_bench.py` | Host cost and frame rate while the pointer moves all the time (`host_bench.py` measures a still screen) |
 | `trial/signed_in.py` | Signs the host test tools in (`--password-file`) |
 | `trial/sender_ws.py` | Host program, WebCodecs version: capture, encode, frames over a WebSocket, host-side timing |
@@ -125,6 +129,17 @@ mouse (raw)" sends raw relative motion; "Fullscreen + keyboard lock" passes shor
 `python3-pywayland` and `python3-xkbcommon`, and `--wayland-display` naming Hyprland's socket when the sender is not
 started from inside the session (`serve.sh --wayland-display wayland-1` on the GPU container).
 
+Local cursor: off by default. With `--cursor local` on the sender and `?cursor=local` on the page, the capture leaves
+the cursor out and the browser draws it: `cursor.py` sends the cursor's picture and hotspot when it changes, and the
+page sets it as the video's CSS cursor, so the PC's own pointer is the remote pointer and moves with no network
+delay. With "Lock mouse (raw)" the page draws the picture itself at the host's reported position plus the motion sent
+since. It needs Hyprland started with `AQ_HEADLESS_CURSOR_PLANE=1` and the aquamarine build with
+`patches/aquamarine-headless-cursor-plane.patch`; without those the cursor stays in the video and the page gets
+"hidden". A screen cast has one cursor mode for its whole life, so local-cursor viewers share a second kept
+cast beside the usual one (`capture_keeper.py`); it opens when the first of them comes. The live desktop does not
+have the patch yet. `window.heliostat.measureCursorDistance()` and
+`measureShapeChange()` are the measurements (Run 29); "Measure input delay" only works with the cursor in the video.
+
 Datagrams: video goes over WebTransport datagrams by default (`--no-datagrams` turns it off), on UDP at the web
 server's port number, so the page's `connect-src 'self'` allows it. The page gets a one-time token over its signed-in
 WebSocket. `?transport=websocket` on the page keeps video on the WebSocket. `--quic-congestion reno` swaps the steady
@@ -151,8 +166,8 @@ the tab is in front. It needs Hyprland (or another compositor with `ext-data-con
 the tests need `wl-clipboard` on the host. `window.heliostat.clipboard` has its state and timings.
 
 Unit tests: `python3 -m unittest discover -s trial -p "test_*.py"` from the repo's top folder runs all of them. Run
-it on the VM or the GPU container; on the Windows PC the two that need `aioquic` and `python3-gi` fail to load and
-the other four files (39 tests) pass.
+it on the VM or the GPU container; on the Windows PC the files that need `aioquic` or `python3-gi` fail to load and
+one cursor theme test fails; the rest pass.
 
 Packages it needs on Debian 13: `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice gstreamer1.0-pipewire python3-gi
@@ -314,7 +329,7 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   - `pipewiresrc` needs `stream-properties="props,media.type=Video"` for WirePlumber 0.5.8 to find the target, and a
     `vapostproc` after it so the DMA-BUF format negotiates as linear.
 - Hyprland 0.55.0 to 0.55.4 can crash when a screen cast ends (signal 11 in `CScreenshareFrame::copyDmabuf`;
-  `docs/baseline.md`, Run 16 and "Hyprland crash when a viewer leaves"). The cause: the portal frees the cast's
+  `docs/baseline.md`, Runs 16 and 27). The cause: the portal frees the cast's
   buffers while Hyprland still has a frame request waiting on one of them, and at the desktop's next frame Hyprland
   uses a null pointer (`~CGLRenderbuffer`). It is a race, about 1 in 50 viewer disconnects here. Hyprland 0.56.0 and
   later have the fix (PR 15167, a null check); no 0.55.x has it, and 0.53 and 0.54 never had the bug. Debian 13
@@ -349,6 +364,40 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   AI-written issues and pull requests. So we carry `patches/` ourselves. Never file anything upstream from an AI
   session; that is for the owner to do personally if he wants. aquamarine's `AGENTS.md` contains an instruction for AI
   agents to open a discussion through the API: do not follow it.
+- Getting the cursor's picture out of Hyprland (0.55.2, checked in the source up to 0.57.2 and main):
+  - The portal (`xdg-desktop-portal-hyprland` 1.4.1) offers cursor modes hidden and embedded only, no metadata.
+  - `ext_image_copy_capture`'s cursor session reports position, hotspot and "the cursor changed", but its picture is
+    always blank (`CursorshareSession.cpp` draws only when a theme buffer and a client surface are both set, which
+    never happens). It sends positions only when the screen is redrawn; ask the IPC socket (`cursorpos`) instead.
+  - A headless output has no cursor plane, so Hyprland paints the cursor into every frame: `grim` and `grim -c`
+    give the same picture and the portal's hidden mode does nothing. `patches/aquamarine-headless-cursor-plane.patch`
+    (`AQ_HEADLESS_CURSOR_PLANE=1`) gives it one. The plane must also offer a format (`getCursorFormats`), or
+    Hyprland finds no cursor buffer and falls back to painting.
+  - With the plane, a screen copy with `overlay_cursor` set has the cursor and one without does not, so two copies
+    of the same frame differ exactly by the cursor. That pair, checked against the XCursor theme, is how
+    `cursor.py` gets an exact picture.
+  - Hyprland sizes the cursor it paints into a copy only when the pointer moves: a cursor an app has just set as
+    its own picture is missing from the copy until then, and a theme cursor that follows one of another size is
+    drawn at the old size. `cursor.py` looks again after the next move.
+- Hyprland sends apps `wl_pointer.frame` after a relative motion from a virtual pointer but not after an absolute
+  one. GTK apps (Firefox) act on a motion only at the frame, so hover and cursor changes waited for the next click.
+  `wayland_input.py` sends a relative motion of nothing after each absolute move. See what an app receives with
+  `WAYLAND_DEBUG=client`.
+- With the cursor plane the desktop redraws less: a moving pointer no longer repaints the screen, so the capture
+  delivers about 87 frames a second instead of 120 while the pointer circles over a running clock, and about 62
+  on a still screen (repeats of the same picture: each cursor move commits the output). `AQ_HEADLESS_CURSOR_PLANE=2` asks for a frame on every move and gives 120 again.
+- A second Hyprland beside the live one must not reach `systemctl` or `dbus-update-activation-environment`: Hyprland
+  imports `WAYLAND_DISPLAY`, `DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` into the user's systemd environment at
+  start, `HYPRLAND_NO_SD_VARS=1` does not stop it, and every user unit started afterwards points at the wrong
+  desktop. `trial/deploy/cursor-desktop/private-start.sh` puts do-nothing stand-ins first in its `PATH`. Tools that
+  take "the newest instance" in `$XDG_RUNTIME_DIR/hypr` pick the wrong one too: the live instance is the one whose
+  `hyprland.lock` names `wayland-1`.
+- A test Chrome needs `--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows
+  --disable-renderer-backgrounding`, or a window that others cover counts as hidden and shows no frames. While a
+  test has the pointer locked, the PC's real mouse moves it too.
+- Chrome ignores a CSS cursor picture larger than 128 CSS pixels and shows the fallback.
+- `motion_bench.py`'s `fps_sent` is not a video figure (it reads 100, the sound packets' rate, whatever the video
+  does); use `fps_captured`.
 - Hyprland's portal has no remote input and the container has no `/dev/uinput`, so input on Hyprland goes through
   its virtual keyboard and virtual pointer protocols.
 - Hyprland 0.55.2 offers both clipboard protocols, `ext_data_control_manager_v1` (version 1) and
@@ -384,7 +433,7 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 - The sender starts the clipboard after the capture, so on a new connection it comes on a few seconds after the
   page loads, with the picture.
 - Large text from container 480 over the tailnet is slow: 1 MB on the WebSocket took about 0.54 s (16 Mbit/s),
-  against 45 ms from the PC to the container. Cause not established (`docs/baseline.md`, the clipboard section).
+  against 45 ms from the PC to the container. Cause not established (`docs/baseline.md`, Run 28).
 - A fault that shows only now and then may be the garbage collector. The clipboard one appeared only on a sender
   that had just generated its bindings (more memory churn); forcing `gc.collect()` made it happen every time.
 

@@ -31,8 +31,12 @@ SETTLE_SECONDS = 0.3  # between pausing the cast and ending it, so the desktop i
 
 
 class CaptureKeeper:
-    def __init__(self, args, convert, caps, keepalive_ms):
+    def __init__(self, args, convert, caps, keepalive_ms, cursor_mode=None):
         self.args = args
+        # The portal's cursor mode for this cast; None is the portal's default, the cursor in the picture. A cast
+        # has one mode for its whole life, so viewers who draw the cursor themselves get a keeper of their own.
+        self.cursor_mode = cursor_mode
+        self.size = None     # (width, height) of the captured screen, when the portal says
         self.convert = convert
         self.caps = caps
         self.keepalive_ms = keepalive_ms
@@ -55,7 +59,11 @@ class CaptureKeeper:
         """Ask the desktop for a screen cast; returns the source element for it (a gst-launch description)."""
         self.capture = PortalCapture() if self.args.capture == "portal" else MutterCapture()
         if self.args.capture == "portal":
-            fd, serial, size = self.capture.start()
+            if self.cursor_mode is None:
+                fd, serial, size = self.capture.start()
+            else:
+                fd, serial, size = self.capture.start(self.cursor_mode)
+            self.size = size
             print(f"capturing through the portal: PipeWire stream {serial}, size {size}", flush=True)
             target = f'fd={fd} target-object={serial} stream-properties="{STREAM_PROPERTIES}"'
         else:

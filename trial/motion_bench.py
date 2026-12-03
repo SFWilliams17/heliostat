@@ -6,6 +6,8 @@ and reports the frame rate, the host timings and the CPU used by the compositor 
 Use it to compare output refresh rates and encoders; host_bench.py measures a still screen.
 
     python3 motion_bench.py --seconds 15 --label "120 Hz va" --password-file ~/.config/heliostat/test-password
+
+Add `?cursor=local` to --url to ask the sender for the local cursor (the capture then leaves the cursor out).
 """
 import argparse
 import asyncio
@@ -45,7 +47,7 @@ def cpu_seconds(pattern):
     return total
 
 
-async def run(url, password_file, seconds, warmup):
+async def run(url, password_file, seconds, warmup, compositor="[H]yprland", sender="sender_ws[.]py"):
     reports, frames = [], 0
     async with await signed_in.connect(url, password_file) as ws:
         loop = asyncio.get_running_loop()
@@ -71,7 +73,7 @@ async def run(url, password_file, seconds, warmup):
             if loop.time() < start:
                 continue
             if cpu_before is None:
-                cpu_before = (time.monotonic(), cpu_seconds("[H]yprland"), cpu_seconds("sender_ws[.]py"))
+                cpu_before = (time.monotonic(), cpu_seconds(compositor), cpu_seconds(sender))
             if isinstance(message, bytes):
                 frames += 1
             else:
@@ -81,8 +83,8 @@ async def run(url, password_file, seconds, warmup):
                     reports.append(data)
         mover.cancel()
     elapsed = time.monotonic() - cpu_before[0]
-    cpu = {"hyprland_pct": round(100 * (cpu_seconds("[H]yprland") - cpu_before[1]) / elapsed),
-           "sender_pct": round(100 * (cpu_seconds("sender_ws[.]py") - cpu_before[2]) / elapsed)}
+    cpu = {"hyprland_pct": round(100 * (cpu_seconds(compositor) - cpu_before[1]) / elapsed),
+           "sender_pct": round(100 * (cpu_seconds(sender) - cpu_before[2]) / elapsed)}
     return reports, frames / elapsed, cpu
 
 
@@ -94,8 +96,12 @@ def main():
     parser.add_argument("--seconds", type=float, default=15)
     parser.add_argument("--warmup", type=float, default=3)
     parser.add_argument("--label", default="")
+    parser.add_argument("--compositor-pattern", default="[H]yprland",
+                        help="pgrep -f pattern for the compositor whose CPU is counted (when more than one runs)")
+    parser.add_argument("--sender-pattern", default="sender_ws[.]py", help="the same for the sender")
     args = parser.parse_args()
-    reports, fps, cpu = asyncio.run(run(args.url, args.password_file, args.seconds, args.warmup))
+    reports, fps, cpu = asyncio.run(run(args.url, args.password_file, args.seconds, args.warmup,
+                                        args.compositor_pattern, args.sender_pattern))
     if not reports:
         raise SystemExit("no host reports received")
     sent = [r["sent"] for r in reports if "sent" in r]
@@ -106,6 +112,7 @@ def main():
         "sent_avg": round(statistics.fmean(s["avg"] for s in sent), 2) if sent else None,
         "sent_p95": round(statistics.fmean(s["p95"] for s in sent), 2) if sent else None,
         "dropped_for_queue": sum(r.get("droppedForQueue", 0) for r in reports),
+        "encoded_kbps": round(statistics.fmean(r.get("encodedKbps", 0) for r in reports)),
         **cpu,
         "gpu_busy_pct": round(statistics.fmean(busy)) if (busy := [r["gpuBusy"] for r in reports
                                                                    if r["gpuBusy"] is not None]) else None,

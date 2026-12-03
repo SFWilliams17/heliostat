@@ -22,6 +22,7 @@ import { setupInput, setupLatencyTest } from './input.js';
 import { openDatagrams } from './datagram.js';
 import { createAudio } from './audio.js';
 import { createClipboard } from './clipboard.js';
+import { setupCursor } from './cursor.js';
 // Frames arrive over a WebSocket, are decoded here with WebCodecs and handed straight to a <video> element through
 // a track generator. There is no jitter buffer in this path.
 const video = document.getElementById('video');
@@ -143,7 +144,7 @@ let lastMessageAt = 0;
 let retry = 0;
 let reconnectTimer = null;
 function connect() {
-  const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?codecs=${viewerCodecs}`);
+  const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?codecs=${viewerCodecs}${cursor ? '&cursor=local' : ''}`);
   sock.binaryType = 'arraybuffer';
   ws = sock;
   sock.onopen = () => {
@@ -204,6 +205,7 @@ function onMessage(event) {
       return;
     }
     if (data.type === 'clipboard') { if (clipboard) clipboard.onMessage(data); return; }
+    if (cursor && (data.type === 'cursor' || data.type === 'cursorpos')) { cursor.onMessage(data); return; }
     if (data.type === 'host') {
       window.heliostat.host = data;
       if (data.probes && data.probes.length && window.heliostat.hostProbes) window.heliostat.hostProbes.push(...data.probes);
@@ -274,7 +276,10 @@ const params = new URLSearchParams(location.search);
 // has this PC's clipboard, so input passes through its gate.
 const clipboard = params.get('clipboard') === '0' ? null : createClipboard({ send, controls });
 if (clipboard) window.heliostat.clipboard = clipboard.stats;
-if (params.get('noinput') !== '1') setupInput({ video, send: clipboard ? clipboard.gate(sendInput) : sendInput, controls });
+// ?cursor=local (and a host started with --cursor local): the browser draws the pointer itself (cursor.js).
+const cursor = params.get('cursor') === 'local' ? setupCursor({ video, send, sendInput }) : null;
+const pointerSend = cursor ? cursor.sendInput : sendInput;
+if (params.get('noinput') !== '1') setupInput({ video, send: clipboard ? clipboard.gate(pointerSend) : pointerSend, controls });
 setupLatencyTest({ video, send: sendInput, controls, hooks });
 codecsChecked.then(connect);
 
@@ -328,6 +333,8 @@ setInterval(() => {
       `underruns ${h.audio.underruns}  rebuilt ${h.audio.recovered}  skipped ${h.audio.skipped}` +
       (h.audio.state === 'suspended' ? '  (click the page for sound)' : '') : 'audio off',
     `clipboard ${h.clipboard ? h.clipboard.state : 'off'}`,
+    h.cursor ? `cursor ${h.cursor.state}  shape ${h.cursor.id ?? '–'} of ${h.cursor.shapes}` +
+      (h.cursor.exact === false ? ' (cut out)' : '') + (h.cursor.locked ? '  locked' : '') : 'cursor in the video',
   ].join('\n');
 }, 1000);
 </script>

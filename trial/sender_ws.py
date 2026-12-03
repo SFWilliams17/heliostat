@@ -35,6 +35,7 @@ from aiohttp import web  # noqa: E402
 from gi.repository import GLib, Gst, GstVideo  # noqa: E402
 
 from capture_keeper import CaptureKeeper  # noqa: E402
+from portal_capture import CURSOR_HIDDEN  # noqa: E402
 import web_auth  # noqa: E402
 from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
 from frame_gate import KEEPALIVE_GATED_MS, KEEPALIVE_MS, FrameGate  # noqa: E402
@@ -59,6 +60,11 @@ try:
     from wayland_input import WaylandInput
 except ImportError:  # pywayland or xkbcommon missing: video only
     WaylandInput = None
+
+try:
+    from cursor import CursorWatcher
+except ImportError:
+    CursorWatcher = None
 
 HERE = pathlib.Path(__file__).parent
 HEADER = struct.Struct("<BBHId")   # WebSocket binary messages: type (1 video, 2 audio), flags, 0, id, timestamp us
@@ -93,7 +99,7 @@ CAPS = {"va": "video/x-raw(memory:VAMemory),format=NV12"}
 class Session:
     """One viewer: an encoder behind the shared capture, and a WebSocket."""
 
-    def __init__(self, ws, loop, args, keeper, datagrams=None, viewer_codecs=()):
+    def __init__(self, ws, loop, args, keeper, datagrams=None, viewer_codecs=(), local_cursor=False):
         self.ws = ws
         self.keeper = keeper
         self.branch = None
@@ -103,6 +109,9 @@ class Session:
         self.silent_seconds = 0
         self.capture_lock = threading.Lock()
         self.stopped = False
+        # Local cursor (cursor.py): the capture leaves the cursor out and the page draws it from what we send.
+        self.local_cursor = local_cursor and args.capture == "portal" and CursorWatcher is not None
+        self.cursor = None
         self.codec = "hevc" if args.codec == "hevc" and "hevc" in viewer_codecs else "h264"
         # Datagram path (datagram_transport.py): when the page opens a WebTransport session with the token this
         # session gives it, frames go out as datagrams with error correction instead of over the WebSocket.
@@ -185,6 +194,14 @@ class Session:
                     print(f"input: not available: {error}", flush=True)
         if args.clipboard and clipboard is not None:
             self.clipboard = clipboard.open_session(self.loop, self.ws, args.wayland_display or None)
+        if self.local_cursor:
+            try:
+                width, height = self.keeper.size or (1920, 1080)
+                self.cursor = CursorWatcher(args.wayland_display or None, self.send_json, width, height)
+                self.cursor.start()
+            except Exception as error:  # the page then keeps its own arrow
+                print(f"cursor: not available: {error}", flush=True)
+                self.cursor = None
 
     def attach_capture(self):
         """Put this viewer's encoder behind the shared capture. Called with capture_lock held."""
@@ -263,6 +280,13 @@ class Session:
         if self.clipboard:
             self.clipboard.stop()
             self.clipboard = None
+        if self.cursor:
+            self.cursor.stop()
+            self.cursor = None
+
+    def send_json(self, message):
+        """Send a text message to the page from any thread."""
+        asyncio.run_coroutine_threadsafe(self.ws.send_str(json.dumps(message)), self.loop)
 
     def request_key_frame(self):
         if self.sink:
@@ -289,6 +313,10 @@ class Session:
         if kind == "ping":  # round trip over the same socket as video and input
             asyncio.ensure_future(self.ws.send_str(json.dumps({"type": "pong", "t": message.get("t")})))
             return
+        if kind == "cursorwatch":  # the page wants the pointer's position (locked mouse, or a measurement)
+            if self.cursor:
+                self.cursor.watch_position(message.get("on"))
+            return
         if not self.input:
             return
         if kind == "pointer":
@@ -300,6 +328,8 @@ class Session:
                                   "injected": time.monotonic_ns()}
         elif kind == "move":
             self.input.move_by(message["dx"], message["dy"])
+            if self.cursor:
+                self.cursor.moved(message["dx"], message["dy"])
         elif kind == "button":
             self.input.button(int(message["button"]), bool(message["down"]))
         elif kind == "wheel":
@@ -646,8 +676,12 @@ async def websocket(request):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     datagrams = request.app.get("datagrams")
     viewer_codecs = request.query.get("codecs", "h264").split(",")
-    session = Session(ws, asyncio.get_running_loop(), request.app["args"], request.app["capture"], datagrams,
-                      viewer_codecs)
+    args = request.app["args"]
+    # A local-cursor viewer needs a cast without the cursor in it, so those viewers share a second kept cast.
+    local_cursor = (args.cursor == "local" and request.query.get("cursor") == "local"
+                    and "capture_hidden" in request.app and CursorWatcher is not None)
+    keeper = request.app["capture_hidden"] if local_cursor else request.app["capture"]
+    session = Session(ws, asyncio.get_running_loop(), args, keeper, datagrams, viewer_codecs, local_cursor)
     try:
         session.start()
         if datagrams is not None:
@@ -678,6 +712,10 @@ async def audio_worklet_script(_request):
 
 async def clipboard_script(_request):
     return web.FileResponse(HERE / "clipboard.js", headers={"Content-Type": "text/javascript"})
+
+
+async def cursor_script(_request):
+    return web.FileResponse(HERE / "cursor.js", headers={"Content-Type": "text/javascript"})
 
 
 async def input_script(_request):
@@ -722,6 +760,9 @@ def main():
                         help="portal: the desktop portal (Hyprland, GNOME, KDE); mutter: GNOME's own interface")
     parser.add_argument("--input", choices=["wayland", "none"], default="wayland",
                         help="wayland: inject mouse and keyboard through the compositor's virtual input protocols")
+    parser.add_argument("--cursor", choices=["video", "local"], default="video",
+                        help="video: the cursor is part of the picture; local: a page opened with ?cursor=local "
+                             "draws it itself and the capture leaves it out (cursor.py; needs a cursor plane)")
     parser.add_argument("--wayland-display", default="",
                         help="compositor socket to inject input into (default: $WAYLAND_DISPLAY)")
     parser.add_argument("--encoder", choices=sorted(ENCODERS), default="x264",
@@ -758,9 +799,14 @@ def main():
     convert = args.convert or CONVERTERS[args.encoder]
     caps = args.caps or (f"video/x-raw,format={args.format}" if args.encoder == "x264" else CAPS[args.encoder])
     app["capture"] = CaptureKeeper(args, convert, caps, KEEPALIVE_MS)
+    if args.cursor == "local" and args.capture == "portal":
+        # Viewers who draw the cursor themselves need a cast without it. Opened when the first of them comes.
+        app["capture_hidden"] = CaptureKeeper(args, convert, caps, KEEPALIVE_MS, CURSOR_HIDDEN)
 
     async def close_capture(_app):
-        _app["capture"].close()
+        for name in ("capture", "capture_hidden"):
+            if name in _app:
+                _app[name].close()
     app.on_cleanup.append(close_capture)
     web_auth.install(app, auth, tls=ssl_context is not None)
     if ssl_context is not None and args.datagrams:
@@ -777,6 +823,7 @@ def main():
     app.add_routes([web.get("/", index), web.get("/input.js", input_script), web.get("/datagram.js", datagram_script),
                     web.get("/audio.js", audio_script), web.get("/audio-worklet.js", audio_worklet_script),
                     web.get("/clipboard.js", clipboard_script),
+                    web.get("/cursor.js", cursor_script),
                     web.get("/ws", websocket)])
     scheme = "https" if ssl_context else "http"
     web.run_app(app, host=args.bind, port=args.port, ssl_context=ssl_context,

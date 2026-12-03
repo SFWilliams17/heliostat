@@ -1,0 +1,71 @@
+--- a/include/aquamarine/backend/Headless.hpp
++++ b/include/aquamarine/backend/Headless.hpp
+@@ -21,6 +21,9 @@
+         virtual bool                                                      destroy();
+         virtual std::vector<SDRMFormat>                                   getRenderFormats();
+         virtual bool                                                      pendingPageFlip();
++        virtual bool                                                      setCursor(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& hotspot);
++        virtual void                                                      moveCursor(const Hyprutils::Math::Vector2D& coord, bool skipSchedule = false);
++        virtual Hyprutils::Math::Vector2D                                 cursorPlaneSize();
+ 
+         Hyprutils::Memory::CWeakPointer<CHeadlessOutput>                  self;
+ 
+@@ -32,6 +35,7 @@
+         Hyprutils::Memory::CSharedPointer<std::function<void()>> framecb;
+         bool                                                     frameScheduled = false;
+         std::chrono::steady_clock::time_point                    lastFrame;
++        Hyprutils::Memory::CSharedPointer<IBuffer>               cursorBuffer;
+ 
+         friend class CHeadlessBackend;
+     };
+--- a/src/backend/Headless.cpp
++++ b/src/backend/Headless.cpp
+@@ -145,8 +145,38 @@
+     return true;
+ }
+ 
++// Local patch: with AQ_HEADLESS_CURSOR_PLANE=1 the headless output takes the cursor as a real output's cursor
++// plane does. The compositor then stops painting the cursor into every frame, so a screen capture can leave it
++// out, and pointer motion alone no longer redraws the screen.
++static bool headlessCursorPlane() {
++    static const bool enabled = [] {
++        const char* v = getenv("AQ_HEADLESS_CURSOR_PLANE");
++        return v && *v && *v != '0';
++    }();
++    return enabled;
++}
++
+ uint32_t Aquamarine::CHeadlessBackend::capabilities() {
+-    return 0;
++    return headlessCursorPlane() ? (uint32_t)AQ_BACKEND_CAPABILITY_POINTER : 0;
++}
++
++bool Aquamarine::CHeadlessOutput::setCursor(SP<IBuffer> buffer, const Hyprutils::Math::Vector2D& hotspot) {
++    if (!headlessCursorPlane())
++        return false;
++    cursorBuffer = buffer; // nothing shows it; held as a plane would hold it
++    return true;
++}
++
++void Aquamarine::CHeadlessOutput::moveCursor(const Hyprutils::Math::Vector2D& coord, bool skipSchedule) {
++    if (!headlessCursorPlane() || skipSchedule)
++        return;
++    const char* v = getenv("AQ_HEADLESS_CURSOR_PLANE");
++    if (v && *v == '2') // 2: also schedule a frame on every move, as the DRM backend does
++        scheduleFrame(AQ_SCHEDULE_CURSOR_MOVE);
++}
++
++Hyprutils::Math::Vector2D Aquamarine::CHeadlessOutput::cursorPlaneSize() {
++    return headlessCursorPlane() ? Hyprutils::Math::Vector2D{-1, -1} : Hyprutils::Math::Vector2D{};
+ }
+ 
+ bool Aquamarine::CHeadlessBackend::setCursor(SP<IBuffer> buffer, const Hyprutils::Math::Vector2D& hotspot) {
+@@ -184,6 +214,8 @@
+ }
+ 
+ std::vector<SDRMFormat> Aquamarine::CHeadlessBackend::getCursorFormats() {
++    if (headlessCursorPlane()) // the cursor buffer is only rendered into, never shown: any renderable format with alpha
++        return {SDRMFormat{.drmFormat = DRM_FORMAT_ARGB8888, .modifiers = {DRM_FORMAT_MOD_INVALID}}};
+     return {}; // No cursor support
+ }
+ 
