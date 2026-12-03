@@ -55,6 +55,11 @@ try {
       r2p: window.heliostat.frames.receiveToPresent.avg, r2d: window.heliostat.frames.receiveToDisplay.avg,
       fps: window.heliostat.frames.shownFps, hostSent: window.heliostat.host && window.heliostat.host.sent && window.heliostat.host.sent.avg })`)) });
   }
+  // how the video and sound arrive: the transport, the datagram counts, the sound player's state
+  out({ step: 'transport', ...JSON.parse(await evaluate(`JSON.stringify({ transport: window.heliostat.host && window.heliostat.host.transport,
+    datagramError: window.heliostat.datagramError, datagram: window.heliostat.datagram && { packets: window.heliostat.datagram.packets, lost: window.heliostat.datagram.lost },
+    audio: window.heliostat.audio && { state: window.heliostat.audio.state, bufferedMs: window.heliostat.audio.bufferedMs,
+      underruns: window.heliostat.audio.underruns } })`)) });
   out({ step: 'round trip', ...(await evaluate('window.heliostat.measureRoundTrip(50)')) });
   const s = JSON.parse(await evaluate('window.heliostat.measureInputDelay(25).then((x) => JSON.stringify(x.summary))'));
   out({ step: 'input delay', missed: s.missed, presented: s.inputToPresented, display: s.inputToDisplay,
