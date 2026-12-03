@@ -44,6 +44,12 @@ class KeyFramesTest(unittest.TestCase):
         keys.on_skipped(True)                      # the key frame asked for was left out by flow control
         self.assertTrue(keys.want(0.1))            # not "already on its way"
 
+    def test_the_gap_after_a_key_frame_is_at_most_a_second(self):
+        keys = KeyFrames()
+        keys.on_sent(1, True, 0.0, send_s=30.0)   # a big key frame at a link rate a stall made tiny
+        self.assertFalse(keys.want(0.5))
+        self.assertTrue(keys.due(1.05))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

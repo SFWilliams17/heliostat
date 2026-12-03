@@ -20,6 +20,8 @@ A key frame the encoder makes on its own (a restart at a new bitrate, its regula
 ASK_AGAIN_SECONDS = 0.5
 MIN_GAP_SECONDS = 0.2
 GAP_KEY_TIMES = 1.0        # and at least this many times the last key frame's send time
+MAX_GAP_SECONDS = 1.0      # but never more: the send time comes from a link rate that a stall can make tiny, and a
+                           # 400 KB key frame at such a rate kept a stalled viewer waiting for good (netem bad)
 
 
 class KeyFrames:
@@ -69,8 +71,8 @@ class KeyFrames:
         return False
 
     def _too_soon(self, now):
-        return self.last_key_at is not None and now - self.last_key_at < max(MIN_GAP_SECONDS,
-                                                                             GAP_KEY_TIMES * self.key_send_s)
+        gap = min(MAX_GAP_SECONDS, max(MIN_GAP_SECONDS, GAP_KEY_TIMES * self.key_send_s))
+        return self.last_key_at is not None and now - self.last_key_at < gap
 
     def _grant(self, now):
         self.pending = False

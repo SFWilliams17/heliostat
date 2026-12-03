@@ -388,7 +388,8 @@ class FlowControl:
             aim = self._aim(queued)
             if self.target_kbps > RECUT_ABOVE * aim:
                 self._cut(aim, now)
-        elif lossy:
+        elif lossy and not queued and not self.draining:
+            # Frames lost with no queue to explain them (a queue makes frames late, and the page gives them up).
             if now - self.last_decrease >= LOSS_EVERY - EARLY:
                 self.loss_kbps, self.loss_at = self.target_kbps, now
                 self._cut(self.target_kbps * LOSS_CUT, now, drain=False)
@@ -422,11 +423,13 @@ class FlowControl:
         # what the link carries.
         if self.sent_kbps(now) < USED_SHARE * self.target_kbps:
             return
-        # A rate at which losses forced a cut is a limit too: on a lossy link more bitrate is more packets a frame
-        # and more frames lost. Ramping straight back at the fast step after each loss cut swung the target from 500
-        # to 5600 and restarted the encoder 15 times in two minutes (3% loss, in order).
-        link = min((r for r in (self.link_kbps, self.loss_kbps) if r is not None), default=None)
-        if link is None or self.target_kbps >= NEAR_TO * link:
+        # A rate at which losses forced a cut is a limit too, and one with no fast step past it: on a lossy link more
+        # bitrate is more packets a frame and more frames lost. Ramping at the fast step between loss cuts swung the
+        # target from 500 to 12000 and restarted the encoder 19 times in two minutes (3% loss, in order).
+        link = self.link_kbps
+        if self.loss_kbps is not None and self.target_kbps >= NEAR_FROM * self.loss_kbps:
+            step = NEAR_STEP
+        elif link is None or self.target_kbps >= NEAR_TO * link:
             step = FAST_STEP     # past the old limit with no queue: the link got faster, or the cap lifted
         elif self.target_kbps >= NEAR_FROM * link:
             step = NEAR_STEP
