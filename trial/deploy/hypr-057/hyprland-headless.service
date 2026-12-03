@@ -16,9 +16,9 @@ Environment=PATH=/opt/hypr-057/bin:/usr/local/bin:/usr/bin:/bin
 UnsetEnvironment=WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE LD_LIBRARY_PATH
 ExecStart=/opt/hypr-057/bin/Hyprland -c %h/.config/hypr/hyprland-057.lua
 ExecStartPost=%h/.local/bin/hyprland-add-headless-output HEADLESS-2
-# Portal restart as in the 0.55.2 unit after the crash-recovery fix: non-blocking, so a portal start that D-Bus holds
-# open cannot run into the start timeout and kill the new Hyprland.
 ExecStartPost=-/usr/bin/systemctl --user reset-failed xdg-desktop-portal-hyprland.service xdg-desktop-portal-gtk.service
+# --no-block: a portal that is slow to start must not hold up this unit. Waiting here once ran into the unit's 90 s
+# start timeout, and systemd then killed the new Hyprland (see the drop-ins for xdg-desktop-portal-gtk and -hyprland).
 ExecStartPost=-/usr/bin/systemctl --user --no-block restart xdg-desktop-portal.service
 Restart=on-failure
 RestartSec=2

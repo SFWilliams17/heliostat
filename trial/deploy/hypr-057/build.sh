@@ -14,7 +14,8 @@
 #   It goes into its own prefix, $GCC_PREFIX, used only to build; its libstdc++ and libgcc_s are copied into
 #   $PREFIX/lib, where the run path finds them. Debian 13 and its backports have no GCC newer than 14.
 # - Lua 5.5 (Debian has 5.4), wayland-protocols >= 1.49 (1.44), libinput >= 1.29 (1.28.1), xkbcommon >= 1.11 (1.7.0).
-# The hypr* libraries are the revisions Hyprland 0.57.2's flake.lock names. Every binary and library in the prefix
+# Every component is at its newest release (owner, 3 Dec 2026), or at the revision Hyprland 0.57.2's flake.lock pins
+# where that is newer than the last release (checked 3 Dec 2026). Every binary and library in the prefix
 # carries a run path to $PREFIX/lib, so nothing needs LD_LIBRARY_PATH and the system libraries are not replaced.
 set -euo pipefail
 
@@ -28,22 +29,22 @@ PATCHES=${PATCHES:-$(cd "$(dirname "$0")/../../.." && pwd)/patches}
 STEPS="apt gcc lua wayland-protocols xkbcommon libinput hyprwayland-scanner hyprutils hyprlang hyprcursor hyprgraphics
 hyprwire hyprland-protocols aquamarine hyprland xdph"
 
-# name, repository, revision (a tag or the commit 0.57.2's flake.lock pins)
+# name, repository, revision (the newest tag, or the commit 0.57.2's flake.lock pins where that is newer)
 declare -A REPO REV
 REPO[Hyprland]=https://github.com/hyprwm/Hyprland.git;                          REV[Hyprland]=v0.57.2
 REPO[aquamarine]=https://github.com/hyprwm/aquamarine.git;                      REV[aquamarine]=9887f39574  # 0.16.0 + 6 fixes
-REPO[hyprutils]=https://github.com/hyprwm/hyprutils.git;                        REV[hyprutils]=7e1f69209c   # 0.14.3 + 2
+REPO[hyprutils]=https://github.com/hyprwm/hyprutils.git;                        REV[hyprutils]=v0.14.4
 REPO[hyprlang]=https://github.com/hyprwm/hyprlang.git;                          REV[hyprlang]=9508458be3    # 0.6.8 + 8
-REPO[hyprcursor]=https://github.com/hyprwm/hyprcursor.git;                      REV[hyprcursor]=2dda858632  # 0.1.13 + 7
-REPO[hyprgraphics]=https://github.com/hyprwm/hyprgraphics.git;                  REV[hyprgraphics]=ade4ef0a88  # 0.6.0
+REPO[hyprcursor]=https://github.com/hyprwm/hyprcursor.git;                      REV[hyprcursor]=v0.1.14
+REPO[hyprgraphics]=https://github.com/hyprwm/hyprgraphics.git;                  REV[hyprgraphics]=v0.7.0
 REPO[hyprwire]=https://github.com/hyprwm/hyprwire.git;                          REV[hyprwire]=a546e42d45    # 0.3.1 + 8
 REPO[hyprland-protocols]=https://github.com/hyprwm/hyprland-protocols.git;      REV[hyprland-protocols]=cd1aba6bd7  # 0.8.0 + 1
 REPO[hyprwayland-scanner]=https://github.com/hyprwm/hyprwayland-scanner.git;    REV[hyprwayland-scanner]=62e62c1ca2  # 0.4.6 + 1
 REPO[xdg-desktop-portal-hyprland]=https://github.com/hyprwm/xdg-desktop-portal-hyprland.git
-REV[xdg-desktop-portal-hyprland]=v1.5.0
+REV[xdg-desktop-portal-hyprland]=85450448ea  # 1.5.0 + 1 (input capture fix)
 REPO[wayland-protocols]=https://gitlab.freedesktop.org/wayland/wayland-protocols.git; REV[wayland-protocols]=1.50
-REPO[libinput]=https://gitlab.freedesktop.org/libinput/libinput.git;            REV[libinput]=1.31.3
-REPO[libxkbcommon]=https://github.com/xkbcommon/libxkbcommon.git;               REV[libxkbcommon]=xkbcommon-1.13.1
+REPO[libinput]=https://gitlab.freedesktop.org/libinput/libinput.git;            REV[libinput]=1.32.0
+REPO[libxkbcommon]=https://github.com/xkbcommon/libxkbcommon.git;               REV[libxkbcommon]=xkbcommon-1.13.2
 GCC_VERSION=16.2.0   # https://ftp.gnu.org/gnu/gcc/, signature checked with gnu-keyring.gpg on 3 Dec 2026
 GCC_SHA256=e6738e29597f733270731aa90600f37ffdc045079dfc27ec7e8192cc81085c3e
 LUA_VERSION=5.5.1
@@ -61,7 +62,8 @@ fetch() { # name: clone if needed, then check out the pinned revision with a cle
         if [[ ${REV[$n]} =~ ^[0-9a-f]{10,}$ ]]; then git clone -q "${REPO[$n]}" "$SRC/$n"
         else git clone -q --depth 1 --branch "${REV[$n]}" "${REPO[$n]}" "$SRC/$n"; fi  # a tag: its tree is enough
     fi
-    [ -f "$SRC/$n/.git/shallow" ] || git -C "$SRC/$n" fetch -q --tags origin 2>/dev/null || true
+    if [ -f "$SRC/$n/.git/shallow" ]; then git -C "$SRC/$n" fetch -q --depth 1 origin tag "${REV[$n]}"
+    else git -C "$SRC/$n" fetch -q --tags origin 2>/dev/null || true; fi
     git -C "$SRC/$n" checkout -q --force --detach "${REV[$n]}"
     git -C "$SRC/$n" reset -q --hard
     git -C "$SRC/$n" clean -qfdx
@@ -100,8 +102,15 @@ step_apt() {
         libxcb-xfixes0-dev libxcb-render-util0-dev xwayland
 }
 
-step_gcc() { # C and C++ only, no bootstrap (Debian's GCC 14 builds it once)
+step_gcc() { # C and C++ only, no bootstrap (Debian's GCC 14 builds it once); skipped when already built
     local d=$SRC/gcc-$GCC_VERSION
+    if [ "$("$GCC_PREFIX/bin/g++" -dumpfullversion 2>/dev/null)" = "$GCC_VERSION" ]; then
+        export CC=$GCC_PREFIX/bin/gcc CXX=$GCC_PREFIX/bin/g++
+        mkdir -p "$PREFIX/lib"
+        cp -a "$GCC_PREFIX"/lib64/libstdc++.so.6* "$GCC_PREFIX"/lib64/libgcc_s.so.1 "$PREFIX/lib/"
+        rm -f "$PREFIX"/lib/libstdc++.so.6*-gdb.py
+        return
+    fi
     if [ ! -d "$d" ]; then
         [ -f "$SRC/gcc-$GCC_VERSION.tar.xz" ] ||
             curl -fsSL -o "$SRC/gcc-$GCC_VERSION.tar.xz" "https://ftp.gnu.org/gnu/gcc/gcc-$GCC_VERSION/gcc-$GCC_VERSION.tar.xz"
