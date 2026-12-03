@@ -91,6 +91,47 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Desktop recovery after a Hyprland crash (proxmini, Hyprland 0.55.2), 3 Dec 2026
+
+What it measures: how long a connected viewer has no picture when the desktop crashes. `trial/crash_recovery.py`
+keeps one signed-in viewer on a test sender (port 8087, this branch's `trial/`, H.264 on the VA encoder), waits
+for 10 s of steady video, sends the live `hyprland-headless` unit's main process signal 11, and times the kill to
+the unit being active again and to the first frame after the gap. The viewer stayed connected throughout (the
+sender opens a new screen cast by itself). A GCC build was running on 4 of the container's 8 cores at the time.
+
+| | Crash 1 | Crash 2 | Crash 3 | Hyprland starts per crash |
+|---|---|---|---|---|
+| Before: kill to video again | 121.8 s | 121.3 s | 121.4 s | 2 |
+| After: kill to video again | 8.0 s | 8.0 s | 7.9 s | 1 |
+
+Why it took 2 minutes (the journal, every crash here and the four earlier ones on 30 Nov and 2 Dec):
+
+1. Hyprland dies, and the GTK portal (`xdg-desktop-portal-gtk`) and the Hyprland portal (`-hyprland`) lose their
+   display and exit.
+2. The main portal, `xdg-desktop-portal`, is still running and at once asks D-Bus to start one of them again. That
+   start fails: the GTK portal finds no display, and the Hyprland portal has used its five quick retries (0.1 s
+   apart) before the new Hyprland exists, so systemd refuses to start it ("Start request repeated too quickly").
+   D-Bus is not told and keeps the request open for its `service_start_timeout` of 120 s; every later request for
+   that portal waits behind it. Which portal it hits varies (the GTK one in crash 1, the Hyprland one in 2 and 3).
+3. The unit's `ExecStartPost=systemctl --user restart xdg-desktop-portal` waited for the new main portal, which
+   waited for that request. At the unit's 90 s start timeout systemd killed the new Hyprland, started it again, and
+   that start came after D-Bus's 120 s were up. "Failed to activate service ...: timed out
+   (service_start_timeout=120000ms)" appears exactly 120 s after each crash.
+
+The crash sent by hand on 30 Nov 05:05 recovered at once because neither portal was running then.
+
+The fix, all on the systemd side (copies in `trial/deploy/`):
+
+- Drop-ins for both portals (`xdg-desktop-portal-gtk.service.d/restart.conf`,
+  `xdg-desktop-portal-hyprland.service.d/restart.conf`): restart on failure once a second, up to 60 times in 2
+  minutes. Each portal now comes up as soon as the new Hyprland does, which answers the open D-Bus request.
+- `hyprland-headless.service`: the portal restart is `--no-block`, so it can never hold up the unit or get the new
+  Hyprland killed again, and `reset-failed` covers the GTK portal too.
+
+Where the 8 s go: 5 s waiting for a forked Hyprland child that hangs on exit (`TimeoutStopSec=5`), 2 s
+`RestartSec`, then about 0.5 s until Hyprland and both portals are up and 0.5 s until the new cast delivers frames.
+The first 7 s could shrink with shorter values, at the cost of less time for a normal clean stop; not changed here.
+
 ## Run 29: local cursor, the browser draws the pointer (proxmini, a private Hyprland, test Chrome on this PC), 2 Dec 2026
 
 The change measured here: with `--cursor local` on the sender and `?cursor=local` on the page, the captured picture
