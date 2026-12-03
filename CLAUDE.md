@@ -48,6 +48,7 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/portal_capture.py` | Screen capture through the desktop portal (Hyprland, GNOME, KDE). The sender's default. |
 | `trial/capture_keeper.py` | One screen cast for the sender's whole life, shared by every viewer; each viewer adds its own encoder (`test_capture_keeper.py`) |
 | `trial/cast_cycles.py`, `trial/cast_exit_test.sh` | Count desktop crashes over many viewer connects and disconnects, and over many sender stops |
+| `trial/crash_recovery.py` | Crashes the live desktop under a connected viewer and times how long until it has video again |
 | `trial/idle_cost.py` | CPU of the sender, the desktop and the capture services, and GPU load, over a stretch of time |
 | `trial/web_auth.py` | HTTPS (self-signed or supplied certificate) and the password sign-in for the sender |
 | `trial/auth_test.py` | Checks every sign-in and socket rule against a running sender |
@@ -349,12 +350,16 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
     stops the capture for both.
   - To see what `pipewiresrc` does, run with `GST_DEBUG=pipewiresrc:6` and count "disconnect capture" and
     "remove buffer" lines.
-- A Hyprland crash costs the desktop about 2 minutes, not seconds: `hyprland-headless.service` (copy in
-  `trial/deploy/`) has `Restart=on-failure`, but its `ExecStartPost` restart of `xdg-desktop-portal` hangs for the
-  whole 90 s start timeout the first time (the GTK portal backend does not answer), systemd then kills the new
-  Hyprland too, and only the second start works (seen 30 Nov twice and 2 Dec). Anything open on the desktop is lost.
-  Not fixed yet. The sender rides it out: it opens a new cast when the portal is back and a connected viewer gets its
-  picture again without reconnecting.
+- A Hyprland crash costs a viewer about 8 s of picture (since 3 Dec 2026; it was 2 minutes, `docs/baseline.md`,
+  "Desktop recovery after a Hyprland crash"). Anything open on the desktop is still lost. The 2 minutes came from
+  D-Bus: right after the crash the main portal asks D-Bus to start the GTK or Hyprland portal, that start fails (no
+  display yet, or the unit's quick retries used up), and D-Bus keeps the request open for 120 s, so everything that
+  needs that portal waits, and the unit's blocking portal restart ran into its 90 s start timeout and got the new
+  Hyprland killed. The fix: drop-ins that make both portals retry once a second for up to a minute
+  (`trial/deploy/xdg-desktop-portal-{gtk,hyprland}.service.d/`, installed in `~dev/.config/systemd/user/`), and a
+  `--no-block` portal restart in `hyprland-headless.service`. Keep both when the unit changes. The sender rides a
+  crash out: it opens a new cast when the portal is back and a connected viewer gets its picture again without
+  reconnecting. `trial/crash_recovery.py` measures it (each run crashes the live desktop).
 - When the sender exits it still ends the cast: it pauses, waits 0.3 s, then frees the buffers. 50 stops and kills in
   a row did not crash Hyprland (`trial/cast_exit_test.sh`). Restarting the sender is therefore safe; ending a cast in
   any other order is not.
