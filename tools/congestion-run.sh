@@ -14,7 +14,8 @@
 # which caps the link after BEFORE seconds for HOLD seconds. tools/congestion-test.mjs watches in a test Chrome.
 # Nothing is typed over SSH while the link is capped. Writes $S/runs/$LABEL.{page,host,link,shape,log}.jsonl and
 # .meta; tools/congestion-report.mjs reads them.
-# RATE=none: no cap at all, for a clear run of the same length.
+# RATE=none: no cap at all, for a clear run of the same length. RATE=profile:<name> (wifi, bad, ...): that netem.sh
+# profile for the whole run.
 set -u
 S=${S:?set S to a scratch folder with creds/session}
 LABEL=${LABEL:?set LABEL}
@@ -63,6 +64,7 @@ page=$!
 sleep 10   # Chrome starts, signs in and streams
 shape="/bin/sh $TRIAL/netem.sh squeeze $RATE $BEFORE $HOLD $AFTER"
 [ "$RATE" = none ] && shape="/bin/sh -c 'echo \$(date +%s.%N) open; sleep $total; echo \$(date +%s.%N) off'"
+case "$RATE" in profile:*) shape="/bin/sh -c '$TRIAL/netem.sh ${RATE#profile:} >/dev/null; echo \$(date +%s.%N) open; sleep $total; $TRIAL/netem.sh off >/dev/null; echo \$(date +%s.%N) off'" ;; esac
 root "systemctl reset-failed heliostat-cg-link heliostat-cg-shape 2>/dev/null; mkdir -p /run/heliostat-cg; rm -f /run/heliostat-cg/*; systemd-run --quiet --unit heliostat-cg-link -p StandardOutput=file:/run/heliostat-cg/link.jsonl /usr/bin/python3 $TRIAL/link_watch.py --seconds $((total + 4)); systemd-run --quiet --unit heliostat-cg-shape -p StandardOutput=file:/run/heliostat-cg/shape.log $shape"
 wait $page
 sleep 3
