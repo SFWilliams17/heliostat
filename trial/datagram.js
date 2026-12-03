@@ -139,6 +139,16 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
     }
   }
 
+  // Chrome's own count of datagrams it dropped before the page read them (its receive queue was full or they were
+  // too old), apart from what the network lost.
+  const statsTimer = setInterval(() => {
+    if (!transport.getStats) return;
+    transport.getStats().then((s) => {
+      if (s && s.datagrams) { stats.chromeDropped = s.datagrams.droppedIncoming; }
+      if (s) { stats.chromeLost = s.packetsLost; stats.chromeReceived = s.packetsReceived; }
+    }).catch(() => {});
+  }, 1000);
+
   let lastDone = 0;
   const timer = setInterval(() => {
     flush();
@@ -201,6 +211,7 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
     stats.open = false;
     clearInterval(timer);
     clearInterval(resendTimer);
+    clearInterval(statsTimer);
   })();
 
   transport.closed.then(() => { stats.open = false; }, () => { stats.open = false; });
