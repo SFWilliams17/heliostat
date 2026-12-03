@@ -16,7 +16,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const [url, cookieArg, profile, seconds = '150', inputAt = '', query = ''] = process.argv.slice(2);
 if (!url || !cookieArg?.startsWith('cookie:') || !profile) throw new Error('usage: congestion-test.mjs <url> cookie:<file> <profile-dir> <seconds> [input times] [query]');
 const cookie = readFileSync(cookieArg.slice(7), 'utf8').trim();
-const port = 9337;
+const port = Number(process.env.CDP_PORT || 9337);   // another test Chrome on the same port would be driven instead
 const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [`--user-data-dir=${profile}`,
   `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--autoplay-policy=no-user-gesture-required', '--mute-audio',
   // A window that another covers must go on showing frames, or the run measures nothing (CLAUDE.md).
