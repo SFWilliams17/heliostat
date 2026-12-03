@@ -20,7 +20,7 @@ Decisions:
   measured partly before the queue began). The old rule cut
   by 0.7 every half second while the old queue drained, and one real queue took the target from 16000 to the floor.
 - The ramp back up is slow near the last link rate measured, and fast once the target is well past it with no
-  queue (the link got faster, or the cap lifted). Fast from just past it overshot a real 4 Mbit/s cap by a quarter
+  queue and the link has delivered well past it too (the link got faster, or the cap lifted). Fast from just past it overshot a real 4 Mbit/s cap by a quarter
   every few seconds: the link rate measured while a queue drains is a little low.
 - Skipping: when the backlog passes a limit, stop sending changes (delta frames) and send a fresh key frame once
   the backlog has cleared, so the viewer jumps to the present instead of replaying the past. A skip is only worth
@@ -396,7 +396,7 @@ class FlowControl:
                 self.loss_kbps, self.loss_at = self.target_kbps, now
                 self._cut(self.target_kbps * LOSS_CUT, now, drain=False)
         elif not queued and not self.draining and queue < self.queue_low_ms():
-            self._raise(now)
+            self._raise(now, delivered)
         return self.target_kbps if self.target_kbps != old else None
 
     def _aim(self, queued):
@@ -416,7 +416,7 @@ class FlowControl:
             self.draining = True
             self.cut_id = self.last_id
 
-    def _raise(self, now):
+    def _raise(self, now, delivered=None):
         since = max(self.last_decrease, self.drained_at or -1e9)
         if (now - since < RAISE_WAIT or now - self.last_increase < RAISE_EVERY - EARLY
                 or self.target_kbps >= self.max_kbps):
@@ -431,8 +431,12 @@ class FlowControl:
         link = self.link_kbps
         if self.loss_kbps is not None and self.target_kbps >= NEAR_FROM * self.loss_kbps:
             step = NEAR_STEP
-        elif link is None or self.target_kbps >= NEAR_TO * link:
-            step = FAST_STEP     # past the old limit with no queue: the link got faster, or the cap lifted
+        elif link is None or (self.target_kbps >= NEAR_TO * link and delivered is not None
+                              and delivered >= NEAR_TO * link and not self._held(now)):
+            # Past the old limit, and the link has carried more than it did then: it got faster, or the cap lifted.
+            # A target past it is no proof alone (its queue shows only an acknowledgement later): at a 1.5 Mbit/s
+            # cap that took the target from 790 to 1270 in a second and queued 1.6 s.
+            step = FAST_STEP
         elif self.target_kbps >= NEAR_FROM * link:
             step = NEAR_STEP
         else:
