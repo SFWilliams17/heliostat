@@ -16,7 +16,9 @@ const cookieMode = passwordFile.startsWith('cookie:');
 const secret = readFileSync(cookieMode ? passwordFile.slice(7) : passwordFile, 'utf8').trim();
 const port = 9334;
 const args = [`--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--mute-audio',
-  '--window-position=32,94', '--window-size=1157,1048'];
+  '--window-position=32,94', '--window-size=1157,1048',
+  // a window that others cover would count as hidden and show no frames
+  '--disable-features=CalculateNativeWinOcclusion', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'];
 if (spki) args.push(`--ignore-certificate-errors-spki-list=${spki}`);
 const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [...args, 'about:blank'], { stdio: 'ignore' });
 
