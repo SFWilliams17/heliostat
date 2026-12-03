@@ -1,0 +1,13 @@
+#!/bin/sh
+# Hyprland starts with only its FALLBACK output, and hl.on("hyprland.start") waits for a real one, so create the
+# 1920x1080 headless output from outside once the IPC socket answers.
+name=${1:-HEADLESS-2}
+i=0
+while [ $i -lt 100 ]; do
+  if hyprctl -i 0 version >/dev/null 2>&1; then
+    exec hyprctl -i 0 output create headless "$name"
+  fi
+  i=$((i+1)); sleep 0.1
+done
+echo "hyprland IPC not up after 10 s" >&2
+exit 1
