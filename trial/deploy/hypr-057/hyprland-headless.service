@@ -14,7 +14,7 @@ Environment=AQ_HEADLESS_CURSOR_PLANE=0
 # hyprctl must match the running Hyprland: the output script, the portal's picker and exec-once commands find it here.
 Environment=PATH=/opt/hypr-057/bin:/usr/local/bin:/usr/bin:/bin
 UnsetEnvironment=WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE LD_LIBRARY_PATH
-ExecStart=/opt/hypr-057/bin/Hyprland -c %h/.config/hypr/hyprland-057.conf
+ExecStart=/opt/hypr-057/bin/Hyprland -c %h/.config/hypr/hyprland-057.lua
 ExecStartPost=%h/.local/bin/hyprland-add-headless-output HEADLESS-2
 ExecStartPost=-/usr/bin/systemctl --user reset-failed xdg-desktop-portal-hyprland.service
 ExecStartPost=-/usr/bin/systemctl --user restart xdg-desktop-portal.service

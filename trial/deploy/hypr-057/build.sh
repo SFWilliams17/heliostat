@@ -9,9 +9,10 @@
 # Hyprland packages and /opt/aq-rn (Hyprland 0.55.2 with aquamarine 0.11.0) stay as they are, as the way back.
 #
 # Debian 13 has everything else, but some pieces are too old for 0.57.2, so they are built here too:
-# - GCC 15 (Debian has 14): the hypr* libraries use C++26 library features libstdc++ 14 lacks (vector::append_range).
+# - GCC 16 (Debian has 14): the hypr* libraries and Hyprland use C++26 library features that libstdc++ 14 lacks
+#   (vector::append_range) and 15 too (ranges::starts_with); Hyprland's own Nix build uses GCC 16.
 #   It goes into its own prefix, $GCC_PREFIX, used only to build; its libstdc++ and libgcc_s are copied into
-#   $PREFIX/lib, where the run path finds them. Debian testing's gcc-15 needs a newer glibc, so it is no option.
+#   $PREFIX/lib, where the run path finds them. Debian 13 and its backports have no GCC newer than 14.
 # - Lua 5.5 (Debian has 5.4), wayland-protocols >= 1.49 (1.44), libinput >= 1.29 (1.28.1), xkbcommon >= 1.11 (1.7.0).
 # The hypr* libraries are the revisions Hyprland 0.57.2's flake.lock names. Every binary and library in the prefix
 # carries a run path to $PREFIX/lib, so nothing needs LD_LIBRARY_PATH and the system libraries are not replaced.
@@ -21,7 +22,7 @@ PREFIX=${PREFIX:-/opt/hypr-057}
 SRC=${SRC:-/opt/src/hypr-057}
 JOBS=${JOBS:-4}
 NICE=${NICE:-nice -n 19}
-GCC_PREFIX=${GCC_PREFIX:-/opt/gcc-15}
+GCC_PREFIX=${GCC_PREFIX:-/opt/gcc-16}
 PATCHES=${PATCHES:-$(cd "$(dirname "$0")/../../.." && pwd)/patches}
 
 STEPS="apt gcc lua wayland-protocols xkbcommon libinput hyprwayland-scanner hyprutils hyprlang hyprcursor hyprgraphics
@@ -43,8 +44,8 @@ REV[xdg-desktop-portal-hyprland]=v1.5.0
 REPO[wayland-protocols]=https://gitlab.freedesktop.org/wayland/wayland-protocols.git; REV[wayland-protocols]=1.50
 REPO[libinput]=https://gitlab.freedesktop.org/libinput/libinput.git;            REV[libinput]=1.31.3
 REPO[libxkbcommon]=https://github.com/xkbcommon/libxkbcommon.git;               REV[libxkbcommon]=xkbcommon-1.13.1
-GCC_VERSION=15.3.0   # https://ftp.gnu.org/gnu/gcc/, signature checked with gnu-keyring.gpg on 3 Dec 2026
-GCC_SHA256=fa59c1beef8995f27c4d71c1df227587189315d3e6faff1bb4306e61b0c530eb
+GCC_VERSION=16.2.0   # https://ftp.gnu.org/gnu/gcc/, signature checked with gnu-keyring.gpg on 3 Dec 2026
+GCC_SHA256=e6738e29597f733270731aa90600f37ffdc045079dfc27ec7e8192cc81085c3e
 LUA_VERSION=5.5.1
 LUA_SHA256=1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce
 
@@ -68,10 +69,12 @@ fetch() { # name: clone if needed, then check out the pinned revision with a cle
 }
 
 cmk() { # name [cmake options]: configure, build and install a CMake project
+    # Debian's libseat.pc names /usr/lib/x86_64-linux-gnu, and CMake then finds Debian's older libinput there before
+    # ours, so the two libraries that exist in both places are named outright.
     local n=$1; shift
     rm -rf "$SRC/build/$n"
     cmake -S "$SRC/$n" -B "$SRC/build/$n" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-        -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_RPATH="$PREFIX/lib" -DBUILD_TESTING=OFF "$@"
+        -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_RPATH="$PREFIX/lib" -DBUILD_TESTING=OFF         -Dpkgcfg_lib_deps_input="$PREFIX/lib/libinput.so" -Dpkgcfg_lib_deps_xkbcommon="$PREFIX/lib/libxkbcommon.so"         --no-warn-unused-cli "$@"
     $NICE cmake --build "$SRC/build/$n" -j "$JOBS"
     cmake --install "$SRC/build/$n"
 }
@@ -157,7 +160,7 @@ step_hyprlang()     { fetch hyprlang;     cmk hyprlang; }
 step_hyprcursor()   { fetch hyprcursor;   cmk hyprcursor; }
 step_hyprgraphics() { fetch hyprgraphics; cmk hyprgraphics; }
 step_hyprwire()     { fetch hyprwire;     cmk hyprwire; }
-step_hyprland-protocols() { fetch hyprland-protocols; msn hyprland-protocols; }
+step_hyprland-protocols() { fetch hyprland-protocols; cmk hyprland-protocols; }
 
 step_aquamarine() { # with our two patches: a render device for the headless backend, and a cursor plane
     fetch aquamarine
