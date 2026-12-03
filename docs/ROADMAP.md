@@ -75,6 +75,11 @@ Send no frames while the screen is still. When it stops changing, sharpen the la
 - Effort: medium. Capture already delivers frames only on change. The rest is per-frame quality control, and the VA
   encoder restarts its rate control on every bitrate change (Run 25), so this is the fiddliest desktop item.
 - Files: `trial/sender_ws.py`, `trial/frame_gate.py`, `trial/rate_trim.py`.
+- Status (3 Dec 2026): the first half is done (`refine.py`, `filler.py`; `docs/baseline.md`, "Still screen"). A
+  still screen sends no video, and text reaches the encoder's best (46 to 47 dB) within 300 ms instead of about
+  33 dB after 5 s. Pixel-exact is not reached: the 780M's constant-bitrate control stops at a quantizer of about
+  22, and a grainy natural picture does not sharpen at all. The rest needs a second, low-quantizer or lossless
+  stream for still pictures, drawn over the live one on the page; not built.
 
 ## 6. Flow control under real congestion
 

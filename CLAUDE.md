@@ -77,6 +77,12 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/test_flow_sim.py` | The whole loop (frame gate, encoder, flow control, key frames, a link with a queue, the page) against simulated links too small for the stream; `-v` prints each second |
 | `trial/rate_trim.py` | Keeps a VA encoder's real output at its target: corrects for the real frame rate and for pictures that overshoot (`test_rate_trim.py`) |
 | `trial/frame_gate.py` | Flow control for a VA encoder: leaves frames out before it instead of changing its bitrate, which restarts its rate control (`test_frame_gate.py`) |
+| `trial/refine.py` | Still screen: drops the capture's repeats, passes a few as refinement frames to sharpen the last picture, then sends nothing (`test_refine.py`) |
+| `trial/filler.py` | Takes the encoder's filler data (constant-bitrate padding) out of each frame before it is sent (`test_filler.py`) |
+| `trial/refine_bench.py` | What repeating a still picture into an encoder does to its quality, frame by frame, and whether a setting change restarts it |
+| `tools/still-test.mjs`, `trial/still_compare.py` | Still-screen test: page screenshots in a test Chrome at the host's pixels, the host's `grim` shot, PSNR and SSIM between them |
+| `tools/chroma-page.html` | A page of fine coloured detail that 4:2:0 cannot carry |
+| `tools/pan-page.html` | A photo-like picture panning at the display's rate, paused and played through a `cmd.txt` beside it (a stand-in for film) |
 | `trial/link_watch.py` | What really leaves the network interface each second, and the shaper's queue, for tests on a capped link |
 | `tools/congestion-run.sh`, `congestion-test.mjs`, `congestion-report.mjs` | One run with the link capped mid-stream: sender, link and viewer logged each second, then lined up |
 | `trial/datagram_transport.py` | Video over WebTransport datagrams: QUIC server, packets with XOR parity, the `heliostat-steady` window (`test_datagram_fec.py`) |
@@ -176,6 +182,13 @@ without that permission. The PC's clipboard is sent to the host whenever the pag
 as a remote desktop client does, so anything copied on the PC (a password too) reaches the host's clipboard once
 the tab is in front. It needs Hyprland (or another compositor with `ext-data-control-v1`) and `python3-pywayland`;
 the tests need `wl-clipboard` on the host. `window.heliostat.clipboard` has its state and timings.
+
+Still screen: on by default (`--no-refine` on the sender, `?refine=0` on the page). The capture repeats a still
+screen's last frame every keepalive; `refine.py` drops those repeats, passes some as refinement frames 150 ms after
+the last change so the encoder sharpens the picture, and stops after a few (when they come out small, alternate, or
+after 3 s). Then nothing is sent until the screen changes; the host's report every second keeps the page's link
+alive. The sender also strips the encoder's filler data (`--no-strip-filler` keeps it). The host report's `refine`
+has the state and counts, `fillerKbps` what was stripped. Measurements: `docs/baseline.md`, "Still screen".
 
 Unit tests: `python3 -m unittest discover -s trial -p "test_*.py"` from the repo's top folder runs all of them. Run
 it on the VM or the GPU container; on the Windows PC the files that need `aioquic` or `python3-gi` fail to load and
@@ -321,8 +334,9 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   is how a displayed frame is matched to its arrival.
 - Host timings from the GPU-less VM are not representative: the same pipeline took 11 to 15 ms there and about 4 ms
   on real hardware. Measure host changes on `heliostat-gpu`.
-- `vah264enc` accepts `key-int-max` up to 1024; a larger value is ignored with only a warning. On this AMD driver
-  it offers only constant bitrate.
+- `vah264enc` accepts `key-int-max` up to 1024; a larger value is ignored with only a warning. The VA encoders on
+  the 780M (checked 3 Dec 2026) offer constant bitrate, VBR, constant QP and QVBR; the sender uses constant bitrate. No
+  lossless profile (H.264 baseline, main, high; HEVC main, main 10; AV1 profile 0).
 - On the 780M a VA encoder in constant bitrate gives each frame bitrate / the caps' frame rate. The capture's caps
   say `framerate=0/1, max-framerate=120/1`, so it budgets for 120 and sends bitrate x (real fps / 120): full-screen
   video captured at about 80 fps went out at two-thirds (Run 24). It also sends about half for its first
@@ -533,6 +547,34 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   against 45 ms from the PC to the container. Cause not established (`docs/baseline.md`, Run 28).
 - A fault that shows only now and then may be the garbage collector. The clipboard one appeared only on a sender
   that had just generated its bindings (more memory churn); forcing `gc.collect()` made it happen every time.
+- The VA encoders on the 780M pad every frame that comes out under its constant-bitrate share with filler NAL units
+  (HEVC type 38, H.264 type 12). It was most of what was sent: 71 percent of the bytes while scrolling a web page,
+  234 Mbit against 89 over a minute of typing, scrolling and still. `filler.py` strips it. Any bitrate measured
+  before 3 Dec 2026 includes it.
+- On a still screen `pipewiresrc` repeats its last buffer every `keepalive-time` ms: the same buffer, new
+  timestamp, same `offset` (PipeWire's sequence number). A new picture has a new offset, so the offset tells a
+  repeat from a change. pipewiresrc 1.4.2 passes no damage information. It reads `keepalive-time` each time it
+  starts waiting, so the property can be changed while it runs.
+- On the 780M, repeats of a still picture in constant bitrate sharpen it until the quantizer reaches about 22
+  (47 to 50 dB of luma, 46 to 47 over RGB on text), then come out as 68 to 200 byte frames. On a grainy natural
+  picture they do not sharpen at all: a frame of the whole budget, then an empty one, over and over.
+- Changing `min-qp` or `max-qp` on a running VA encoder does nothing; changing `qpp` or `rate-control` starts a new
+  sequence with a key frame. So a still screen cannot be given a lower quantizer without paying for a key frame.
+- In benchmarks, `vapostproc` uploading system-memory I420 into VA memory gives the encoders broken chroma (9 dB);
+  `videoconvert ! video/x-raw,format=NV12` before the encoder works (`refine_bench.py`). The live path (DMA-BUF from
+  the capture through `vapostproc`) is not affected.
+- `rate_trim.py`'s pace goes back to 1 in any 2 s window under 20 fps, and every change of it restarts the encoder
+  (about a second of starved picture and a 300 to 480 KB key frame). With refinement on, the sender ignores still
+  windows so the pace only follows motion; without it the restarts happen whenever motion starts or stops.
+- On 9804 the capture sometimes leaves out the last picture of a burst: the frame with a command's output reached
+  the screen cast only when something else redrew the screen (2 of 3 tries with a bare capture, no sender). A test
+  that compares the page with the host's screen must check that the page received the final picture.
+- Firefox's window class on Debian is `firefox-esr` (`hyprctl dispatch focuswindow class:firefox-esr`). Killing it
+  leaves a crash flag that opens a "closed unexpectedly" dialog at the next start; `toolkit.startup.max_resumed_crashes`
+  -1 and `browser.sessionstore.resume_from_crash` false in the profile's `user.js` stop that. YouTube draws nothing
+  in Firefox on 9804 (black page with the API and with a plain embed); `tools/pan-page.html` stands in for film.
+- `pkill -f firefox-esr` inside `su - dev -c "..."` kills the `su` shell too (its command line matches). Use
+  `pkill -f firefox-es[r]`.
 
 ## Rules
 

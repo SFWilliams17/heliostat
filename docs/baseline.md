@@ -91,6 +91,110 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Still screen: send nothing, then sharpen (proxmini 9804, Hyprland 0.55.2, test Chrome on this PC), 3 Dec 2026
+
+Roadmap item 5. A still screen should cost nearly nothing and end up as close to the host's pixels as the encoder
+allows. Built: `refine.py` (repeats of a still screen are dropped, then passed for a short while as refinement
+frames, then dropped again), `filler.py` (the encoder's padding taken out before sending), and a hold in the rate
+trim. On by default; `--no-refine` on the sender or `?refine=0` on the page gives the old behaviour,
+`--no-strip-filler` keeps the padding.
+
+Setup: container 9804 (clone of 480, Hyprland 0.55.2 with the render node patch, 4 cores), Radeon 780M shared with
+the other test containers (9802, 9803 and 480 had sessions of their own; whether they were encoding at the time is
+not known, so every before and after below was taken back to back, alternating). Sender `--encoder va --codec hevc
+--bitrate 16000`, datagrams, LAN. Test Chrome 158 on this PC, page held at 1920x1080 with a scale of 1
+(`tools/still-test.mjs`), screenshots compared with the host's `grim` shot taken right after the last one
+(`still_compare.py`: PSNR over RGB, SSIM of luma; "ceiling" is the host's own picture through a 4:2:0 round trip,
+the best any 4:2:0 stream can do).
+
+### What a still screen and a minute of use cost
+
+A minute: 20 s typing in a terminal (a line every 1.2 s), 20 s scrolling a long web page in Firefox (arrow keys and
+Page Down every 1.3 s), 20 s still. Video as the sender counts it, and the container's whole outgoing traffic.
+
+| Build | Typing | Scrolling | Still (whole 20 s) | Still once settled (s 6 to 20) | Minute of video | Minute on the wire |
+|---|---|---|---|---|---|---|
+| Before (filler sent, no refinement) | 408 kbit/s | 9805 | 918 | 68 (max 287) | 234 Mbit | 317 Mbit |
+| Filler stripped, no refinement, run 1 | 79 | 2368 | 179 | 78 (max 293) | 55 | 88 |
+| Filler stripped, no refinement, run 2 | 343 | 3406 | 270 | 53 (max 103) | 88 | 130 |
+| Both (the new default), run 1 | 335 | 3681 | 131 | 0 | 91 | 134 |
+| Both (the new default), run 2 | 299 | 3804 | 111 | 0 | 89 | 131 |
+
+- Filler is most of the saving. The VA encoders on the 780M pad every frame that comes out under its share of the
+  constant bitrate with filler NAL units; with them sent, scrolling cost 9.8 Mbit/s, without them 2.4 to 3.8. In an
+  earlier run of the old build 649 of 1093 frames carried filler and 71 percent of the bytes were filler.
+- Once still, the new default sends no video at all (0 in every second). The page learns the stream is alive from
+  the host's report every second, as before. Without refinement the encoder still got a repeat every second and
+  sent 50 to 80 kbit/s.
+- Refinement costs back a little while the screen moves: 100 to 350 kbit/s of refinement frames in the scrolling
+  phase (each pause between scroll steps is refined). Over the minute the default sends about the same as filler
+  stripping alone; the difference between the two "no refinement" runs is larger than that.
+
+### How sharp the page gets, and how fast
+
+Page screenshots 100 ms to 5 s after an action, against the host's screen.
+
+| Scene | Ceiling | Without refinement | With refinement |
+|---|---|---|---|
+| Terminal, `head -45` (new text; 4 good runs without, 3 with) | 67.0 dB | 25 to 26.4 dB for 500 ms, 27.7 to 29.9 at 1 s, 29.4 to 32.2 at 3 s, 32.7 to 36.3 at 5 s | 25 to 27.5 at 100 ms, 42.8 to 45.2 at 200 ms, 46.2 to 47.2 from 300 ms on |
+| Long web page, Page Down | 64.6 dB | 43.0 at 200 ms, 44.4 at 1 s, then 24.1 to 24.3 from 3 s (a key frame, see below) | 43.0 at 200 ms, 44.5 from 1 s, holds |
+| Photo-like picture panning, then paused (`tools/pan-page.html`) | 51.7 dB | 44.1 at once, 33.5 from 500 ms (a key frame), 36.4 at 5 s | 42.8 at once, holds; no sharper |
+| `chroma-page.html` reloaded | 20.75 dB | 20.6 | 20.6 |
+
+- Text: with refinement the page reaches its best within 300 ms of the screen going still; without it the page was
+  still 30 dB short of the ceiling 5 s later, because a repeat was encoded only once a second.
+- Neither mode reaches the ceiling. The 780M's constant-bitrate control stops lowering its quantizer at about 22
+  (`refine_bench.py`: repeats of a still picture reach 47 to 50 dB of luma and then come out as 68 to 200 byte
+  frames). On text that floor is 46 to 47 dB over RGB, SSIM 0.999; the remaining difference is a step of one or
+  two levels on most edges.
+- On a grainy natural picture refinement does nothing: the encoder answers each repeat with a frame of its full
+  budget, then an empty one, and the quantizer stays where it was. `refine.py` now stops after three such frames
+  (about 50 ms). The paused picture keeps the quality the last live frame had.
+- The drops without refinement (24 dB, 33 dB) are encoder restarts: the rate trim changed its pace when the
+  screen went still, the encoder started a new sequence with a key frame at about half its budget, and nothing
+  sharpened it afterwards. With refinement on, the trim no longer changes its pace on a still window, and any key
+  frame on a still screen (the encoder's own every 1024 frames, or one asked for after a loss) is refined again.
+- The colour test page is at the 4:2:0 ceiling either way; past it is the 4:4:4 option's job.
+
+Other refine_bench findings on the 780M (HEVC and H.264, VA): setting `min-qp` or `max-qp` while the encoder runs
+has no effect; changing `qpp` or `rate-control` starts a new sequence (a key frame), so the quantizer cannot be
+lowered for a still screen without paying a key frame. In constant QP the encoder reaches 50 dB at QP 22, 59.8 at
+QP 10 and 68.6 at QP 0 (close to lossless in YUV, not in RGB); there is no lossless profile (`vainfo`: H.264
+constrained baseline, main and high, HEVC main and main 10, AV1 profile 0). x264 at 16 Mbit/s refines the same
+picture to 55 dB.
+
+### Input delay after a still spell
+
+`measureInputDelay(20)` on the terminal scene, two runs each, alternating. Input to display, median (95th
+percentile): without refinement 20.6 (24.2) and 20.9 (464) ms, with refinement 19.9 (23.9) and 23.3 (54.2) ms.
+Unchanged within the noise; the 464 ms is one sample in a run without refinement.
+
+### On worse links
+
+The same minute with `netem.sh`:
+
+| Profile | Build | Minute of video | Key frames | Lost frames (page) |
+|---|---|---|---|---|
+| `slow` (4 Mbit/s) | no refinement | 25.9 Mbit | 2 | 0 |
+| `slow` | refinement | 24.1 Mbit | 2 | 0 |
+| `mobile` (35 ms, 1 % loss) | no refinement | 74.8 Mbit | 34 | 41 |
+| `mobile` | refinement | 44.4 Mbit | 21 | 33 |
+
+No freezes in either mode: the longest gaps between frames during motion were 0.4 to 0.6 s in both, and the
+longer gaps with refinement are the still spells where nothing is meant to be sent. `bad` (60 ms, 3 % loss)
+stalls the stream after a few seconds in both modes and also on the flow-control branch without any of this work:
+flow control waits for a key frame that is never granted (reported to that work).
+
+### What does not work yet
+
+- Pixel-exact is out of reach with one 4:2:0 constant-bitrate stream on this encoder: 46 to 47 dB on text, ceiling
+  64 to 67. Getting there needs a second, low-quantizer or lossless stream for still pictures (a design change,
+  not built; see the report for this item).
+- On 9804 the capture sometimes leaves out the last picture of a burst: after typing a command, the frame with its
+  output reached the screen cast only when something else redrew the screen (a `grim` shot 4 s later), in 2 of 3
+  tries with a bare capture and no sender. Refinement cannot fix that (it repeats the picture it has). Four of
+  six terminal runs above were thrown away for it.
+
 ## Run 31: flow control on a link that is too small (tailnet, proxmini, Hyprland), 3 Dec 2026
 
 The whole loop (the page's acknowledgements, `flow_control.py` choosing a target, `frame_gate.py` holding the VA
