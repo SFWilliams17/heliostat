@@ -91,6 +91,138 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Hyprland crash when a viewer leaves: one screen cast for the sender's life (proxmini, Hyprland), 2 Dec 2026
+
+Hyprland 0.55.2 sometimes died when a viewer disconnected (Runs 16, 24 and 25), taking everything open on the desktop
+with it. The sender no longer ends a screen cast when a viewer leaves, and the crash is gone from that path.
+
+Setup: container 480, Hyprland 0.55.2 at 120 Hz, `xdg-desktop-portal-hyprland` 1.4.1, a test sender on port 8085
+(`--encoder va --codec hevc --bitrate 16000`, as the live service). `trial/cast_cycles.py` on the host plays the
+viewer: sign in, take video for 3 to 6 s, disconnect, wait 1 to 3 s, and after each cycle ask systemd whether
+Hyprland's main process changed. Two kinds of screen content: a terminal clock (57 new frames a second) and
+full-screen YouTube in Firefox (about 100).
+
+### Crashes over viewer cycles
+
+| Sender | Screen | Cycles | Hyprland crashes | Casts opened |
+|---|---|---|---|---|
+| Before: a new cast for every viewer | video, then clock after the crash | 50 | 1 (cycle 15, video playing) | 50 |
+| After: one cast kept | clock | 100 | 0 | 1 |
+| After: one cast kept | video | 60 | 0 | 1 |
+
+The crash is a race, so one in 50 is a rough rate, and 160 clean cycles do not prove it gone by counting alone. What
+does: with the fix no cast ends and no buffer is freed when a viewer leaves (checked with `GST_DEBUG=pipewiresrc:6`
+over 5 viewers: one negotiation, 16 buffers added, none removed), and freeing a buffer is what the crash needs (below).
+
+The one crash cost the desktop 2 minutes, not seconds: Hyprland died at 22:41:28 and was usable again at 22:43:29. The
+unit's first restart hung in its `xdg-desktop-portal` restart until the 90 s start timeout, systemd killed the new
+Hyprland too, and the second start worked. The journal shows the same pattern for the crash of 30 Nov 17:32. This is
+not fixed here.
+
+### What the crash is
+
+Read from the source of Hyprland v0.55.2 and the portal v1.4.1, and matching our backtrace
+(`copyDmabuf`, `getOrCreateRenderbuffer`, `~CGLRenderbuffer`):
+
+1. The portal asks Hyprland for each frame with a buffer to copy it into, and Hyprland fills it at the screen's next
+   change.
+2. When the cast's buffers are freed (the cast ends, or the viewer side reconnects), the portal destroys them. If a
+   frame request is still waiting on one, Hyprland keeps the request but the buffer behind it is now empty.
+3. At the screen's next change Hyprland tries the copy, fails to map the buffer, and its clean-up code uses a null
+   pointer. Signal 11.
+
+The request is usually cancelled first, because pausing the stream cancels it. But the portal's timer for the next
+frame can fire after the pause and ask once more. The old sender paused the stream, then shut its encoder down, and
+only then freed the buffers, which leaves room for that (the gap was not measured). Only Hyprland 0.55.0 to 0.55.4
+have the null pointer; see "Upstream" below.
+
+### The fix
+
+`trial/capture_keeper.py`. The sender opens one cast when the first viewer comes and keeps it until it exits. The
+capture half of the pipeline is shared, and each viewer adds and removes only its own encoder:
+
+    pipewiresrc ! valve ! vapostproc ! tee -+-> encoder ! appsink   (one per viewer)
+
+With no viewer the valve drops the frames, so nothing is converted or encoded. Two things that looked better and are
+not:
+
+- Pausing the cast between viewers would cost nothing, but PipeWire's session manager suspends a paused cast after
+  5 s. Measured: the portal's node went `idle`, then `suspended` at 5 s with all 16 buffers freed (the crash path
+  again), and on resume `pipewiresrc` failed with "unhandled format" and delivered 1 frame in 3 s.
+- A first version let the valve's "reconfigure" events reach `pipewiresrc`, which answers by disconnecting from the
+  cast and freeing every buffer. That version ran 100 cycles (200 such reconnects) with no crash, and once the
+  reconnect failed and the cast had to be reopened. The events are now dropped; that is the version in the table.
+
+If the desktop or its portal restarts, the cast is dead. The sender notices (the portal's name changes owner on the
+session bus, or a viewer gets no frame for 3 s), opens a new cast for the next viewer, and puts a connected viewer
+on it without a reconnect. Tested by sending Hyprland signal 11 with a viewer connected: the sender logged the loss
+in the same second, the desktop was away for 2 min (the slow restart again), and the viewer's picture came back
+when the desktop did, with no reconnect.
+
+A side effect: two viewers at once now share one cast instead of opening two. The portal's PipeWire descriptor,
+which leaked once per viewer, is closed.
+
+### When the cast really ends
+
+The sender still ends the cast when it exits (service restart, certificate renewal). It pauses first, waits 0.3 s
+so a frame request made after the pause is finished, and only then frees the buffers. `trial/cast_exit_test.sh`
+starts a test sender, lets a viewer open the cast, and ends the sender, with video playing on the desktop:
+
+| How the sender ends | Rounds | Hyprland crashes |
+|---|---|---|
+| Normal stop (SIGTERM), viewer already gone | 20 | 0 |
+| Normal stop, a viewer still watching | 10 | 0 |
+| Killed (SIGKILL), viewer already gone | 10 | 0 |
+| Killed, a viewer still watching | 10 | 0 |
+
+Not covered: a screen that changes in the last 8 ms before the stop and then stays still. The request made after the
+pause then waits for the next change, which comes after the buffers are gone. On Hyprland 0.55 that case can still
+crash; it needs a newer Hyprland to be ruled out.
+
+### What an idle sender costs
+
+`trial/idle_cost.py`, 30 s each, CPU as a share of one core (the host has 8), GPU as the driver's busy figure.
+Another session's cast was running on the same desktop throughout, so read the differences, not the absolutes.
+
+| Screen | Sender state | Sender CPU | Hyprland CPU | Portal CPU | GPU busy |
+|---|---|---|---|---|---|
+| Clock, 57 fps | no cast open (an idle sender before the fix) | 0.0 % | 1.4 % | 0.0 % | 0.4 % |
+| Clock, 57 fps | cast kept, no viewer | 0.2 % | 2.4 % | 1.2 % | 3.1 % |
+| Clock, 57 fps | one viewer | 8.2 % | 3.0 % | 1.4 % | 7.7 % |
+| Video, about 100 fps | no cast open | 0.0 % | 3.0 % | 0.0 % | 13.8 % |
+| Video, about 100 fps | cast kept, no viewer (three runs) | 0.4 % | 4.6 to 4.8 % | 2.2 to 2.4 % | 18.9 to 19.8 % |
+| Video, about 100 fps | one viewer | 10.9 % | 4.9 % | 1.9 % | 24.2 % |
+
+So an idle sender is no longer free while the screen is changing: Hyprland still copies every changed frame for the
+portal. That is about 2.4 % of one core and 3 points of GPU load with the clock, and about 4.4 % of one core and 5 to
+6 points of GPU load with full-screen video. The sender itself stays under half a percent. A still screen was not
+measured (the test desktop always shows the clock); there Hyprland copies nothing, and all that is left is the
+sender dropping a repeated frame 20 times a second.
+
+### No change for a viewer
+
+Host timing on the same video, `trial/host_bench.py`, 20 s, two viewers in a row each: capture to sent 6.4 to
+7.1 ms with the shared cast and 6.7 to 6.9 ms with a cast per viewer, 100 frames a second sent in both. Two test
+Chromes in a row on the shared cast streamed HEVC at 77 to 90 fps with host capture to sent at 4.2 to 5.5 ms.
+`trial/test_capture_keeper.py` covers the keeper on a test picture (one cast across 12 viewers, a key frame first
+for each, two viewers at once, a dead cast replaced); it and the six existing unit tests pass. The GNOME route
+(`--capture mutter`) was checked in the dev VM: 6 viewers on one cast, a picture each time on a still screen.
+
+### Upstream
+
+Read on 2 Dec 2026; nothing was filed or commented.
+
+- The null pointer came in with Hyprland 0.55.0 (PR 13437, March 2026) and was fixed by PR 15167 "renderer/rbo:
+  avoid nullptr deref" (merged 18 June 2026), first released in 0.56.0 (20 July 2026). 0.55.3 and 0.55.4 do not have
+  the fix. 0.53.x and 0.54.x never had the bug. From 0.56.0 on the same situation only fails that one frame copy.
+- The portal: 1.5.0 (28 Oct 2026) cancels the waiting request before freeing buffers when a cast ends, which closes
+  that way in. It does not cover buffers freed by a reconnect or a suspend. Whether 1.5.0 works with Hyprland 0.55.2
+  was not checked.
+- Packages: Debian 13 backports has Hyprland 0.55.2 and the portal 1.4.1 (what container 480 runs). Debian testing
+  and Arch have 0.57.2 and 1.5.0.
+
+Not deployed: the live `heliostat` service still runs the old sender.
+
 ## Run 26: what holds full-screen video at about 80 fps (tailnet, proxmini, Hyprland), 30 Nov 2026
 
 Nothing does. Big Buck Bunny on YouTube is a 60 fps film, and Firefox attaches exactly 60 new buffers a second to its

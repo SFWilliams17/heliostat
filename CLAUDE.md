@@ -42,6 +42,9 @@ Set by the owner on 29 Nov 2026, "for now":
 |---|---|
 | `trial/` | The first working stream: a Wayland desktop to Chrome. Python. A trial, not the final design. |
 | `trial/portal_capture.py` | Screen capture through the desktop portal (Hyprland, GNOME, KDE). The sender's default. |
+| `trial/capture_keeper.py` | One screen cast for the sender's whole life, shared by every viewer; each viewer adds its own encoder (`test_capture_keeper.py`) |
+| `trial/cast_cycles.py`, `trial/cast_exit_test.sh` | Count desktop crashes over many viewer connects and disconnects, and over many sender stops |
+| `trial/idle_cost.py` | CPU of the sender, the desktop and the capture services, and GPU load, over a stretch of time |
 | `trial/web_auth.py` | HTTPS (self-signed or supplied certificate) and the password sign-in for the sender |
 | `trial/auth_test.py` | Checks every sign-in and socket rule against a running sender |
 | `trial/wayland_input.py` | Mouse and keyboard injection through Hyprland's virtual pointer and keyboard protocols |
@@ -286,13 +289,36 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   - The unit needs `TimeoutStopSec=5`: a forked Hyprland child hangs on exit.
   - `pipewiresrc` needs `stream-properties="props,media.type=Video"` for WirePlumber 0.5.8 to find the target, and a
     `vapostproc` after it so the DMA-BUF format negotiates as linear.
-- Hyprland 0.55.2 can crash when a screen cast ends (signal 11 in `CScreenshareFrame::copyDmabuf`;
-  `docs/baseline.md`, Run 16). Afterwards the portal fails too: `xdg-desktop-portal-hyprland` cannot start without a
-  compositor and hits systemd's start limit, and `xdg-desktop-portal` times out its calls, so a new viewer gets no
-  picture for about a minute. `hyprland-headless.service` (copy in `trial/deploy/`) now has `Restart=on-failure`, and
-  after start it clears the portal backend's failed state and restarts `xdg-desktop-portal`. Tested by sending
-  Hyprland signal 11: the desktop came back at 120 Hz and viewers streamed right away. Anything open on the desktop
-  is still lost in a crash.
+- Hyprland 0.55.0 to 0.55.4 can crash when a screen cast ends (signal 11 in `CScreenshareFrame::copyDmabuf`;
+  `docs/baseline.md`, Run 16 and "Hyprland crash when a viewer leaves"). The cause: the portal frees the cast's
+  buffers while Hyprland still has a frame request waiting on one of them, and at the desktop's next frame Hyprland
+  uses a null pointer (`~CGLRenderbuffer`). It is a race, about 1 in 50 viewer disconnects here. Hyprland 0.56.0 and
+  later have the fix (PR 15167, a null check); no 0.55.x has it, and 0.53 and 0.54 never had the bug. Debian 13
+  backports still ships 0.55.2; Debian testing and Arch have 0.57.2 (2 Dec 2026). The portal 1.5.0 cancels the
+  waiting request when a cast ends, but not when buffers are freed by a reconnect or a suspend.
+- So the sender never ends a cast because a viewer left. `capture_keeper.py` opens one cast when the first viewer
+  comes and keeps it until the sender exits; a viewer only adds and removes its own encoder behind a tee. Rules that
+  keep this safe:
+  - Never pause a cast you want to keep. WirePlumber suspends a paused cast after 5 s, which frees all its buffers
+    (the crash path), and `pipewiresrc` then cannot resume ("stream error: unhandled format"). With no viewer the
+    cast keeps running and a `valve` drops the frames.
+  - Never let a "reconfigure" event reach `pipewiresrc`: it answers by disconnecting from the cast and connecting
+    again, freeing every buffer. Linking an element sends one, and so does a `valve` each time its `drop` changes.
+    A probe on the pad that pushes the event (the element after `pipewiresrc`) drops it; a probe on `pipewiresrc`'s
+    own pad is too late.
+  - Link a viewer's encoder only once it is running, and give its `appsink` `async=false`, or the second viewer
+    stops the capture for both.
+  - To see what `pipewiresrc` does, run with `GST_DEBUG=pipewiresrc:6` and count "disconnect capture" and
+    "remove buffer" lines.
+- A Hyprland crash costs the desktop about 2 minutes, not seconds: `hyprland-headless.service` (copy in
+  `trial/deploy/`) has `Restart=on-failure`, but its `ExecStartPost` restart of `xdg-desktop-portal` hangs for the
+  whole 90 s start timeout the first time (the GTK portal backend does not answer), systemd then kills the new
+  Hyprland too, and only the second start works (seen 30 Nov twice and 2 Dec). Anything open on the desktop is lost.
+  Not fixed yet. The sender rides it out: it opens a new cast when the portal is back and a connected viewer gets its
+  picture again without reconnecting.
+- When the sender exits it still ends the cast: it pauses, waits 0.3 s, then frees the buffers. 50 stops and kills in
+  a row did not crash Hyprland (`trial/cast_exit_test.sh`). Restarting the sender is therefore safe; ending a cast in
+  any other order is not.
 - Upstream status (researched 29 Nov 2026): the nested-version fix was closed as not planned (aquamarine issue 398,
   PR 427), and nobody has asked upstream for render-node headless; several downstream projects carry patches like
   ours. hyprwm closes pull requests from contributors who are not on its vouch list, and its AI policy bans
