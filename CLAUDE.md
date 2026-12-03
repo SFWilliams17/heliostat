@@ -58,6 +58,8 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/flow_control.py` | Bitrate and frame skipping from the page's per-frame acknowledgements (`test_flow_control.py`) |
 | `trial/rate_trim.py` | Keeps a VA encoder's real output at its target: corrects for the real frame rate and for pictures that overshoot (`test_rate_trim.py`) |
 | `trial/frame_gate.py` | Flow control for a VA encoder: leaves frames out before it instead of changing its bitrate, which restarts its rate control (`test_frame_gate.py`) |
+| `trial/link_watch.py` | What really leaves the network interface each second, and the shaper's queue, for tests on a capped link |
+| `tools/congestion-run.sh`, `congestion-test.mjs`, `congestion-report.mjs` | One run with the link capped mid-stream: sender, link and viewer logged each second, then lined up |
 | `trial/datagram_transport.py` | Video over WebTransport datagrams: QUIC server, packets with XOR parity, the `heliostat-steady` window (`test_datagram_fec.py`) |
 | `trial/datagram.js` | The page's side: rebuilds frames from datagrams, hands them on in order, acknowledges or gives up each; sends input as datagrams |
 | `trial/audio_stream.py` | Desktop sound: capture through PipeWire's PulseAudio interface, Opus in 10 ms packets, the click player for the audio delay test (`test_audio_stream.py`) |
@@ -198,11 +200,23 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 ### Testing bad connections
 
 - `trial/netem.sh <profile>` (as root in container 480) shapes outgoing traffic on eth0: `wifi`, `cable`, `mobile`,
-  `bad`, `burst`, `slow`, `tight`, `spike`, `off`. It needs `sch_netem` loaded on proxmini (`ssh proxmini modprobe
+  `bad`, `burst`, `slow`, `tight`, `spike`, `open`, `squeeze`, `off`. It needs `sch_netem` loaded on proxmini (`ssh proxmini modprobe
   sch_netem`; the owner allowed this for tests on 30 Nov 2026; unload with `modprobe -r sch_netem` after). `IN=1`
   shapes incoming traffic (input) the same way through an ifb device (`IN=only`: incoming alone), which also needs `ifb numifbs=0`, `act_mirred`,
   `cls_matchall` and `sch_ingress` loaded on proxmini (unload them after too). Shaping
   slows everything to and from 480, SSH included, so tell any other session using 480 first.
+- Run `netem.sh status` before measuring anything on 480: on 3 Dec a shaper (`delay 15ms rate 20Mbit`) was found
+  left on eth0 by an earlier session, adding 15 ms to everything including the live service.
+- Only `slow` (4 Mbit/s) and `tight` (1.5 Mbit/s) limit bandwidth. `netem.sh squeeze <rate> [before] [hold] [after]`
+  caps the rate in the middle of a stream and lifts it again, keeping the queue across each change (a netem change
+  that names no rate keeps the old one, so "no cap" is `rate 1gbit`). netem's queue here holds 1000 packets and
+  dropped none in any capped run: frames the page gives up on a capped link are late, not lost.
+- `tools/congestion-run.sh` (`S=<scratch> LABEL=x RATE=4mbit`) does one such run against a test sender on 8085
+  (unit `heliostat-congestion`, from `~dev/trial-congestion` with its own `--config-dir`), with `link_watch.py` and
+  the shaping as transient units so nothing is typed over SSH while the link is capped;
+  `tools/congestion-report.mjs <scratch>/runs/<label> --rows` prints it second by second. The sender's
+  `--stats-log` writes its figures each second.
+- `tools/net-profiles.sh` takes `TRIAL`, `UNIT`, `PORT` and `CONFIG` to use another copy of `trial/` than the live one.
 - `tools/net-profiles.sh` runs profiles in two or more modes (`MODES="--no-datagrams|--datagrams"`, default flow
   control off and on) against a test sender on 8084 (a transient user
   unit `heliostat-test`, so SSH returns at once), each scored by `tools/net-test.mjs` in a test Chrome with a session
@@ -265,7 +279,22 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 - The VA encoders shift timestamps by 1000 hours, like `x264enc`.
 - A test Chrome on this PC that other windows cover goes `document.visibilityState === 'hidden'`: the decoder keeps
   outputting every frame, but the video element drops them and the page's frame counts read 0. Before blaming the
-  stream, check visibility and `video.getVideoPlaybackQuality()`.
+  stream, check visibility and `video.getVideoPlaybackQuality()`. `net-test.mjs` and `congestion-test.mjs` start
+  Chrome with `--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows
+  --disable-renderer-backgrounding --disable-background-timer-throttling`, which keeps a covered window showing
+  frames (a minimized one still stops).
+- On the wire the stream costs about 1.4 times the video bitrate plus 0.5 Mbit/s (error correction, packet headers,
+  Tailscale; sound with the copy in each packet is about 0.3 Mbit/s of it). A 4 Mbit/s link has room for about
+  2.5 Mbit/s of video. At the 500 kbit/s floor the stream is still about 1.2 Mbit/s, so a 1.5 Mbit/s link has no
+  room for a key frame.
+- Flow control does not hold a link that is really too small (`docs/baseline.md`, "Flow control on a link that is
+  too small"). At the cap the target falls from 16000 to the 500 floor in 5 s, because it is cut every half second
+  while the queue the old bitrate built is still draining. Then every skip and every frame given up ends in a key
+  frame, and at a low target the key frames are the overload. The frame gate's level going straight back to the
+  full bitrate made it worse (an encoder restart every 5 to 11 s) and is fixed; the rest needs flow control's decisions
+  changed, not tuned.
+- A frame takes its size / the link's rate to arrive, and the page gives a frame up 200 ms after its first packet
+  whatever is still coming: 100 KB at 4 Mbit/s, 37 KB at 1.5. A key frame bigger than that never gets through.
 - In a bash script, `wait` with no arguments also waits for a background server it started. Wait on a PID.
 - Unpatched Hyprland cannot run with only a GPU render device. Its backend library (aquamarine, 0.11.0 to 0.16.0
   and main) builds its buffer allocator from a display device (`/dev/dri/card*`) or a parent compositor; its headless
