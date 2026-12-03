@@ -222,6 +222,38 @@ class SmallLinkDecisionsTest(unittest.TestCase):
         skip, ask = flow.should_skip(False, 1.1)  # the key frame never came: ask again
         self.assertTrue(skip and ask)
 
+    def test_a_queue_that_stands_does_not_become_the_floor(self):
+        flow = FlowControl(16000, start_kbps=1000)
+        flow.on_send(1, 100, 0.0)
+        flow.on_ack(1, 0.3)                       # the first frame already waited in a queue: 300 ms
+        for i in range(2, 600):                   # and the queue grows to 2 s and stands for 30 s
+            at = i * 0.05
+            flow.on_send(i, 100, at)
+            flow.on_ack(i, at + min(2.0, 0.3 + i * 0.01))
+        self.assertLess(flow.floor_ms(), 500)
+        self.assertGreater(flow.queue_ms(), 1500)
+
+    def test_the_floor_follows_a_slower_route_in_time(self):
+        flow = FlowControl(16000, start_kbps=1000)
+        for i in range(1, 2000):                  # 20 ms, then 80 ms from 10 s on
+            at = i * 0.02
+            flow.on_send(i, 100, at)
+            flow.on_ack(i, at + (0.02 if at < 10 else 0.08))
+        self.assertGreater(flow.floor_ms(), 75)
+
+    def test_the_loss_limit_holds_while_losses_go_on_and_goes_once_they_stop(self):
+        flow = FlowControl(16000, start_kbps=2000)
+        t, fid = stream_into(flow, 100000, 2)
+        for _ in range(8):                        # a frame lost every 0.8 s for 6.4 s
+            flow.note_loss(t)
+            t, fid = stream_into(flow, 100000, 0.8, start=t, first_id=fid)
+        limit = flow.loss_kbps
+        self.assertIsNotNone(limit)
+        self.assertLessEqual(flow.target_kbps, limit)
+        t, fid = stream_into(flow, 100000, 30, start=t, first_id=fid)
+        self.assertIsNone(flow.loss_kbps)
+        self.assertEqual(flow.target_kbps, 16000)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -45,6 +45,7 @@ def _clock(now):
 
 TICK_SECONDS = 0.25
 FLOOR_SECONDS = 10.0       # the delay with nothing waiting is the lowest smoothed delay over this long
+FLOOR_RISE_MS = 5.0        # but it rises at most this many ms a second (see on_ack)
 QUEUE_CUT_MS = 40          # a queue longer than this lowers the bitrate
 QUEUE_LOW_MS = 10          # and one shorter than this counts as drained
 JITTER_TIMES = 2.0         # both move up by this many times the delay's usual spread (see jitter_ms)
@@ -82,6 +83,7 @@ LOSS_CUT = 0.7             # LOSS_COUNT frames lost within LOSS_SECONDS: smaller
 LOSS_COUNT = 2
 LOSS_SECONDS = 2.0         # two in a tick, as it was, almost never happened at 1 to 2 losses a second
 LOSS_EVERY = 1.0           # at most one loss cut this often
+LOSS_QUIET_SECONDS = 10.0  # the loss limit is forgotten after this long with no frame lost
 EARLY = 0.05               # ticks come every TICK_SECONDS give or take a little; a wait of n ticks allows for this
 
 
@@ -96,6 +98,8 @@ class FlowControl:
         self.recent_ms = None                      # smoothed delay, less send time
         self.spread_ms = 0.0                       # smoothed distance of each delay from recent_ms
         self.smooth_history = collections.deque()  # (at, recent_ms), for the floor
+        self.floor_kept = None                     # the floor, which rises slowly (FLOOR_RISE_MS)
+        self.floor_at = None
         self.raw_history = collections.deque()     # (at, delay as measured), for the shortest delay
         self.last_ack_at = None
         self.delivered = collections.deque()       # (at, bytes) of acknowledged frames, for the delivered rate
@@ -190,6 +194,16 @@ class FlowControl:
         self.smooth_history.append((now, self.recent_ms))
         while self.smooth_history and now - self.smooth_history[0][0] > FLOOR_SECONDS:
             self.smooth_history.popleft()
+        # The lowest delay of the last FLOOR_SECONDS can rise at once, but the floor follows it only slowly: a queue
+        # that stands longer than that would otherwise become the floor and vanish from view. A viewer that connected
+        # during a 3 s queue at a 1.5 Mbit/s cap took its floor from inside it; the floor then rose to 5 s with the
+        # queue, and a 3 s queue stood unseen for 50 s. A real change in the route's delay is still taken up, slowly.
+        lowest = min(d for _, d in self.smooth_history)
+        if self.floor_kept is None or lowest <= self.floor_kept:
+            self.floor_kept = lowest
+        else:
+            self.floor_kept = min(lowest, self.floor_kept + FLOOR_RISE_MS * (now - self.floor_at))
+        self.floor_at = now
         if self.draining and frame_id > self.cut_id and self.queue_ms() < self.queue_low_ms():
             # A frame sent after the cut came through with nothing waiting: the cut was enough.
             self.draining = False
@@ -231,7 +245,7 @@ class FlowControl:
     def floor_ms(self):
         """The smoothed delay at its lowest lately: what a frame takes when nothing waits. The lowest single sample
         would be the luckiest of hundreds, and with jitter a typical frame sits well above it."""
-        return min((d for _, d in self.smooth_history), default=None)
+        return self.floor_kept
 
     def queue_ms(self):
         floor = self.floor_ms()
@@ -377,7 +391,9 @@ class FlowControl:
             self.link_kbps, self.link_at = delivered, now
         if self.link_at is not None and now - self.link_at > LINK_FORGET_SECONDS:
             self.link_kbps = None
-        if self.loss_at is not None and now - self.loss_at > LINK_FORGET_SECONDS:
+        if self.loss_kbps is not None and now - max(self.loss_at, self.lost_at or 0.0) > LOSS_QUIET_SECONDS:
+            # Forgotten once frames stop being lost. On a lossy link that is rare at the limit, so the limit holds; a
+            # pair of losses as a cap lifted held the target at 740 for the rest of a run with a fixed 60 s.
             self.loss_kbps = None
         if self.draining and now - self.last_decrease > DRAIN_MOST_SECONDS:
             self.draining = False   # the cut did not drain the queue; if it is still there, cut again below
