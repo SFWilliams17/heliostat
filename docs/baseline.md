@@ -91,6 +91,88 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Clipboard: how long a copy takes each way (tailnet, proxmini, Hyprland), 2 Dec 2026
+
+The change measured here: a text clipboard shared between the viewer's Chrome and the remote desktop
+(`trial/clipboard.py`, `trial/clipboard.js`). There is no "before": the trial had no clipboard.
+
+Setup: a test sender from this branch in container 480 on port 8086 (`--encoder va`, H.264 at 8 Mbit/s, video and
+sound running as usual), Hyprland 0.55.2, a test Chrome 158 on this PC over the tailnet. Round trip of a small
+message on the stream's WebSocket: 17 to 19 ms (median). `tools/clipboard-test.mjs` drives it: on the host
+`wl-copy` and `wl-paste` stand in for an app that copies and pastes, and every transfer is checked by comparing a
+SHA-256 of the bytes on both sides. Three full runs, 20 copies each way per size (10 for 1 MB); the third is on the
+code as committed, after the fix described at the end.
+
+What works, in all three runs (every check passed, and none of the 300 timed copies was missed):
+
+- The PC's clipboard as it was when the page opened (set from outside Chrome) is what the host pastes.
+- Text with accents, Japanese, Hebrew, an emoji made of several code points, a tab and a line break arrives
+  unchanged, both ways.
+- A paste just under the limit (1,046,556 bytes; the limit is 1 MiB of UTF-8) arrives unchanged, both ways.
+- A copy over the limit is not sent, either way; the meter says so and the other side keeps what it had.
+- No echo: after a copy one way, nothing goes back the other way, and the host's clipboard still belongs to the
+  app that copied (it keeps the app's own types, nothing of ours).
+- A copy made in another Windows program while the page keeps focus is noticed (Chrome's `clipboardchange` event;
+  checked in the last two runs).
+- `--no-clipboard` on the sender and `?clipboard=0` on the page: the PC's clipboard does not reach the host.
+
+Copy on the PC, paste on the host. Times start when the page gets focus, which is when Chrome lets it look.
+Lowest and highest median of the three runs:
+
+| Measure | Short text (60 bytes) | 100 kB | 1 MB |
+|---|---|---|---|
+| Chrome reads the PC's clipboard | 29 to 30 ms | 26 to 27 ms | 36 to 61 ms |
+| Focus to the desktop holding the text | 38 to 40 ms | 38 to 40 ms | 71 to 99 ms |
+| Focus to the page hearing that it does | 49 to 54 ms | 53 to 56 ms | 79 to 110 ms |
+
+95th percentile for short text, focus to the desktop holding it: 42, 68 and 49 ms.
+
+Copy on the host, paste on the PC. Times start when Hyprland announces the copy. Lowest and highest median of the
+three runs:
+
+| Measure | Short text (60 bytes) | 100 kB | 1 MB |
+|---|---|---|---|
+| The sender reads the text from the app | 0.8 to 0.9 ms | 0.9 to 1.1 ms | 1.5 to 1.6 ms |
+| Announced to arriving at the page | 9 to 11 ms | 98 to 101 ms | 533 to 585 ms |
+| Chrome writes the PC's clipboard | 0.2 to 0.3 ms | 0.6 ms | 3.5 to 4.2 ms |
+| Announced to being on the PC's clipboard | 10 to 12 ms | 99 to 102 ms | 542 to 592 ms |
+
+95th percentile for short text, announced to on the PC's clipboard: 19, 55 and 21 ms. `wl-copy` itself takes 55 to
+60 ms from starting to Hyprland announcing its copy; that is the test program's start-up, not Heliostat, and is
+left out.
+
+How the times were taken: the host stamps its messages with its own clock, and the page works out the difference
+between the two clocks from the quickest of a few question-and-answer round trips. Figures that cross from one
+clock to the other ("focus to the desktop holding the text", "announced to ...") can be off by up to half that
+round trip, about 8 ms. The rest are taken on one clock.
+
+What the numbers say:
+
+- A short copy on the host is on the PC's clipboard about 10 ms after the desktop announces it. Nearly all of
+  that is the trip over the link.
+- A copy on the PC is on the desktop about 40 ms after the page gets focus. About 30 ms of it is Chrome reading
+  the clipboard, which the page cannot shorten. Switching windows and pressing Ctrl+V takes a person longer than
+  that, and the page also holds the paste key until the host confirms (below), so the order is kept either way.
+- The paste keys (Ctrl+V, Shift+Insert) make the page read the clipboard again and wait for the result before the
+  key goes to the host: about 30 ms added to a paste when nothing changed (the read), about 50 ms when something
+  did (read, send, the host's confirmation), never more than 500 ms. Other keys are not delayed.
+- Large text from the host is slow on this link: 100 kB takes 0.1 s and 1 MB 0.54 to 0.59 s (about 15 Mbit/s),
+  while 1 MB from the PC to the host takes about 45 ms after Chrome has read it. The cause was not looked into;
+  the suspect is TCP out of the container through Tailscale's userspace networking. Text shrinks several times
+  over when compressed, so compressing large copies before sending would cut this. Not done.
+
+A fault the test found, and its fix. In three shorter trial runs before these, a paste on the host did not match
+right after a copy from the PC (it was empty where the size was noted), each time on a sender that had just
+generated its Wayland bindings. The cause: pywayland frees a protocol object as
+soon as Python's memory clean-up collects it, and nothing held on to the object behind our selection, so at some
+random moment it stopped answering apps that pasted. With the clean-up forced after every copy, 20 copies from
+the PC pasted correctly 0 times out of 20 before the fix and 20 out of 20 after (`clipboard.py` now holds every
+object it uses).
+
+Not measured: a real app pasting through injected keys (the desktop is shared with other tests, so `wl-paste`
+stood in), and the case of a host copy arriving while the page has no focus, which is covered by the page's unit
+test (`trial/test_clipboard_page.mjs`) only.
+
 ## Hyprland crash when a viewer leaves: one screen cast for the sender's life (proxmini, Hyprland), 2 Dec 2026
 
 Hyprland 0.55.2 sometimes died when a viewer disconnected (Runs 16, 24 and 25), taking everything open on the desktop
