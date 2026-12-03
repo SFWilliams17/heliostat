@@ -15,6 +15,9 @@ SSHCFG=${SSHCFG:-C:/Hyper-V/heliostat-dev/ssh_config}
 SENDER_ARGS=${SENDER_ARGS:-}
 OUT=${OUT:-$(mktemp -d)}
 PORT=8083 LOCAL=8093
+fwd=""
+trap '[ -n "$fwd" ] && kill $fwd 2>/dev/null' EXIT
+mkdir -p "$OUT"
 echo "results in $OUT"
 
 host_sh() { ssh -F "$SSHCFG" "$1" "su - dev -c 'export XDG_RUNTIME_DIR=/run/user/1000; $2'"; }

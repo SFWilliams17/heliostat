@@ -91,6 +91,76 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Newest components on Arch (9806) against Debian 13 (480), 3 Dec 2026
+
+The question: does the Arch host, with the newest release of every component (`docs/components.md`), stream as
+well as 480 on Debian 13? It does. Capture to sent, frame rate and input delay are the same within the noise; the
+one difference is that the VA encode on Arch took 0.3 to 0.7 ms longer per frame in three of four pairs, which is small and not
+established.
+
+Setup, the same for both hosts: Hyprland 0.57.2 (480 had just switched to its own build of it, `/opt/hypr-057`,
+from 0.55.2; 9806 runs Arch's package), patched aquamarine, a 1920x1080 headless output at 120 Hz on the shared
+Radeon 780M, a test sender from the same copy of `trial/` (`--encoder va --codec hevc --bitrate 16000`, plain HTTP
+on 127.0.0.1:8083, cursor in the video), `trial/deploy/arch/compare.sh`: per host and round, `host_bench.py` 20 s,
+`motion_bench.py` 15 s, then the input-to-display test (25 moves) in a test Chrome on this PC through an SSH
+forward, so on the WebSocket and the LAN. Two rounds, alternating 480 and 9806 back to back.
+
+| | 480 | 9806 |
+|---|---|---|
+| Distribution | Debian 13 | Arch |
+| PipeWire | 1.4.2 | 1.6.12 |
+| GStreamer | 1.26.2 | 1.28.9 |
+| Mesa | 25.0.7 | 26.3.1 |
+| Python, aioquic | 3.13.5, 1.2.0 | 3.15.2, 1.9.2 |
+| Cursor plane (`AQ_HEADLESS_CURSOR_PLANE`) | 0 | 1 (0 in the last two rounds) |
+
+Running at the same time: container 9801 encoding a film for another session's test throughout (its sender 20 to
+40% of a core), so the GPU read 33 to 58% busy during every run; nothing else busy (load average 2 to 4 of 16
+threads).
+
+A film playing full screen in Firefox (the YouTube page 480 shows, put on 9806 too: `setup.sh film`), two rounds
+each:
+
+| | 480 | 9806 |
+|---|---|---|
+| Still pointer: capture to sent, average (ms) | 4.69, 4.48 | 5.44, 4.85 |
+| of which encoding (ms) | 4.61, 4.41 | 5.32, 4.74 |
+| Pointer moving: capture to sent (ms) | 4.99, 4.50 | 5.28, 5.11 |
+| Pointer moving: frames captured a second | 114.5, 117.9 | 116.7, 117.1 |
+| Pointer moving: Hyprland, sender CPU (% of a core) | 11, 22 / 10, 19 | 10, 21 / 10, 20 |
+| Input to frame handed to Chrome's compositor, median (ms) | 6.1, 15.9 | 12.5, 7.8 |
+| Input to display, median (ms) | 12.4, 21.4 | 18.6, 14.1 |
+
+The foot clock alone (Firefox stopped on both):
+
+| | 480 | 9806, plane on | 9806, plane off |
+|---|---|---|---|
+| Still pointer: frames captured a second | 56.9, 56.9 | 54.8, 55.0 | 54.5, 54.6 |
+| Still pointer: capture to sent (ms) | 4.52, 4.68 | 4.90, 4.67 | 4.76, 4.78 |
+| Pointer moving: frames captured a second | 119.7, 120.0 | 54.7, 54.9 | 119.4, 110.1 |
+| Pointer moving: capture to sent (ms) | 4.35, 4.51 | 4.87, 4.71 | 4.30, 4.83 |
+| Pointer moving: Hyprland, sender CPU (%) | 9, 21 / 8, 18 | 5, 14 / 5, 13 | 9, 20 / 10, 22 |
+| Input to frame handed to Chrome's compositor, median (ms) | 18.6, 17.1 | 18.4, 17.6 | 15.0, 12.5 |
+| Input to display, median (ms) | 65.0, 45.8 | 43.8, 30.1 | 22.4, 66.8 |
+
+What this shows:
+
+- The two stacks cost the same on the host. Every capture-to-sent average is 4.3 to 5.4 ms on both. Encoding on 9806
+  was the slower of the pair in three of four film and still-clock pairs, by 0.3 to 0.7 ms; with two rounds and a
+  GPU that 9801 was also using, that is not shown to be real. If it is, Mesa 26.3's VA encoder is where to look.
+- The pointer-moving frame rate depends on the cursor plane, not the stack: with the plane on, a moving pointer no
+  longer repaints the screen, so only the clock's own updates are captured (55 a second) and Hyprland and the sender
+  use about half the CPU. With it off, 9806 captures 110 to 119 a second like 480. This repeats the local cursor
+  section's finding on 0.57.2.
+- Input to display swings from 12 to 67 ms between runs of the same host, and the swing is all in Chrome's present
+  to display time on this PC (6 to 73 ms in the same runs, whichever host). Input to the frame being handed to the
+  compositor, which leaves that out, is 6 to 19 ms on both. The display figure is not usable for comparing hosts
+  until that is understood.
+- Everything in the trial works on the newer stack (picture, HEVC, input, sound, clipboard, local cursor, unit
+  tests) after one fix: aioquic 1.9 needs `on_persistent_congestion` in the steady congestion window. Datagrams
+  could not be measured on 9806: without Tailscale it has a self-signed certificate, which Chrome refuses for
+  WebTransport, so this whole comparison is on the WebSocket.
+
 ## Run 31: flow control on a link that is too small (tailnet, proxmini, Hyprland), 3 Dec 2026
 
 The whole loop (the page's acknowledgements, `flow_control.py` choosing a target, `frame_gate.py` holding the VA
