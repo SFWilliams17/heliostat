@@ -287,8 +287,8 @@ def crop_sheet(rows, path, scale=4):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--picture", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--picture")
+    ap.add_argument("--out")
     ap.add_argument("--size", default="1920x1080")
     ap.add_argument("--fps", type=int, default=60)
     ap.add_argument("--seconds", type=float, default=3)
@@ -305,7 +305,20 @@ def main():
     ap.add_argument("--save-streams", action="store_true",
                     help="write each H.264 or HEVC stream as <clip>-<variant>-<kbps>.bin/.json for "
                          "tools/chroma-decode.mjs run")
+    ap.add_argument("--compare", nargs=2, metavar=("SOURCE", "SHOWN"),
+                    help="only score SHOWN against SOURCE (PNGs, for example a host screenshot and the frame a "
+                         "viewer showed, from tools/chroma-test.mjs) and print the result")
+    ap.add_argument("--mask", default="", help="with --compare: x0,y0,x1,y1 left out of the scores (the cursor)")
     args = ap.parse_args()
+    if args.compare:
+        src, shown = (np.asarray(Image.open(p).convert("RGB")).copy() for p in args.compare)
+        if args.mask:
+            x0, y0, x1, y1 = map(int, args.mask.split(","))
+            shown[y0:y1, x0:x1] = src[y0:y1, x0:x1]
+        print(json.dumps({k: round(v, 4 if k.startswith("ssim") else 2) for k, v in score(src, shown).items()}))
+        return
+    if not args.picture or not args.out:
+        ap.error("--picture and --out are needed")
     Gst.init(None)
     w, h = map(int, args.size.split("x"))
     out = pathlib.Path(args.out)

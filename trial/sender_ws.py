@@ -16,10 +16,13 @@ Text messages carry JSON: host timings from the sender, key frame requests from 
 
 Codec: the page lists what it can decode in the WebSocket URL (`/ws?codecs=hevc,h264`). With `--codec hevc` a page
 that lists hevc gets HEVC; any other page gets H.264. The page reads which one from the stream itself.
+With `--chroma 444` a page that lists h264-444 (it does with `?chroma=444`) gets H.264 High 4:4:4 from x264, full
+colour resolution, from a kept cast of its own converted to 4:4:4 with GL on the GPU (docs/baseline.md, 4:4:4).
 """
 import argparse
 import asyncio
 import json
+import os
 import pathlib
 import re
 import statistics
@@ -94,12 +97,19 @@ ENCODED_CAPS = {"h264": "video/x-h264,profile={profile},stream-format=byte-strea
                 "hevc": "video/x-h265,profile=main,stream-format=byte-stream,alignment=au"}
 CONVERTERS = {"x264": "videoconvert n-threads=4", "va": "vapostproc"}
 CAPS = {"va": "video/x-raw(memory:VAMemory),format=NV12"}
+# Full colour resolution (--chroma 444): no GPU we have encodes 4:4:4, so x264 does, and every Chrome decodes it (in
+# software). vapostproc on the 780M blurs colour even when asked for Y444, so the cast is converted with GL; glupload
+# cannot take pipewiresrc's DMA-BUFs itself, so vapostproc imports them first, staying in RGB (which loses nothing).
+ENCODED_CAPS["h264-444"] = "video/x-h264,profile=high-4:4:4,stream-format=byte-stream,alignment=au"
+CHROMA_444_CONVERT = "vapostproc ! video/x-raw,format=BGRx ! glupload ! glcolorconvert ! gldownload"
+CHROMA_444_CAPS = "video/x-raw,format=Y444,colorimetry=bt709"
 
 
 class Session:
     """One viewer: an encoder behind the shared capture, and a WebSocket."""
 
-    def __init__(self, ws, loop, args, keeper, datagrams=None, viewer_codecs=(), local_cursor=False):
+    def __init__(self, ws, loop, args, keeper, datagrams=None, viewer_codecs=(), local_cursor=False,
+                 chroma444=False):
         self.ws = ws
         self.keeper = keeper
         self.branch = None
@@ -113,6 +123,9 @@ class Session:
         self.local_cursor = local_cursor and args.capture == "portal" and CursorWatcher is not None
         self.cursor = None
         self.codec = "hevc" if args.codec == "hevc" and "hevc" in viewer_codecs else "h264"
+        self.encoder = args.encoder
+        if chroma444:
+            self.codec, self.encoder = "h264-444", "x264"
         # Datagram path (datagram_transport.py): when the page opens a WebTransport session with the token this
         # session gives it, frames go out as datagrams with error correction instead of over the WebSocket.
         self.datagram_server = datagrams
@@ -149,11 +162,11 @@ class Session:
         # the encoder's bitrate (its level) only for a big, lasting move: every change starves the picture for
         # about 1.5 s (frame_gate.py).
         self.gate = (FrameGate(args.bitrate, args.min_bitrate)
-                     if self.flow and args.encoder == "va" and args.frame_gate else None)
+                     if self.flow and self.encoder == "va" and args.frame_gate else None)
         self.level_kbps = args.bitrate
         self.keepalive_ms = KEEPALIVE_MS
         self.gate_dropped_seen = {"report": 0, "trim": 0}
-        self.trim_wanted = args.encoder == "va" and args.bitrate_correction
+        self.trim_wanted = self.encoder == "va" and args.bitrate_correction
         self.trim = None
         self.trim_timer = None
         self.encoded_bytes = 0  # what the encoder handed out since the last report, sent or skipped
@@ -209,9 +222,9 @@ class Session:
     def attach_capture(self):
         """Put this viewer's encoder behind the shared capture. Called with capture_lock held."""
         args = self.args
-        encoder = ENCODERS[args.encoder].format(preset=args.preset, bitrate=self.encoder_kbps(args.bitrate),
+        encoder = ENCODERS[self.encoder].format(preset=args.preset, bitrate=self.encoder_kbps(args.bitrate),
                                                 extra=args.x264,
-                                                va=VA_ELEMENTS[self.codec])
+                                                va=VA_ELEMENTS.get(self.codec, ""))
         description = BRANCH.format(encoder=encoder, encoded_caps=ENCODED_CAPS[self.codec].format(profile=args.profile))
         print("encoder:", description, flush=True)
         self.pipe, self.branch, self.generation = self.keeper.attach(description)
@@ -694,7 +707,13 @@ async def websocket(request):
     local_cursor = (args.cursor == "local" and request.query.get("cursor") == "local"
                     and "capture_hidden" in request.app and CursorWatcher is not None)
     keeper = request.app["capture_hidden"] if local_cursor else request.app["capture"]
-    session = Session(ws, asyncio.get_running_loop(), args, keeper, datagrams, viewer_codecs, local_cursor)
+    # A 4:4:4 viewer needs the cast converted to 4:4:4, so those viewers share a kept cast of their own (the cursor
+    # in the picture: with the local cursor too it would take a fourth).
+    chroma444 = "capture_444" in request.app and "h264-444" in viewer_codecs and not local_cursor
+    if chroma444:
+        keeper = request.app["capture_444"]
+    session = Session(ws, asyncio.get_running_loop(), args, keeper, datagrams, viewer_codecs, local_cursor,
+                      chroma444)
     try:
         session.start()
         if datagrams is not None:
@@ -790,6 +809,9 @@ def main():
     parser.add_argument("--caps", default="", help="raw caps between converter and encoder; overrides --format")
     parser.add_argument("--codec", choices=["h264", "hevc"], default="h264",
                         help="hevc (needs --encoder va): HEVC for viewers whose Chrome decodes it, H.264 for the rest")
+    parser.add_argument("--chroma", choices=["420", "444"], default="420",
+                        help="444: full colour resolution (H.264 High 4:4:4 from x264) for viewers that ask with "
+                             "?chroma=444; others get the usual stream")
     parser.add_argument("--profile", default="constrained-baseline", help="H.264 profile to ask the encoder for")
     parser.add_argument("--x264", default="", help="extra encoder properties, for example 'threads=4'")
     args = parser.parse_args()
@@ -817,9 +839,14 @@ def main():
     if args.cursor == "local" and args.capture == "portal":
         # Viewers who draw the cursor themselves need a cast without it. Opened when the first of them comes.
         app["capture_hidden"] = CaptureKeeper(args, convert, caps, KEEPALIVE_MS, CURSOR_HIDDEN)
+    if args.chroma == "444":
+        # GL with no window, on the render device: a headless host has no display for it.
+        os.environ.setdefault("GST_GL_PLATFORM", "egl")
+        os.environ.setdefault("GST_GL_WINDOW", "surfaceless")
+        app["capture_444"] = CaptureKeeper(args, CHROMA_444_CONVERT, CHROMA_444_CAPS, KEEPALIVE_MS)
 
     async def close_capture(_app):
-        for name in ("capture", "capture_hidden"):
+        for name in ("capture", "capture_hidden", "capture_444"):
             if name in _app:
                 _app[name].close()
     app.on_cleanup.append(close_capture)
