@@ -1,0 +1,46 @@
+#!/bin/bash
+# Does ending the sender (and with it the screen cast) crash the desktop?
+#
+#   cast_exit_test.sh <count> <TERM|KILL> [watching]
+#
+# Run on the host as the desktop's user, from the trial directory. Each round starts a test sender on port 8085, lets
+# one viewer watch for a few seconds so the cast is open, then ends the sender: TERM is a normal stop (service
+# restart, certificate renewal), KILL is the sender dying. With "watching" the sender ends while a viewer is still
+# connected. Prints how many rounds changed the desktop's main process (a crash; the unit restarts it).
+# CONFIG (default ~/.config/heliostat-crash) holds the test sender's password hash and its test-password file.
+count=${1:?count} signal=${2:?TERM or KILL} watching=${3:-}
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+CONFIG=${CONFIG:-$HOME/.config/heliostat-crash}
+UNIT=heliostat-exit-test
+here=$(cd "$(dirname "$0")" && pwd)
+desktop() { systemctl --user show hyprland-headless -p MainPID -p NRestarts | tr '\n' ' '; }
+view() { python3 "$here/cast_cycles.py" --password-file "$CONFIG/test-password" --cycles 1 --hold-min "$1" --hold-max "$1" \
+           --gap-min 0 --gap-max 0 2>/dev/null | grep -o '"frames": [0-9]*'; }
+crashes=0 no_video=0
+for round in $(seq 1 "$count"); do
+  before=$(desktop)
+  systemctl --user reset-failed $UNIT 2>/dev/null
+  systemd-run --user --quiet --unit $UNIT --working-directory="$here" /usr/bin/python3 "$here/sender_ws.py" \
+    --port 8085 --bind 127.0.0.1 --insecure-http --encoder va --codec hevc --bitrate 16000 \
+    --wayland-display wayland-1 --config-dir "$CONFIG"
+  sleep 3
+  if [ -n "$watching" ]; then
+    # Still watching when the sender ends; the timeout stops the viewer's retries afterwards.
+    timeout 12 python3 "$here/cast_cycles.py" --password-file "$CONFIG/test-password" --cycles 1 \
+      --hold-min 30 --hold-max 30 >/dev/null 2>&1 &
+    sleep 4
+  else
+    [ "$(view 3)" = '"frames": 0' ] && no_video=$((no_video + 1))
+    sleep 1
+  fi
+  if [ "$signal" = KILL ]; then systemctl --user kill -s KILL $UNIT; else systemctl --user stop $UNIT; fi
+  sleep 3   # a crash comes with the desktop's next frame
+  wait
+  if [ "$(desktop)" != "$before" ]; then
+    crashes=$((crashes + 1))
+    echo "round $round: desktop crashed"
+    until [ "$(systemctl --user show hyprland-headless -p ActiveState --value)" = active ]; do sleep 5; done
+    sleep 5
+  fi
+done
+echo "{\"rounds\": $count, \"signal\": \"$signal\", \"watching\": \"${watching:-no}\", \"crashes\": $crashes, \"roundsWithNoVideo\": $no_video}"

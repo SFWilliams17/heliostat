@@ -6,6 +6,7 @@ them. Which screen is shared is decided by the portal's picker: on the Hyprland 
 always picks the first screen (see CLAUDE.md).
 """
 import itertools
+import os
 
 from gi.repository import Gio, GLib
 
@@ -97,6 +98,12 @@ class PortalCapture:
             except GLib.Error:
                 pass
             self.session = None
+        if self.fd is not None:  # pipewiresrc works on its own copy
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
 
 
 if __name__ == "__main__":
