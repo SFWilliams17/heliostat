@@ -151,7 +151,9 @@ let lastMessageAt = 0;
 let retry = 0;
 let reconnectTimer = null;
 function connect() {
-  const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?codecs=${viewerCodecs}${cursor ? '&cursor=local' : ''}`);
+  const sock = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?codecs=${viewerCodecs}${cursor ? '&cursor=local' : ''}` +
+    // ?refine=0: the host keeps sending the still screen's repeats and does not sharpen it (refine.py).
+    (params.get('refine') === '0' ? '&refine=0' : ''));
   sock.binaryType = 'arraybuffer';
   ws = sock;
   sock.onopen = () => {

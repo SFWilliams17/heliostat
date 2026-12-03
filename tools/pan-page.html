@@ -1,0 +1,28 @@
+<!doctype html><meta charset="utf-8"><title>pan</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#000}canvas{position:fixed;left:0;top:0;will-change:transform}</style>
+<canvas id="c" width="2600" height="1500"></canvas>
+<script>
+// A stand-in for a film: a photo-like picture (coloured fractal noise with fine grain) panning at the display's
+// rate. Writing pause or play into cmd.txt stops and starts it.
+const c = document.getElementById('c'), g = c.getContext('2d'), W = c.width, H = c.height;
+const img = g.createImageData(W, H), d = img.data;
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const grids = [8, 24, 70, 200, 600].map((n) => { const a = new Float32Array((n + 1) * (n + 1)); for (let i = 0; i < a.length; i++) a[i] = rnd(); return [n, a]; });
+const noise = (x, y) => { let v = 0, amp = 1, tot = 0;
+  for (const [n, a] of grids) { const fx = x / W * n, fy = y / H * n, ix = fx | 0, iy = fy | 0, tx = fx - ix, ty = fy - iy;
+    const p = (i, j) => a[Math.min(n, iy + j) * (n + 1) + Math.min(n, ix + i)];
+    v += amp * ((p(0, 0) * (1 - tx) + p(1, 0) * tx) * (1 - ty) + (p(0, 1) * (1 - tx) + p(1, 1) * tx) * ty); tot += amp; amp *= 0.55; }
+  return v / tot; };
+for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+  const v = noise(x, y), w = noise(W - x, y * 0.7), k = (y * W + x) * 4, grain = (rnd() - 0.5) * 18;
+  d[k] = Math.min(255, Math.max(0, 255 * (0.25 + 0.9 * v * v) + grain));
+  d[k + 1] = Math.min(255, Math.max(0, 255 * (0.15 + 0.8 * v * w) + grain));
+  d[k + 2] = Math.min(255, Math.max(0, 255 * (0.2 + 0.7 * w) + grain)); d[k + 3] = 255; }
+g.putImageData(img, 0, 0);
+let playing = true, t = 0, last = performance.now();
+const frame = (now) => { if (playing) t += (now - last) / 1000; last = now;
+  c.style.transform = `translate(${-(340 + 330 * Math.sin(t * 0.7)).toFixed(2)}px, ${-(210 + 200 * Math.sin(t * 0.45)).toFixed(2)}px)`;
+  requestAnimationFrame(frame); };
+requestAnimationFrame(frame);
+setInterval(async () => { try { playing = (await (await fetch('cmd.txt?' + Date.now(), { cache: 'no-store' })).text()).trim() !== 'pause'; } catch {} }, 50);
+</script>
