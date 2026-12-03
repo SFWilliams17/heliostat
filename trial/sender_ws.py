@@ -39,6 +39,7 @@ from portal_capture import CURSOR_HIDDEN  # noqa: E402
 import web_auth  # noqa: E402
 from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
 from frame_gate import KEEPALIVE_GATED_MS, KEEPALIVE_MS, FrameGate  # noqa: E402
+from key_frames import KeyFrames  # noqa: E402
 from rate_trim import WINDOW_SECONDS, RateTrim  # noqa: E402
 
 try:
@@ -117,7 +118,7 @@ class Session:
         # session gives it, frames go out as datagrams with error correction instead of over the WebSocket.
         self.datagram_server = datagrams
         self.dt = None
-        self.last_key_request = 0.0
+        self.keys = KeyFrames()   # which requests for a key frame reach the encoder (key_frames.py)
         self.lost_frames = 0
         self.loop = loop
         self.args = args
@@ -295,6 +296,13 @@ class Session:
         """Send a text message to the page from any thread."""
         asyncio.run_coroutine_threadsafe(self.ws.send_str(json.dumps(message)), self.loop)
 
+    def ask_key_frame(self, lost_id=None):
+        """A viewer or flow control wants a key frame; key_frames.py decides whether the encoder is asked."""
+        with self.lock:
+            ask = self.keys.want(time.monotonic(), lost_id)
+        if ask:
+            GLib.idle_add(self.request_key_frame)
+
     def request_key_frame(self):
         if self.sink:
             event = GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0)
@@ -303,7 +311,8 @@ class Session:
     def handle(self, message):
         kind = message.get("type")
         if kind == "keyframe":
-            self.request_key_frame()
+            lost = message.get("id")
+            self.ask_key_frame(int(lost) if isinstance(lost, (int, float)) else None)
             return
         if kind == "ack":
             if self.flow:
@@ -389,7 +398,7 @@ class Session:
             if self.flow:
                 skip, ask = self.flow.should_skip(key)
                 if skip:
-                    if ask:
+                    if ask and self.keys.want(time.monotonic()):
                         GLib.idle_add(self.request_key_frame)
                     self.dropped += 1
                     return Gst.FlowReturn.OK
@@ -409,6 +418,10 @@ class Session:
             frame_id = self.frame_id
             self.sent_bytes += buffer.get_size()
             self.key_frames += key
+            now = time.monotonic()
+            self.keys.on_sent(frame_id, key, now, self.flow.send_seconds(buffer.get_size()) if self.flow else 0.0)
+            if self.keys.due(now):
+                GLib.idle_add(self.request_key_frame)
 
         ok, info = buffer.map(Gst.MapFlags.READ)
         if not ok:
@@ -422,13 +435,13 @@ class Session:
             with self.lock:
                 self.pending -= 1  # no send completion to wait for on this path
                 if self.flow:
-                    self.flow.on_send(frame_id, len(frame))
+                    self.flow.on_send(frame_id, len(frame), key=key)
             self.loop.call_soon_threadsafe(dt.send_frame, frame_id, frame, key, buffer.pts / 1000.0)
             return Gst.FlowReturn.OK
         payload = HEADER.pack(1, FLAG_KEY if key else 0, 0, frame_id, buffer.pts / 1000.0) + frame
         if self.flow:
             with self.lock:
-                self.flow.on_send(frame_id, len(payload))
+                self.flow.on_send(frame_id, len(payload), key=key)
         future = asyncio.run_coroutine_threadsafe(self.ws.send_bytes(payload), self.loop)
         future.add_done_callback(self.on_sent)
         return Gst.FlowReturn.OK
@@ -461,12 +474,10 @@ class Session:
         with self.lock:
             self.lost_frames += 1
             if self.flow:
-                self.flow.on_ack(frame_id)
+                # Not an acknowledgement: the time it took to give the frame up says nothing about the link.
+                self.flow.on_done(frame_id)
                 self.flow.note_loss()
-        now = time.monotonic()
-        if now - self.last_key_request > 0.1:
-            self.last_key_request = now
-            GLib.idle_add(self.request_key_frame)
+        self.ask_key_frame(frame_id)
 
     def encoder_kbps(self, kbps):
         """The figure to give the encoder so it really sends kbps. Flow control and the stats work in what is sent;
@@ -513,10 +524,11 @@ class Session:
         level = None
         with self.lock:
             new = self.flow.tick() if self.flow else None
+            due = self.keys.due(time.monotonic())
             if new:
                 self.target_kbps = new
             if self.gate:
-                level = self.gate.update(self.target_kbps, time.monotonic())
+                level = self.gate.update(self.target_kbps, time.monotonic(), self.flow.skipping)
                 if level:
                     self.level_kbps = level
                     self.set_encoder_bitrate()
@@ -524,6 +536,8 @@ class Session:
             elif new:
                 self.level_kbps = new
                 self.set_encoder_bitrate()
+        if due:
+            GLib.idle_add(self.request_key_frame)
         if self.gate:
             # While frames are left out, the last frame of a burst may be one of them: repeat the screen sooner.
             pipe = self.pipe
@@ -662,6 +676,8 @@ class Session:
             except Exception as error:  # a reading of aioquic internals; never let it break the report
                 stats["datagrams"] = {"error": str(error)}
         stats["lostFrames"] = self.lost_frames
+        with self.lock:
+            stats["keyRequests"] = self.keys.stats()
         if self.audio:
             stats["audioPackets"] = self.audio.packets
         for stage, samples in stages.items():

@@ -102,5 +102,109 @@ class FlowControlTest(unittest.TestCase):
         self.assertGreater(flow.target_kbps, low * 3)
 
 
+def stream_into(flow, link_kbps, seconds, start=0.0, fps=60, delay=0.015, first_id=1, tick=True):
+    """Frames at the flow's target into a link of link_kbps with a queue; returns (end time, next id)."""
+    now, fid, free_at, acks, next_tick = start, first_id, start, [], start
+    while now < start + seconds:
+        size = int(flow.target_kbps * 125 / fps)
+        skip, _ = flow.should_skip(False, now)
+        if not skip:
+            flow.on_send(fid, size, now)
+            free_at = max(now, free_at) + size * 8 / (link_kbps * 1000)
+            acks.append((free_at + 2 * delay, fid))
+            fid += 1
+        for at, a in [x for x in acks if x[0] <= now]:
+            flow.on_ack(a, at)
+        acks = [x for x in acks if x[0] > now]
+        if tick and now >= next_tick:
+            flow.tick(now)
+            next_tick += TICK_SECONDS
+        now += 1 / fps
+    return now, fid
+
+
+class SmallLinkDecisionsTest(unittest.TestCase):
+    def test_a_cut_aims_at_what_the_link_delivers(self):
+        flow = FlowControl(16000)
+        t, fid = stream_into(flow, 50000, 3)
+        t, fid = stream_into(flow, 3000, 3, start=t, first_id=fid)
+        # Not 16000 x 0.7 x 0.7 ... to the floor: near 85 percent of the 3000 the link carries.
+        self.assertGreater(flow.target_kbps, 0.6 * 3000)
+        self.assertLess(flow.target_kbps, 3000)
+        self.assertLessEqual(flow.decreases, 3)
+
+    def test_no_second_cut_while_the_old_queue_drains(self):
+        flow = FlowControl(16000)
+        t, fid = stream_into(flow, 50000, 3)
+        flow.link_kbps, flow.link_at = 3000, t
+        # A queue is there, and the first cut has been made at the right rate.
+        flow._cut(2550, t)
+        cuts = flow.decreases
+        # For the next second the acknowledgements still show the old queue, while the link delivers 3000.
+        for i in range(40):
+            now = t + i * 0.025
+            flow.recent_ms = 300 - i * 5
+            flow.delivered.append((now, 3000 * 125 * 0.025))
+            flow.tick(now) if i % 10 == 0 else None
+        self.assertEqual(flow.decreases, cuts)
+
+    def test_a_key_frame_on_a_fast_link_is_not_a_queue(self):
+        flow = FlowControl(4000)
+        t, fid = stream_into(flow, 100000, 3)
+        # A key frame ten times a delta frame: modelled at the target it takes 100 ms to send; the link sends it in 1.
+        flow.on_send(fid, 83000, t)
+        flow.on_ack(fid, t + 0.031)
+        for i in range(1, 6):
+            flow.on_send(fid + i, 8300, t + i / 60)
+            flow.on_ack(fid + i, t + i / 60 + 0.031)
+        self.assertLess(flow.queue_ms(), 10)
+        self.assertIsNone(flow.tick(t + 0.2))
+
+    def test_skip_is_predicted_from_the_link_rate(self):
+        flow = FlowControl(16000)
+        flow.link_kbps, flow.link_at = 1000, 0.0
+        for i in range(10):                       # 10 frames of 10 KB: 800 ms at 1000 kbit/s
+            flow.on_send(i + 1, 10000, i * 0.01)
+        skip, _ = flow.should_skip(False, 0.1)    # the oldest is only 100 ms old
+        self.assertTrue(skip)
+
+    def test_a_key_frame_in_flight_does_not_start_a_skip(self):
+        flow = FlowControl(2000)
+        flow.link_kbps, flow.link_at = 2000, 0.0
+        flow.on_send(1, 75000, 0.0, key=True)     # 300 ms on this link; skipping would only queue another
+        flow.on_send(2, 4000, 0.02)
+        skip, _ = flow.should_skip(False, 0.05)
+        self.assertFalse(skip)
+
+    def test_the_skip_limit_allows_for_the_key_frame_that_ends_it(self):
+        flow = FlowControl(1000)
+        flow.link_kbps, flow.link_at = 1000, 0.0
+        flow.on_send(1, 25000, 0.0, key=True)     # a key frame is 200 ms of this target
+        flow.on_ack(1, 0.25)
+        self.assertGreaterEqual(flow.skip_limit_ms(), 2 * 200)
+
+    def test_frames_lost_whole_do_not_stall_a_skip(self):
+        flow = FlowControl(8000)
+        flow.on_send(1, 5000, 0.0)
+        flow.on_send(2, 5000, 0.016)              # both lost whole: never acknowledged, never reported
+        skip, _ = flow.should_skip(False, 0.5)
+        self.assertTrue(skip)
+        skip, ask = flow.should_skip(False, 1.2)  # nothing came back for over a second: given up
+        self.assertTrue(skip)
+        self.assertTrue(ask)
+        skip, _ = flow.should_skip(True, 1.25)
+        self.assertFalse(skip)
+        self.assertEqual(flow.given_up, 2)
+
+    def test_raise_is_slow_below_the_last_link_rate_and_fast_past_it(self):
+        flow = FlowControl(16000, start_kbps=2000)
+        flow.link_kbps, flow.link_at = 3000, 0.0
+        t, _ = stream_into(flow, 100000, 3)
+        slow = flow.target_kbps
+        self.assertLess(slow, 3000 * 1.1)
+        t, _ = stream_into(flow, 100000, 7, start=t, first_id=10000)   # 3000 to 16000 in about 4 s
+        self.assertEqual(flow.target_kbps, 16000)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

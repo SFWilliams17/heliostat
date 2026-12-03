@@ -1,18 +1,38 @@
 """Keep the stream's delay short when the connection gets slow or uneven.
 
-The stream runs over TCP, which never drops data: on a link that cannot keep up, frames queue up, and each new frame
-waits behind the old ones. The delay keeps growing until the link recovers. The page acknowledges every frame it
-receives, and this module uses those acknowledgements to see the queue and act on it:
+On a link that cannot keep up, frames queue up somewhere on the way, and each new frame waits behind the old ones.
+The page acknowledges every frame it receives, and this module uses those acknowledgements to see the queue, to
+measure what the link really delivers, and to act:
 
-- Queue delay: how much longer acknowledgements take now than the fastest seen in the last few seconds. That
-  extra time is frames waiting somewhere on the way.
-- Backlog: the age of the oldest frame not yet acknowledged.
+- Queue delay: how much longer acknowledgements take now than they do with nothing waiting, less the time a frame
+  needs just to be sent. A key frame can be ten times a delta frame; it, and the frames right behind it, arrive later
+  because of its length, not because of a queue (see _send_ms).
+- Delivered rate: video bytes acknowledged per second. While a queue stands, frames arrive at the pace of the
+  link, so this is what the link carries (for video, after sound, error correction and headers).
+- Backlog: the age of the oldest frame not yet acknowledged, less its own send time.
 
-Two actions:
-- Rate: lower the bitrate quickly when the queue grows, raise it slowly when the queue is empty. With a VA encoder
-  the sender meets the target by leaving frames out (frame_gate.py) rather than by changing the encoder's bitrate.
+Decisions:
+- A cut aims at the link: the target becomes a share (CUT_SHARE) of what was delivered while the queue stood.
+  After a cut the queue built at the old rate still has to drain, and every
+  acknowledgement for a while still shows it. So the next cut is not made because of that queue: it waits until a
+  frame sent after the cut is acknowledged with the queue gone (then the cut worked), and in the meantime cuts again
+  only if the target is still above what the link is now shown to deliver (the first cut may have aimed at a rate
+  measured partly before the queue began). The old rule cut
+  by 0.7 every half second while the old queue drained, and one real queue took the target from 16000 to the floor.
+- The ramp back up is slow near the last link rate measured, and fast once the target is past it with no queue
+  (the link got faster, or the cap lifted).
 - Skipping: when the backlog passes a limit, stop sending changes (delta frames) and send a fresh key frame once
-  the backlog has cleared, so the viewer jumps to the present instead of replaying the past.
+  the backlog has cleared, so the viewer jumps to the present instead of replaying the past. A skip is only worth
+  it for a backlog well beyond what that key frame takes to send: on a slow link a skip for less ended in a key
+  frame that queued the next skip, round and round. Once the link's rate is
+  known the backlog is predicted, not waited for: the bytes still out / that rate, without key frames. Waiting for
+  the oldest frame to grow old let a stream at 16 Mbit/s put seconds of video into a 1.5 Mbit/s link before the
+  skip began. Key frames are left out because skipping does not make one already sent arrive sooner, and every skip
+  ends in another.
+- Frames lost whole are never acknowledged; when nothing at all comes back for long enough they are counted as
+  given up (see _give_up_stalled), so a skip cannot wait forever.
+
+The figures (shares, waits, steps) and why: docs/baseline.md, "Flow control that holds a small link".
 """
 import collections
 import time
@@ -21,7 +41,38 @@ import time
 def _clock(now):
     return time.monotonic() if now is None else now
 
+
 TICK_SECONDS = 0.25
+FLOOR_SECONDS = 10.0       # the delay with nothing waiting is the lowest smoothed delay over this long
+QUEUE_CUT_MS = 40          # a queue longer than this lowers the bitrate
+QUEUE_LOW_MS = 10          # and one shorter than this counts as drained
+JITTER_TIMES = 2.0         # both move up by this many times the delay's usual spread (see jitter_ms)
+SMOOTH = 0.3               # weight of each new delay sample
+PAUSE_SECONDS = 0.1        # no acknowledgement for this long: the stream paused (a still screen)
+RATE_SECONDS = 0.5         # the delivered rate is measured over the acknowledgements of this long
+RATE_MOST_SECONDS = 1.5    # or longer, up to this, to have RATE_ACKS of them (a slow link carries few, large frames)
+RATE_ACKS = 4
+RATE_MIN_SECONDS = 0.2     # and needs at least this long of them
+SENT_SECONDS = 1.0         # what the stream really sends, measured over this long
+SEND_HEADROOM = 1.25       # the modelled send queue drains this much faster than the stream's target
+CUT_SHARE = 0.85           # a cut aims at this share of what the link delivers
+CUT_LEAST = 0.9            # a cut takes at least this much off (target x this at most)
+CUT_BLIND = 0.7            # a cut with no delivered rate to aim at
+RECUT_SECONDS = 0.5        # while draining, the delivered rate is looked at again this often
+RECUT_ABOVE = 1.1          # and the target cut again if it is this far above the aim
+DRAIN_MOST_SECONDS = 4.0   # a drain that has not finished by then: the queue is not draining, aim again
+RAISE_WAIT = 1.0           # after the queue has drained, wait this long before raising
+RAISE_EVERY = 0.5
+NEAR_STEP = 0.04           # below the last link rate measured (NEAR_ABOVE times it): this much a step
+NEAR_ABOVE = 1.0
+FAST_STEP = 0.25           # past it, or with no link rate known: this much a step
+USED_SHARE = 0.3           # the bitrate only goes up while the stream sends at least this share of it
+LINK_FORGET_SECONDS = 60.0  # a link rate this old is forgotten
+SKIP_MS = 250              # a backlog longer than this starts a skip
+SKIP_KEY_TIMES = 2.0       # and longer than this many times what the key frame that ends it would take to send
+STALL_SECONDS = 1.0        # frames out, nothing acknowledged or reported done for this long: given up
+LOSS_CUT = 0.7             # two or more frames lost in a tick: smaller frames lose fewer packets each
+EARLY = 0.05               # ticks come every TICK_SECONDS give or take a little; a wait of n ticks allows for this
 
 
 class FlowControl:
@@ -29,58 +80,128 @@ class FlowControl:
         self.max_kbps = max_kbps
         self.min_kbps = min(min_kbps, max_kbps)
         self.target_kbps = start_kbps or max_kbps
-        self.unacked = collections.OrderedDict()       # frame id -> (sent at, bytes)
-        self.ack_delays = collections.deque()          # (at, delay ms), last 10 s, for the floor
-        self.recent_ms = None                          # smoothed acknowledgement delay
-        self.last_decrease = 0.0
-        self.last_increase = 0.0
+        self.unacked = collections.OrderedDict()   # frame id -> (sent at, bytes, ms needed just to send it, key)
+        self.unacked_bytes = 0                     # bytes of the frames in unacked, key frames left out
+        self.last_id = 0                           # the last frame sent
+        self.recent_ms = None                      # smoothed delay, less send time
+        self.spread_ms = 0.0                       # smoothed distance of each delay from recent_ms
+        self.smooth_history = collections.deque()  # (at, recent_ms), for the floor
+        self.raw_history = collections.deque()     # (at, delay as measured), for the shortest delay
+        self.last_ack_at = None
+        self.delivered = collections.deque()       # (at, bytes) of acknowledged frames, for the delivered rate
+        self.sent = collections.deque()            # (at, bytes) of frames sent, for the sent rate
+        self.sent_bytes = 0
+        self.ahead_bytes = 0.0                     # bytes still going out ahead of the next frame, as modelled
+        self.ahead_at = None
+        self.key_bytes = None                      # the last key frame's size
+        self.key_target_s = 0.0                    # and its size in seconds of the target it was sent at
+        self.link_kbps = None                      # what the link delivered when it last had a queue
+        self.link_at = None
+        self.draining = False                      # a cut was made and its effect has not shown yet
+        self.cut_id = 0                            # the last frame sent before that cut
+        self.drained_at = None
+        self.last_decrease = -1e9
+        self.last_increase = -1e9
+        self.moved_at = None                       # when a frame was last sent, acknowledged or reported done
         self.skipping = False
         self.asked_since_clear = False
-        self.losses = 0                                # frames the viewer could not rebuild, since the last tick
+        self.losses = 0
         self.bytes_acked = 0
         self.decreases = 0
+        self.given_up = 0
 
     # Events
 
-    def on_send(self, frame_id, size, now=None):
-        self.unacked[frame_id] = (_clock(now), size)
+    def on_send(self, frame_id, size, now=None, key=False):
+        now = _clock(now)
+        self.last_id = frame_id
+        self.moved_at = now
+        if key:
+            self.key_bytes = size
+            self.key_target_s = size * 8 / (self.target_kbps * 1000)
+        self.sent.append((now, size))
+        self.sent_bytes += size
+        self.unacked[frame_id] = (now, size, self._send_ms(size, now), key)
+        self.unacked_bytes += 0 if key else size
         while len(self.unacked) > 2000:  # a viewer that stopped acknowledging; do not grow without end
-            self.unacked.popitem(last=False)
+            _sent, old, _send, old_key = self.unacked.popitem(last=False)[1]
+            self.unacked_bytes -= 0 if old_key else old
+
+    def _send_ms(self, size, now):
+        """How long this frame needs just to be sent, counting what is still going out ahead of it, modelled as a
+        queue that drains SEND_HEADROOM times faster than the target. It empties between bursts and only ever holds
+        a burst (a key frame, a frame that overshot). Drained at the stream's own rate it would grow in step with a
+        real queue whenever the stream sends more than the link carries, and hide it."""
+        rate = SEND_HEADROOM * self.target_kbps * 125   # bytes/s
+        if self.ahead_at is not None:
+            self.ahead_bytes = max(0.0, self.ahead_bytes - (now - self.ahead_at) * rate)
+        self.ahead_at = now
+        self.ahead_bytes += size
+        return self.ahead_bytes / rate * 1000
 
     def on_ack(self, frame_id, now=None):
         now = _clock(now)
         entry = self.unacked.get(frame_id)
         if entry is None:
             return
-        # Everything up to this id has arrived too (TCP keeps order).
-        while self.unacked:
-            fid, (sent, size) = next(iter(self.unacked.items()))
-            if fid > frame_id:
-                break
-            self.unacked.popitem(last=False)
-            self.bytes_acked += size
-        delay = (now - entry[0]) * 1000
-        self.ack_delays.append((now, delay))
-        while self.ack_delays and now - self.ack_delays[0][0] > 10:
-            self.ack_delays.popleft()
-        self.recent_ms = delay if self.recent_ms is None else 0.7 * self.recent_ms + 0.3 * delay
+        acked = self._pop_through(frame_id, now)
+        self.delivered.append((now, acked))
+        sent, _size, send_ms, _key = entry
+        delay = (now - sent) * 1000
+        self.raw_history.append((now, delay))
+        while self.raw_history and now - self.raw_history[0][0] > FLOOR_SECONDS:
+            self.raw_history.popleft()
+        # The send time is modelled at the stream's target; on a link faster than that a key frame really goes out
+        # sooner, and taking the whole model off would leave less than the round trip. As a floor that made every
+        # later frame look queued (a false cut each time a key frame went out on a clear link). So a sample is never
+        # below the shortest delay measured.
+        sample = max(delay - send_ms, min(d for _, d in self.raw_history))
+        paused = self.last_ack_at is None or now - self.last_ack_at >= PAUSE_SECONDS
+        self.last_ack_at = now
+        # After a pause the average is of frames from before it and says nothing about the link now.
+        if paused or self.recent_ms is None:
+            self.recent_ms = sample
+        else:
+            self.spread_ms = (1 - SMOOTH) * self.spread_ms + SMOOTH * abs(sample - self.recent_ms)
+            self.recent_ms = (1 - SMOOTH) * self.recent_ms + SMOOTH * sample
+        self.smooth_history.append((now, self.recent_ms))
+        while self.smooth_history and now - self.smooth_history[0][0] > FLOOR_SECONDS:
+            self.smooth_history.popleft()
+        if self.draining and frame_id > self.cut_id and self.queue_ms() < self.queue_low_ms():
+            # A frame sent after the cut came through with nothing waiting: the cut was enough.
+            self.draining = False
+            self.drained_at = now
 
-    def on_done(self, frame_id):
+    def on_done(self, frame_id, now=None):
         """The viewer has finished with every frame up to this id (shown or given up). On the datagram path a frame's
         acknowledgement can be lost, and the page repeats this every 100 ms, so the backlog cannot stay stuck on a
-        frame whose acknowledgement never came (that stalled the stream once: skipping until the backlog clears,
-        with nothing sent that could clear it). Takes no delay sample: the repeat's timing says nothing about the link."""
+        frame whose acknowledgement never came. Takes no delay sample and adds nothing to the delivered rate: the
+        repeat's timing says nothing about the link, and a frame given up may not have arrived at all."""
+        self._pop_through(frame_id, _clock(now))
+
+    def _pop_through(self, frame_id, now):
+        count = 0
         while self.unacked:
-            fid, (_sent, size) = next(iter(self.unacked.items()))
+            fid, (_sent, size, _send, key) = next(iter(self.unacked.items()))
             if fid > frame_id:
                 break
             self.unacked.popitem(last=False)
+            self.unacked_bytes -= 0 if key else size
             self.bytes_acked += size
+            count += size
+            self.moved_at = now
+        return count
+
+    def note_loss(self):
+        """A frame was lost for good on the datagram path (more loss than its error correction could repair)."""
+        self.losses += 1
 
     # Signals
 
     def floor_ms(self):
-        return min((d for _, d in self.ack_delays), default=None)
+        """The smoothed delay at its lowest lately: what a frame takes when nothing waits. The lowest single sample
+        would be the luckiest of hundreds, and with jitter a typical frame sits well above it."""
+        return min((d for _, d in self.smooth_history), default=None)
 
     def queue_ms(self):
         floor = self.floor_ms()
@@ -88,20 +209,67 @@ class FlowControl:
             return 0.0
         return max(0.0, self.recent_ms - floor)
 
+    def queue_cut_ms(self):
+        """With jitter the smoothed delay wanders around its own lowest point; a queue is a move beyond that."""
+        return QUEUE_CUT_MS + JITTER_TIMES * self.spread_ms
+
+    def queue_low_ms(self):
+        return QUEUE_LOW_MS + JITTER_TIMES * self.spread_ms
+
     def backlog_ms(self, now=None):
+        """How long the newest frame will wait, if the link's rate is known (the bytes still out, without key
+        frames, at the higher of that rate and what is being delivered now, so a link that got faster is not read
+        at its old rate); otherwise the age of the oldest frame not yet acknowledged, less its own send time."""
         if not self.unacked:
             return 0.0
-        oldest = next(iter(self.unacked.values()))[0]
-        return (_clock(now) - oldest) * 1000
+        sent, _size, send_ms, _key = next(iter(self.unacked.values()))
+        age = max(0.0, (_clock(now) - sent) * 1000 - send_ms)
+        if self.link_kbps is None:
+            return age
+        rate = max(self.link_kbps, self.delivered_kbps(now) or 0.0)
+        return self.unacked_bytes * 8 / rate
+
+    def delivered_kbps(self, now=None):
+        """Video kbit/s acknowledged over the last RATE_SECONDS, or None with too little to go on."""
+        now = _clock(now)
+        while self.delivered and now - self.delivered[0][0] > RATE_MOST_SECONDS:
+            self.delivered.popleft()
+        recent = [(at, b) for at, b in self.delivered if now - at <= RATE_SECONDS]
+        if len(recent) < RATE_ACKS:
+            recent = list(self.delivered)[-RATE_ACKS:]
+        if len(recent) < RATE_ACKS:
+            return None
+        span = recent[-1][0] - recent[0][0]
+        if span < RATE_MIN_SECONDS:
+            return None
+        # The first acknowledgement opens the span; its bytes arrived before it.
+        return sum(b for _, b in recent[1:]) * 8 / 1000 / span
+
+    def sent_kbps(self, now=None):
+        now = _clock(now)
+        while self.sent and now - self.sent[0][0] > SENT_SECONDS:
+            self.sent_bytes -= self.sent.popleft()[1]
+        return self.sent_bytes * 8 / 1000 / SENT_SECONDS
+
+    def send_seconds(self, size):
+        """What a frame of this size takes to send on this link, as far as it is known."""
+        return size * 8 / ((self.link_kbps or self.target_kbps) * 1000)
+
+    def next_key_ms(self):
+        """What a key frame sent now would take to send on this link: the last one's size, in seconds of the target
+        it was sent at, scaled to the target now (the frame gate keeps the encoder's level near twice the target)."""
+        return self.send_seconds(self.key_target_s * self.target_kbps * 125) * 1000
 
     def skip_limit_ms(self):
         floor = self.floor_ms() or 0.0
-        return max(150.0, 3 * floor)
+        return max(SKIP_MS, 3 * floor, SKIP_KEY_TIMES * self.next_key_ms())
 
     # Decisions
 
     def should_skip(self, key, now=None):
         """Whether to leave out this frame. Returns (skip, ask_for_key_frame)."""
+        now = _clock(now)
+        self._give_up_stalled(now)
         backlog = self.backlog_ms(now)
         if backlog > self.skip_limit_ms():
             self.skipping = True
@@ -117,37 +285,99 @@ class FlowControl:
             self.skipping = False
         return False, False
 
-    def note_loss(self):
-        """A frame was lost for good on the datagram path (more loss than its error correction could repair)."""
-        self.losses += 1
+    def _give_up_stalled(self, now):
+        """On the datagram path a frame lost whole is never acknowledged or reported lost, and the page only gives it
+        up once a later frame arrives. When the lost frames are the last ones sent (a still screen) and they start a
+        skip, nothing later is ever sent and the picture freezes for good. So when frames are out and nothing has been
+        sent, acknowledged or reported done for long enough, they count as given up. Long enough allows for what is
+        still out to arrive at the link's rate: a large key frame on a slow link is silent for its whole send time
+        without being lost."""
+        if not self.unacked or self.moved_at is None:
+            return
+        out = sum(size for _sent, size, _send, _key in self.unacked.values())
+        wait = max(STALL_SECONDS, 3 * (self.floor_ms() or 0.0) / 1000, 1.5 * self.send_seconds(out))
+        if now - self.moved_at > wait:
+            self.given_up += len(self.unacked)
+            self._pop_through(next(reversed(self.unacked)), now)
 
     def tick(self, now=None):
         """Called every TICK_SECONDS. Returns a new bitrate in kbit/s, or None to keep the current one."""
         now = _clock(now)
+        old = self.target_kbps
         queue = self.queue_ms()
         backlog = self.backlog_ms(now)
-        old = self.target_kbps
-        # Two or more unrepairable frames in a quarter second: smaller frames lose fewer packets each.
+        delivered = self.delivered_kbps(now)
         lossy = self.losses >= 2
         self.losses = 0
-        if (queue > 40 or backlog > self.skip_limit_ms() or lossy) and now - self.last_decrease > 0.5:
-            self.target_kbps = max(self.min_kbps, int(self.target_kbps * 0.7))
-            self.last_decrease = now
-            self.decreases += 1
-        elif queue < 10 and now - self.last_decrease > 2 and now - self.last_increase > 0.5:
-            self.target_kbps = min(self.max_kbps, int(self.target_kbps * 1.08 + 50))
-            self.last_increase = now
+        queued = queue > self.queue_cut_ms() or backlog > self.skip_limit_ms()
+        if queued and delivered is not None:
+            # With a queue standing, frames arrive at the link's pace: that is what it carries.
+            self.link_kbps, self.link_at = delivered, now
+        if self.link_at is not None and now - self.link_at > LINK_FORGET_SECONDS:
+            self.link_kbps = None
+        if self.draining and now - self.last_decrease > DRAIN_MOST_SECONDS:
+            self.draining = False   # the cut did not drain the queue; if it is still there, cut again below
+        if queued and not self.draining:
+            self._cut(self._aim(queued), now)
+        elif queued and now - self.last_decrease >= RECUT_SECONDS - EARLY and delivered is not None:
+            # Still draining the queue the old rate built, which is expected and no reason to cut. But the first
+            # cut aimed at a rate measured partly before the queue began; if the target is still above what the
+            # link now shows it delivers, aim again.
+            aim = self._aim(queued)
+            if self.target_kbps > RECUT_ABOVE * aim:
+                self._cut(aim, now)
+        elif lossy and now - self.last_decrease > 0.5:
+            self._cut(self.target_kbps * LOSS_CUT, now, drain=False)
+        elif not queued and not self.draining and queue < self.queue_low_ms():
+            self._raise(now)
         return self.target_kbps if self.target_kbps != old else None
+
+    def _aim(self, queued):
+        """CUT_SHARE of what the link delivers, if that was measured during this queue; otherwise a blind cut."""
+        if queued and self.link_kbps is not None and self.link_at is not None:
+            return self.link_kbps * CUT_SHARE
+        return self.target_kbps * CUT_BLIND
+
+    def _cut(self, kbps, now, drain=True):
+        new = max(self.min_kbps, int(min(self.target_kbps * CUT_LEAST, kbps)))
+        if new >= self.target_kbps:
+            return
+        self.target_kbps = new
+        self.last_decrease = now
+        self.decreases += 1
+        if drain:
+            self.draining = True
+            self.cut_id = self.last_id
+
+    def _raise(self, now):
+        since = max(self.last_decrease, self.drained_at or -1e9)
+        if (now - since < RAISE_WAIT or now - self.last_increase < RAISE_EVERY - EARLY
+                or self.target_kbps >= self.max_kbps):
+            return
+        # Only while the stream is really using the bitrate: an empty queue under a still screen says nothing about
+        # what the link carries.
+        if self.sent_kbps(now) < USED_SHARE * self.target_kbps:
+            return
+        near = self.link_kbps is not None and self.target_kbps < NEAR_ABOVE * self.link_kbps
+        step = NEAR_STEP if near else FAST_STEP
+        self.target_kbps = min(self.max_kbps, int(self.target_kbps * (1 + step) + 20))
+        self.last_increase = now
 
     def stats(self, now=None):
         floor = self.floor_ms()
+        delivered = self.delivered_kbps(now)
         return {
             "targetKbps": self.target_kbps,
             "ackFloorMs": round(floor, 1) if floor is not None else None,
             "ackMs": round(self.recent_ms, 1) if self.recent_ms is not None else None,
             "queueMs": round(self.queue_ms(), 1),
+            "spreadMs": round(self.spread_ms, 1),
             "backlogMs": round(self.backlog_ms(now), 1),
+            "deliveredKbps": round(delivered) if delivered is not None else None,
+            "linkKbps": round(self.link_kbps) if self.link_kbps is not None else None,
+            "draining": self.draining,
             "unacked": len(self.unacked),
             "skipping": self.skipping,
             "decreases": self.decreases,
+            "givenUp": self.given_up,
         }

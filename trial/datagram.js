@@ -4,7 +4,10 @@
 // - Each datagram is filed under its frame. A frame is complete when all its data packets are in, or when each
 //   group is missing at most one packet and that group's parity packet arrived (the missing one is rebuilt).
 // - Frames are handed on in order. A frame still incomplete when a later one is complete and 60 ms have passed, or
-//   200 ms after its first packet, is given up: the host is told, and the page waits for the next key frame.
+//   when no packet of it has come for 200 ms, is given up: the host is told, and the page waits for the next key
+//   frame. A frame whose packets are still coming is not given up (up to GIVE_UP_MOST_MS): on a slow link a key frame
+//   takes its size / the link's rate to arrive, and giving it up after a fixed 200 ms meant that a key frame larger
+//   than 200 ms of the link never got through, and each one given up asked for another.
 // - Every frame handed on is acknowledged with a datagram, which feeds the host's flow control.
 // Input goes the other way as datagrams too (sendInput): see input_datagrams.py for the format. Each one carries the
 // pointer's latest state and every key, button and wheel event not yet acknowledged, and is sent again every
@@ -20,7 +23,8 @@ const RESEND_MS = 20;
 const INPUT_BYTES = 1000;   // keep each input datagram under Chrome's datagram size limit
 // Jitter delivers frames out of order; wait this long after a later frame completes before giving one up.
 const REORDER_MS = 60;
-const GIVE_UP_MS = 200;
+const GIVE_UP_MS = 200;        // no packet of the frame for this long
+const GIVE_UP_MOST_MS = 3000;  // however slowly its packets come
 
 export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
   const transport = new WebTransport(url);
@@ -122,7 +126,7 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
       let laterSince = Infinity;
       for (const [id, c] of complete) if (id > next) laterSince = Math.min(laterSince, c.at);
       const partial = frames.get(next);
-      const stuck = partial ? now - partial.firstAt > GIVE_UP_MS : false;
+      const stuck = partial ? now - partial.lastAt > GIVE_UP_MS || now - partial.firstAt > GIVE_UP_MOST_MS : false;
       if ((laterSince !== Infinity && now - laterSince > REORDER_MS) || stuck) {
         frames.delete(next);
         stats.lost++;
@@ -178,6 +182,7 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
             firstAt: performance.now() };
           frames.set(id, f);
         }
+        f.lastAt = performance.now();
         const index = v.getUint16(6, true);
         const payload = value.subarray(HEADER);
         if (kind === KIND_DATA) { if (!f.data[index]) { f.data[index] = payload; f.have++; } }
