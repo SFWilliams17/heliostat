@@ -43,6 +43,7 @@ from frame_gate import KEEPALIVE_GATED_MS, KEEPALIVE_MS, FrameGate  # noqa: E402
 from key_frames import KeyFrames  # noqa: E402
 from rate_trim import WINDOW_SECONDS, RateTrim  # noqa: E402
 from refine import Refiner, fps_from_caps  # noqa: E402
+from filler import strip_filler  # noqa: E402
 
 try:
     from datagram_transport import DatagramServer  # needs aioquic
@@ -176,6 +177,7 @@ class Session:
         self.offered_kinds = collections.deque()  # what refine.py made of each frame now in the encoder
         self.frame_fps = None          # the frame rate a frame's budget is worked out from (the encoder's caps)
         self.refine_bytes = 0
+        self.filler_bytes = 0          # encoder padding taken out before sending (filler.py)
 
     def start(self):
         args = self.args
@@ -396,17 +398,30 @@ class Session:
         buffer = sample.get_buffer()
         key = not buffer.has_flags(Gst.BufferFlags.DELTA_UNIT)
         self.record_stage(sink.get_static_pad("sink"), buffer, "sent")
+        ok, info = buffer.map(Gst.MapFlags.READ)
+        if not ok:
+            return Gst.FlowReturn.OK
+        try:
+            frame = bytes(info.data)
+        finally:
+            buffer.unmap(info)
+        encoded = len(frame)
+        if self.args.strip_filler:  # the encoder's padding: no picture in it (filler.py)
+            frame = strip_filler(frame, self.codec)
+        size = len(frame)
         with self.lock:
-            self.encoded_bytes += buffer.get_size()
+            self.encoded_bytes += encoded
+            self.filler_bytes += encoded - size
             if self.trim_wanted and self.trim is None:
                 self.make_trim()
             # A refinement frame is a correction to a still picture, not what a live frame costs: the trim and the
-            # gate learn nothing from it.
-            refine_kind = self.encoded_kind(buffer.get_size())
+            # gate learn nothing from it. The trim compares what the encoder spent with its budget, filler
+            # included; the gate and refine.py go by what is sent.
+            refine_kind = self.encoded_kind(size)
             if self.trim and refine_kind != "refine":
-                self.trim.on_frame(buffer.get_size(), self.given_kbps)
+                self.trim.on_frame(encoded, self.given_kbps)
             if self.gate and refine_kind != "refine":
-                self.gate.on_encoded(buffer.get_size(), key)
+                self.gate.on_encoded(size, key)
 
         # TCP delivers everything in order, so a slow link builds a queue. When it does, skip frames until the
         # next key frame rather than let delay pile up. With --adapt the page's acknowledgements show the queue;
@@ -433,24 +448,17 @@ class Session:
             self.pending += 1
             self.frame_id += 1
             frame_id = self.frame_id
-            self.sent_bytes += buffer.get_size()
+            self.sent_bytes += size
             self.key_frames += key
             now = time.monotonic()
             if self.refiner:
                 self.refiner.on_sent(frame_id, now)
                 if refine_kind == "refine":
-                    self.refine_bytes += buffer.get_size()
-            self.keys.on_sent(frame_id, key, now, self.flow.send_seconds(buffer.get_size()) if self.flow else 0.0)
+                    self.refine_bytes += size
+            self.keys.on_sent(frame_id, key, now, self.flow.send_seconds(size) if self.flow else 0.0)
             if self.keys.due(now):
                 GLib.idle_add(self.request_key_frame)
 
-        ok, info = buffer.map(Gst.MapFlags.READ)
-        if not ok:
-            return Gst.FlowReturn.OK
-        try:
-            frame = bytes(info.data)
-        finally:
-            buffer.unmap(info)
         dt = self.dt
         if dt is not None:
             with self.lock:
@@ -722,10 +730,12 @@ class Session:
             encoded, self.encoded_bytes = self.encoded_bytes, 0
             sent, self.sent_bytes = self.sent_bytes, 0
             keys, self.key_frames = self.key_frames, 0
+            filler, self.filler_bytes = self.filler_bytes, 0
         with self.lock:
             probes, self.probe_results = self.probe_results, []
         stats = {"type": "host", "capturedFps": frames, "droppedForQueue": dropped, "probes": probes,
-                 "encodedKbps": round(encoded * 8 / 1000), "sentKbps": round(sent * 8 / 1000), "keyFrames": keys}
+                 "encodedKbps": round(encoded * 8 / 1000), "sentKbps": round(sent * 8 / 1000), "keyFrames": keys,
+                 "fillerKbps": round(filler * 8 / 1000)}
         if self.flow:
             with self.lock:
                 stats["flow"] = self.flow.stats()
@@ -846,6 +856,8 @@ def main():
     parser.add_argument("--frame-gate", action=argparse.BooleanOptionalAction, default=True,
                         help="with a VA encoder, lower the output by leaving frames out rather than by changing the "
                              "encoder's bitrate, which starves the picture for about 1.5 s (frame_gate.py)")
+    parser.add_argument("--strip-filler", action=argparse.BooleanOptionalAction, default=True,
+                        help="take the encoder's filler data (padding to a constant bitrate) out before sending")
     parser.add_argument("--refine", action=argparse.BooleanOptionalAction, default=True,
                         help="send nothing while the screen is still, and sharpen the still picture (refine.py)")
     parser.add_argument("--log-bitrate", action="store_true", help="print every change of the encoder's figure")
