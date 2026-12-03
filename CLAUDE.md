@@ -324,6 +324,12 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
   `http://localhost:8092/`.
 - Without Tailscale it has no real certificate, so video and input go over the WebSocket: Chrome rejects a
   self-signed certificate for WebTransport whatever the command line says (see below).
+- `setup.sh film` adds Firefox and `~dev/.local/bin/film-start`, which shows the same full-screen YouTube page as
+  480 (`film-start stop` ends it). `trial/deploy/arch/compare.sh` measures 480 and 9806 back to back
+  (`docs/baseline.md`, "Newest components on Arch"): the two stacks cost the same on the host.
+- On this stack (Hyprland 0.57.2, xdg-desktop-portal-hyprland 1.5.0, PipeWire 1.6.12) changing the headless
+  output's size stalls every screen cast of it for good (the resize session found this on 3 Dec); restart the
+  sender afterwards.
 
 ## Things learned the hard way
 
