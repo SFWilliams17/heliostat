@@ -107,7 +107,7 @@ class FlowControl:
         self.key_target_s = 0.0                    # and its size in seconds of the target it was sent at
         self.link_kbps = None                      # what the link delivered when it last had a queue
         self.link_at = None
-        self.loss_kbps = None                      # the target when losses last forced a cut
+        self.loss_kbps = None                      # a ceiling: the lowest target at which losses forced a cut lately
         self.loss_at = None
         self.draining = False                      # a cut was made and its effect has not shown yet
         self.cut_id = 0                            # the last frame sent before that cut
@@ -393,7 +393,11 @@ class FlowControl:
         elif lossy and not queued and not self.draining:
             # Frames lost with no queue to explain them (a queue makes frames late, and the page gives them up).
             if now - self.last_decrease >= LOSS_EVERY - EARLY:
-                self.loss_kbps, self.loss_at = self.target_kbps, now
+                # The limit only comes down while it is fresh: a ramp back to it between loss cuts kept a 3% loss
+                # link at 700 to 1000 kbit/s, where frames are more packets and more get lost, and froze it three
+                # times as often as staying at the floor did.
+                limit = self.target_kbps if self.loss_kbps is None else min(self.loss_kbps, self.target_kbps)
+                self.loss_kbps, self.loss_at = limit, now
                 self._cut(self.target_kbps * LOSS_CUT, now, drain=False)
         elif not queued and not self.draining and queue < self.queue_low_ms():
             self._raise(now, delivered)
@@ -429,6 +433,8 @@ class FlowControl:
         # bitrate is more packets a frame and more frames lost. Ramping at the fast step between loss cuts swung the
         # target from 500 to 12000 and restarted the encoder 19 times in two minutes (3% loss, in order).
         link = self.link_kbps
+        if self.loss_kbps is not None and self.target_kbps >= self.loss_kbps:
+            return       # no further while the limit is fresh
         if self.loss_kbps is not None and self.target_kbps >= NEAR_FROM * self.loss_kbps:
             step = NEAR_STEP
         elif link is None or (self.target_kbps >= NEAR_TO * link and delivered is not None
@@ -441,7 +447,8 @@ class FlowControl:
             step = NEAR_STEP
         else:
             step = BELOW_STEP
-        self.target_kbps = min(self.max_kbps, int(self.target_kbps * (1 + step) + 20))
+        top = self.max_kbps if self.loss_kbps is None else min(self.max_kbps, self.loss_kbps)
+        self.target_kbps = min(top, int(self.target_kbps * (1 + step) + 20))
         self.last_increase = now
 
     def stats(self, now=None):
