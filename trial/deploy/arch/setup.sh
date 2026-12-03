@@ -30,7 +30,9 @@ PY_VERSION=3.15.2          # python.org, 25 Oct 2026
 PY_SHA256=8b5536d280142ecf6cdfe15d12a21ba1c65e300bbf7b28a8d0cdb849575797de   # python.org release API
 GST_VERSION=1.28.9         # gst-python, the same release as Arch's GStreamer
 # Newest releases on PyPI, 2 Dec 2026
-PYPI="PyGObject==3.58.1 pycairo aiohttp==3.14.5 aioquic==1.9.2 cryptography==51.0.0 pywayland==0.4.19 xkbcommon==1.5.1"
+# websockets for the host test tools (signed_in.py), numpy and Pillow for codec_bench.py
+PYPI="PyGObject==3.58.1 pycairo==1.29.2 aiohttp==3.14.5 aioquic==1.9.2 cryptography==51.0.0 pywayland==0.4.19 xkbcommon==1.5.1
+      websockets==17.4 numpy==2.5.5 pillow==13.0.0"
 
 PACKAGES=(
     # desktop
@@ -104,9 +106,9 @@ step_python() { # static libpython, optimized (PGO + LTO); about 15 minutes on 8
 }
 
 step_pymodules() { # PyGObject and pycairo build from source against Arch's GLib and cairo
-    "$PREFIX/bin/python3" -m pip install --upgrade --no-cache-dir pip
-    $NICE "$PREFIX/bin/python3" -m pip install --no-cache-dir --upgrade $PYPI
-    "$PREFIX/bin/python3" -m pip list --format=freeze | grep -iE '^(pygobject|pycairo|aiohttp|aioquic|cryptography|pywayland|xkbcommon)=='
+    "$PREFIX/bin/python3" -m pip install --root-user-action=ignore --upgrade --no-cache-dir pip
+    $NICE "$PREFIX/bin/python3" -m pip install --root-user-action=ignore --no-cache-dir --upgrade $PYPI
+    "$PREFIX/bin/python3" -m pip list --format=freeze | grep -iE '^(pygobject|pycairo|aiohttp|aioquic|cryptography|pywayland|xkbcommon|websockets|numpy|pillow)=='
 }
 
 step_gst-python() { # GStreamer's Python overrides (Gst.Fraction and friends) for our Python, matching Arch's GStreamer
