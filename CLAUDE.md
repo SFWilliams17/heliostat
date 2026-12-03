@@ -21,6 +21,10 @@ Set by the owner on 29 Nov 2026, "for now":
   virtual keyboard and pointer protocols. Hyprland packages: Arch 0.57.2, Debian 13 backports 0.55.2, Ubuntu 26.04
   0.53.3.
 - Current Debian, Ubuntu and Arch.
+- The newest release of every component, not what a distribution happens to package (owner, 3 Dec 2026): Hyprland
+  and its libraries, the portals, PipeWire and WirePlumber, GStreamer, Mesa, Python packages. Build from source or
+  use a rolling distribution (Arch) where Debian is behind. The kernel is proxmini's own (containers share it) and is
+  not ours to change.
 - The main target is a headless GPU server, not someone's own desktop with a monitor (owner, 2 Dec 2026). So the
   aquamarine patch in `patches/` is part of the normal setup.
 - The host program stays in Python (owner, 2 Dec 2026). Do not propose a move to Rust.
