@@ -2,22 +2,23 @@
 """4:2:0 against 4:4:4 on the same desktop picture: quality, encode time and CPU.
 
 The picture is a PNG (tools/chroma-picture.mjs renders tools/chroma-page.html: small coloured text, code and a
-photo). It goes in as BGRx, as the screen cast delivers it, through a converter to the format each encoder takes: vapostproc
-for the VA encoders (as the sender), and for the software encoders GL on the GPU (--convert gl, the default), the
-CPU (cpu) or vapostproc (va, which loses colour detail on the 780M). Two clips:
+photo). It goes in as BGRx, as the screen cast delivers it, through a converter to the format each encoder takes:
+vapostproc for the VA encoders (as the sender), and for the software encoders GL on the GPU (--convert gl, the
+default), the CPU (cpu) or vapostproc (va, which loses colour detail on the 780M). Two clips:
 
 - still: the picture with a text cursor blinking twice a second. Scored on the first frame (a key frame: what the
   viewer sees the moment the screen changes) and the last (after the encoder has had time to refine it).
 - scroll: the picture scrolling 6 px a frame (720 px/s at 120 fps), so every pixel moves every frame.
 
 Each variant's frames are decoded on the CPU (gst-libav) and turned back to RGB with the colour matrix the stream
-names, then compared with the source in RGB, which is where the 4:2:0 colour loss shows: PSNR over the whole picture
-and over the text column and over the photo alone, SSIM of brightness and the mean SSIM of R, G and B. "none-420" and "none-444" are the
-converter alone, no encoder: the best each layout can do.
+names, then compared with the source in RGB, which is where the 4:2:0 colour loss shows: PSNR over the whole picture,
+over the text column and over the photo alone, SSIM of brightness and the mean SSIM of R, G and B. "none-420" and
+"none-444" are the converter alone, no encoder: the best each layout can do.
 
 For each it records the encoder delay per frame (as codec_bench.py) and the process's CPU time per second of video
 (includes the converter's download and this script's frame copies; compare against the none-* rows). It writes
-crops of the small red and blue text, 4x enlarged, per variant and side by side (crops-<clip>.png).
+crops of the small red and blue text, 4x enlarged, per variant and side by side (crops-<clip>.png), and with
+--save-streams the H.264 and HEVC streams for tools/chroma-decode.mjs, which times Chrome's decoding.
 
     python3 chroma_bench.py --picture desktop.png --out /tmp/chroma --fps 60 --kbps 8000
 """
@@ -50,25 +51,29 @@ CROPS = [(16, 14, 336, 62), (20, 146, 340, 204), (16, 286, 336, 334)]   # red, d
 # Converters from the capture's BGRx to what a software encoder takes. vapostproc on the 780M blurs colour even when
 # asked for Y444 (a one-pixel red/blue pattern comes out with each column a quarter of its neighbour), so a 4:4:4
 # stream needs GL on the GPU or videoconvert on the CPU. The VA encoders always take vapostproc's NV12.
-CONVERTERS = {"va": "vapostproc", "gl": "glupload ! glcolorconvert ! gldownload", "cpu": "videoconvert n-threads={threads}"}
+CONVERTERS = {"va": "vapostproc", "gl": "glupload ! glcolorconvert ! gldownload",
+              "cpu": "videoconvert n-threads={threads}"}
 VA = "rate-control=cbr bitrate={kbps} key-int-max=1024 b-frames=0 ref-frames=1 target-usage=7"
 X264 = "x264enc tune=zerolatency speed-preset={preset} bitrate={kbps} key-int-max=3600 threads={threads}"
 # name: (converter output caps, encoder, encoded caps, parser, CPU decoder)
+AU = "stream-format=byte-stream,alignment=au"
 VARIANTS = {
     "none-420": ("video/x-raw,format=I420", None, None, None, None),
     "none-444": ("video/x-raw,format=Y444", None, None, None, None),
-    "hevc-va-420": ("video/x-raw(memory:VAMemory),format=NV12", f"vah265enc {VA}", "video/x-h265,profile=main",
-                    "h265parse", "avdec_h265"),
+    "hevc-va-420": ("video/x-raw(memory:VAMemory),format=NV12", f"vah265enc {VA}",
+                    f"video/x-h265,profile=main,{AU}", "h265parse", "avdec_h265"),
     "h264-va-420": ("video/x-raw(memory:VAMemory),format=NV12", f"vah264enc {VA}",
-                    "video/x-h264,profile=constrained-baseline", "h264parse", "avdec_h264"),
-    "h264-x264-420": ("video/x-raw,format=I420", X264, "video/x-h264,profile=high", "h264parse", "avdec_h264"),
-    "h264-x264-444": ("video/x-raw,format=Y444", X264, "video/x-h264,profile=high-4:4:4", "h264parse", "avdec_h264"),
+                    f"video/x-h264,profile=constrained-baseline,{AU}", "h264parse", "avdec_h264"),
+    "h264-x264-420": ("video/x-raw,format=I420", X264, f"video/x-h264,profile=high,{AU}", "h264parse", "avdec_h264"),
+    "h264-x264-444": ("video/x-raw,format=Y444", X264, f"video/x-h264,profile=high-4:4:4,{AU}", "h264parse",
+                      "avdec_h264"),
     "hevc-x265-444": ("video/x-raw,format=Y444",
                       "x265enc tune=zerolatency speed-preset={x265preset} bitrate={kbps} key-int-max=3600",
-                      "video/x-h265", "h265parse", "avdec_h265"),
+                      f"video/x-h265,{AU}", "h265parse", "avdec_h265"),
     "vp9-444": ("video/x-raw,format=Y444",
                 "vp9enc deadline=1 cpu-used=8 end-usage=cbr target-bitrate={bps} lag-in-frames=0 row-mt=true "
                 "threads={threads} keyframe-max-dist=3600", "video/x-vp9", "vp9parse", "vp9dec"),
+    # av1enc did not keep to its target here (100 Mbit/s while scrolling) and is far too slow: listed for the record.
     "av1-aom-444": ("video/x-raw,format=Y444",
                     "av1enc usage-profile=realtime cpu-used=10 end-usage=cbr target-bitrate={kbps} lag-in-frames=0 "
                     "row-mt=true threads={threads} keyframe-max-dist=3600", "video/x-av1", "av1parse", "av1dec"),
@@ -142,7 +147,9 @@ def run_variant(clip, frames, fps, w, h, name, kbps, threads, preset, x265preset
         tail = f"! {enc} name=enc ! {enc_caps} ! {parse} "
     else:   # back to RGB here: the converter's raw frames are padded, and only its video meta says how
         tail = "! videoconvert ! video/x-raw,format=RGB "
-    desc = (f"appsrc name=src is-live=true format=time "
+    # A queue of at most about 20 frames: an encoder that cannot keep up makes the push wait (wall_over grows)
+    # instead of filling the container's memory.
+    desc = (f"appsrc name=src is-live=true format=time block=true max-bytes={w * h * 4 * 20} "
             f"caps=video/x-raw,format=BGRx,width={w},height={h},framerate={fps}/1,colorimetry=sRGB "
             f"! {converter} ! {conv_caps},colorimetry=bt709 {tail}"
             f"! appsink name=sink sync=false emit-signals=true max-buffers=0")
@@ -257,8 +264,8 @@ def crop_sheet(rows, path, scale=4):
     font = ImageFont.truetype(FONT, 18)
     tiles = []
     for label, frame in rows:
-        parts = [Image.fromarray(np.ascontiguousarray(frame[y0:y1, x0:x1])).resize(((x1 - x0) * scale, (y1 - y0) * scale),
-                                                                               Image.NEAREST)
+        parts = [Image.fromarray(np.ascontiguousarray(frame[y0:y1, x0:x1]))
+                 .resize(((x1 - x0) * scale, (y1 - y0) * scale), Image.NEAREST)
                  for x0, y0, x1, y1 in CROPS]
         width = sum(p.width for p in parts) + 10 * (len(parts) - 1)
         tile = Image.new("RGB", (width, max(p.height for p in parts) + 28), (255, 255, 255))
@@ -295,6 +302,9 @@ def main():
                     help="converter for the software encoders and the none-* rows")
     ap.add_argument("--every", type=int, default=10, help="scroll: score every Nth frame")
     ap.add_argument("--no-score", action="store_true", help="timing only")
+    ap.add_argument("--save-streams", action="store_true",
+                    help="write each H.264 or HEVC stream as <clip>-<variant>-<kbps>.bin/.json for "
+                         "tools/chroma-decode.mjs run")
     args = ap.parse_args()
     Gst.init(None)
     w, h = map(int, args.size.split("x"))
@@ -320,6 +330,14 @@ def main():
                     continue
                 seconds = frames / args.fps
                 sizes = [len(d) for d, _k in encoded]
+                if args.save_streams and name.startswith(("h264", "hevc")):
+                    stem, index, offset = f"{clip_name}-{name}-{kbps}", [], 0
+                    with open(out / f"{stem}.bin", "wb") as f:
+                        for data, key in encoded:
+                            f.write(data)
+                            index.append([offset, len(data), int(key)])
+                            offset += len(data)
+                    (out / f"{stem}.json").write_text(json.dumps({"codec": "sps", "fps": args.fps, "frames": index}))
                 r = dict(clip=clip_name, variant=name, kbps=kbps, size=args.size, fps=args.fps,
                          convert="va" if name.startswith(("hevc-va", "h264-va")) else args.convert,
                          preset=args.preset if "x264" in name else None,
@@ -353,7 +371,8 @@ def main():
                 print(json.dumps(r), flush=True)
         if len(sheet) > 1:
             crop_sheet(sheet, out / f"crops-{clip_name}-{args.convert}.png")
-    (out / f"results-{args.size}-{args.fps}-{args.convert}-{args.preset}.json").write_text(json.dumps(results, indent=1))
+    results_file = f"results-{args.size}-{args.fps}-{args.convert}-{args.preset}.json"
+    (out / results_file).write_text(json.dumps(results, indent=1))
 
 
 if __name__ == "__main__":
