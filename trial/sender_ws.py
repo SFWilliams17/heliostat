@@ -143,6 +143,9 @@ class Session:
         self.trim = None
         self.trim_timer = None
         self.encoded_bytes = 0  # what the encoder handed out since the last report, sent or skipped
+        self.sent_bytes = 0     # the part of it that went to the viewer
+        self.key_frames = 0
+        self.stats_log = open(args.stats_log, "a", buffering=1) if args.stats_log else None
         # Sound (audio_stream.py): Opus packets, the last few kept so each datagram can carry an earlier one too.
         self.audio = None
         self.audio_recent = {}
@@ -252,6 +255,9 @@ class Session:
         if self.input:
             self.input.close()
             self.input = None
+        if self.stats_log:
+            self.stats_log.close()
+            self.stats_log = None
 
     def request_key_frame(self):
         if self.sink:
@@ -355,6 +361,8 @@ class Session:
             self.pending += 1
             self.frame_id += 1
             frame_id = self.frame_id
+            self.sent_bytes += buffer.get_size()
+            self.key_frames += key
 
         ok, info = buffer.map(Gst.MapFlags.READ)
         if not ok:
@@ -584,10 +592,12 @@ class Session:
         with self.lock:
             dropped, self.dropped = self.dropped, 0
             encoded, self.encoded_bytes = self.encoded_bytes, 0
+            sent, self.sent_bytes = self.sent_bytes, 0
+            keys, self.key_frames = self.key_frames, 0
         with self.lock:
             probes, self.probe_results = self.probe_results, []
         stats = {"type": "host", "capturedFps": frames, "droppedForQueue": dropped, "probes": probes,
-                 "encodedKbps": round(encoded * 8 / 1000)}
+                 "encodedKbps": round(encoded * 8 / 1000), "sentKbps": round(sent * 8 / 1000), "keyFrames": keys}
         if self.flow:
             with self.lock:
                 stats["flow"] = self.flow.stats()
@@ -615,6 +625,8 @@ class Session:
                 "p95": round(samples[max(0, int(len(samples) * 0.95) - 1)], 2),
                 "max": round(samples[-1], 2),
             }
+        if self.stats_log:
+            self.stats_log.write(json.dumps({"t": round(time.time(), 3), **stats}) + "\n")
         asyncio.run_coroutine_threadsafe(self.ws.send_str(json.dumps(stats)), self.loop)
         return True
 
@@ -686,6 +698,8 @@ def main():
                         help="with a VA encoder, lower the output by leaving frames out rather than by changing the "
                              "encoder's bitrate, which starves the picture for about 1.5 s (frame_gate.py)")
     parser.add_argument("--log-bitrate", action="store_true", help="print every change of the encoder's figure")
+    parser.add_argument("--stats-log", default="",
+                        help="append each second's host figures to this file, one JSON object a line, for tests")
     parser.add_argument("--datagrams", action=argparse.BooleanOptionalAction, default=True,
                         help="offer video over WebTransport datagrams with error correction (needs HTTPS and aioquic)")
     parser.add_argument("--quic-congestion", default="heliostat-steady",
