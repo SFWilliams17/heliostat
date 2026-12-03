@@ -360,6 +360,8 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
     target from 16000 to the 500 floor in 5 s.
   - The ramp back up goes 4% a step below 0.9 of the last link rate, 2% up to 1.1 of it, and 25% beyond (the cap
     lifted). 4% near the link overshot it every few seconds and the queue swung to 100 to 400 ms.
+    The target at which losses last forced a cut counts as such a limit too: on a lossy link more bitrate is more
+    packets a frame and more frames lost, and ramping straight back swung the target and restarted the encoder.
   - The jitter allowance on the queue threshold takes no samples above the threshold: a queue building inflated
     it as fast as the queue grew, and no cut came.
   - At a cap of a tenth of the bitrate, the backlog limit (250 ms) is reached only after the oldest frame waited
