@@ -275,12 +275,13 @@ class FlowControl:
         rate = max(self.link_kbps, self.delivered_kbps(now) or 0.0)
         return max(age, self.unacked_bytes * 8 / rate)
 
-    def delivered_kbps(self, now=None):
-        """Video kbit/s acknowledged over the last RATE_SECONDS, or None with too little to go on."""
+    def delivered_kbps(self, now=None, seconds=RATE_SECONDS):
+        """Video kbit/s acknowledged over the last RATE_SECONDS (or seconds, up to RATE_MOST_SECONDS), or None with
+        too little to go on."""
         now = _clock(now)
         while self.delivered and now - self.delivered[0][0] > RATE_MOST_SECONDS:
             self.delivered.popleft()
-        recent = [(at, b) for at, b in self.delivered if now - at <= RATE_SECONDS]
+        recent = [(at, b) for at, b in self.delivered if now - at <= seconds]
         if len(recent) < RATE_ACKS:
             recent = list(self.delivered)[-RATE_ACKS:]
         if len(recent) < RATE_ACKS:
@@ -419,7 +420,7 @@ class FlowControl:
                 self.loss_kbps, self.loss_at = limit, now
                 self._cut(self.target_kbps * LOSS_CUT, now, drain=False)
         elif not queued and not self.draining and queue < self.queue_low_ms():
-            self._raise(now, delivered)
+            self._raise(now, self.delivered_kbps(now, RATE_MOST_SECONDS))
         return self.target_kbps if self.target_kbps != old else None
 
     def _aim(self, queued):
@@ -460,7 +461,8 @@ class FlowControl:
                               and delivered >= NEAR_TO * link and not self._held(now)):
             # Past the old limit, and the link has carried more than it did then: it got faster, or the cap lifted.
             # A target past it is no proof alone (its queue shows only an acknowledgement later): at a 1.5 Mbit/s
-            # cap that took the target from 790 to 1270 in a second and queued 1.6 s.
+            # cap that took the target from 790 to 1270 in a second and queued 1.6 s. Measured over 1.5 s, not 0.5:
+            # a key frame going through a capped link at its full pace showed more than the usual rate for a moment.
             step = FAST_STEP
         elif self.target_kbps >= NEAR_FROM * link:
             step = NEAR_STEP
