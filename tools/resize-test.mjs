@@ -9,7 +9,9 @@
 //   ["ssh","-F","C:/Hyper-V/heliostat-dev/ssh_config","heliostat-test-2","asdev"]
 // The host desktop must show a window titled "keys" running `stty -icanon; cat > /tmp/keys.txt` (typed keys are
 // checked against it) and one titled "text" with still text (the sharpness comparison uses its area).
-// [steps]: changes,sharp (default both). NOINPUT=1 sends no pointer moves or keys during the changes (for a clean CPU
+// [steps]: changes,sharp,delay,viewers (default changes,sharp). delay runs the input-delay test at two window sizes (it
+// needs the cursor in the video and a dark screen where it looks, so close the text and keys windows first). viewers
+// opens a second window as a second viewer. NOINPUT=1 sends no pointer moves or keys during the changes (for a clean CPU
 // figure). Each result is one JSON line.
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -246,6 +248,48 @@ try {
       keys: { typed: typed.length, arrived: got.length, same: got === typed.join('') } });
   }
 
+  if (steps.has('delay')) {
+    for (const [width, height] of [[1000, 700], [1500, 950]]) {
+      await cdp('Browser.setWindowBounds', { windowId, bounds: { width, height } });
+      await sleep(2500);
+      const r = JSON.parse(await evaluate('window.heliostat.measureInputDelay(20).then(JSON.stringify)'));
+      out({ step: 'delay', window: [width, height], screen: screenSize(), video: await json("[document.getElementById('video').videoWidth, document.getElementById('video').videoHeight]"),
+        missed: r.results.filter((x) => x.missed).length, summary: r.summary });
+    }
+  }
+
+  if (steps.has('viewers')) {
+    // A second viewer in its own window: the most recent request wins, the other sees the picture scaled.
+    await cdp('Browser.setWindowBounds', { windowId, bounds: { width: 1200, height: 900 } });
+    await sleep(2000);
+    const state = (e) => e(`JSON.stringify({ resize: window.heliostat.resize, video: [document.getElementById('video').videoWidth, document.getElementById('video').videoHeight] })`).then(JSON.parse);
+    const first = () => state(evaluate);
+    out({ step: 'viewers', when: 'one viewer', screen: screenSize(), first: await first() });
+    const { result: { targetId } } = await cdp('Target.createTarget', { url: 'about:blank', newWindow: true });
+    await sleep(1000);
+    const t2 = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.id === targetId);
+    const ws2 = new WebSocket(t2.webSocketDebuggerUrl);
+    await new Promise((resolve) => { ws2.onopen = resolve; });
+    let id2 = 1;
+    const pending2 = new Map();
+    ws2.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && pending2.has(m.id)) { pending2.get(m.id)(m); pending2.delete(m.id); } };
+    const cdp2 = (method, params = {}) => new Promise((resolve) => { const id = id2++; pending2.set(id, resolve); ws2.send(JSON.stringify({ id, method, params })); });
+    const evaluate2 = async (expression) => (await cdp2('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })).result.result.value;
+    const { result: { windowId: window2 } } = await cdp2('Browser.getWindowForTarget');
+    await cdp2('Browser.setWindowBounds', { windowId: window2, bounds: { left: 300, top: 120, width: 1000, height: 700 } });
+    await cdp2('Page.navigate', { url: `${url}/${process.env.QUERY || ''}` });   // shares the first window's sign-in
+    await sleep(5000);
+    const second = () => state(evaluate2);
+    out({ step: 'viewers', when: 'second viewer connected', screen: screenSize(), first: await first(), second: await second() });
+    await cdp('Browser.setWindowBounds', { windowId, bounds: { width: 1300, height: 850 } });
+    await sleep(2500);
+    out({ step: 'viewers', when: 'first viewer resized', screen: screenSize(), first: await first(), second: await second() });
+    await cdp('Target.closeTarget', { targetId });
+    ws2.close();
+    await sleep(2000);
+    out({ step: 'viewers', when: 'second viewer left', screen: screenSize(), first: await first() });
+  }
+
   if (steps.has('sharp')) {
     // The page's picture against grim's at the same moment, over the still text window.
     const shot = async (name) => {
@@ -258,8 +302,10 @@ try {
       await evaluate("document.getElementById('meter').style.display = ''; document.getElementById('controls').style.display = ''");
       const text = clients().find((c) => c.title === 'text');
       return { page: decodePng(page), grim: decodePng(grim), text,
-        video: await json(`(() => { const r = document.getElementById('video').getBoundingClientRect(), d = devicePixelRatio;
-          return { left: r.left * d, top: r.top * d, width: r.width * d, height: r.height * d }; })()`) };
+        // The picture inside the video element (object-fit: contain leaves bars), in device pixels.
+        video: await json(`(() => { const v = document.getElementById('video'), r = v.getBoundingClientRect(), d = devicePixelRatio;
+          const s = Math.min(r.width / v.videoWidth, r.height / v.videoHeight), w = v.videoWidth * s, h = v.videoHeight * s;
+          return { left: (r.left + (r.width - w) / 2) * d, top: (r.top + (r.height - h) / 2) * d, width: w * d, height: h * d }; })()`) };
     };
     for (const [label, query, width, height] of [['follows', '', 1300, 900], ['scaled', '?resize=0', 1100, 800]]) {
       if (query !== (process.env.QUERY || '')) await signIn(query);
