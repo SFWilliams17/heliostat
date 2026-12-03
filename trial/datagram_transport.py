@@ -77,6 +77,11 @@ class SteadyWindow(QuicCongestionControl):
             self.bytes_in_flight -= packet.sent_bytes
         self.lost_packets += len(packets)
 
+    def on_persistent_congestion(self):
+        # aioquic 1.9 requires this (abstract since then; 1.2 had no such call). New Reno drops to two packets here;
+        # the window stays put for the same reason it ignores loss above.
+        pass
+
     def on_rtt_measurement(self, *, now, rtt):
         pass
 
