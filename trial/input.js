@@ -49,7 +49,8 @@ export function setupInput({ video, send, controls }) {
       return;
     }
     const p = toStream(e.clientX, e.clientY);
-    if (p.x >= 0 && p.y >= 0 && p.x < p.vw && p.y < p.vh) send({ type: 'pointer', x: p.x, y: p.y });
+    // w and h: the picture's size the position refers to, so it lands right while the host screen changes size.
+    if (p.x >= 0 && p.y >= 0 && p.x < p.vw && p.y < p.vh) send({ type: 'pointer', x: p.x, y: p.y, w: p.vw, h: p.vh });
   });
   video.addEventListener('pointerdown', (e) => {
     video.focus();
@@ -111,7 +112,13 @@ export function setupInput({ video, send, controls }) {
 //   input -> presented: from sending the move to the browser handing that frame to the compositor
 //   input -> display:   to the time the browser expects that frame on screen
 export function setupLatencyTest({ video, send, controls, hooks }) {
-  const A = { x: 500, y: 700 }, B = { x: 1400, y: 700 };
+  // The two spots, placed for a 1920x1080 screen and moved with the screen's size (resize.js can change it).
+  let A = { x: 500, y: 700 }, B = { x: 1400, y: 700 };
+  const place = () => {
+    const w = video.videoWidth || 1920, h = video.videoHeight || 1080;
+    A = { x: Math.round(500 * w / 1920), y: Math.round(700 * h / 1080), w, h };
+    B = { x: Math.round(1400 * w / 1920), y: Math.round(700 * h / 1080), w, h };
+  };
   const BOX = 24;
   const canvas = new OffscreenCanvas(BOX, BOX);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -137,10 +144,11 @@ export function setupLatencyTest({ video, send, controls, hooks }) {
     window.heliostat.hostProbes = [];
     window.heliostat.latency = { running: true, results };
     for (let i = 0; i < count; i++) {
-      send({ type: 'pointer', x: A.x, y: A.y });
+      place();
+      send({ type: 'pointer', x: A.x, y: A.y, w: A.w, h: A.h });
       await sleep(300 + Math.random() * 100); // random phase against the 60 Hz frame clock
       trial = { sentAt: performance.now(), found: false };
-      send({ type: 'pointer', x: B.x, y: B.y, probe: true });
+      send({ type: 'pointer', x: B.x, y: B.y, w: B.w, h: B.h, probe: true });
       const started = performance.now();
       while (!trial.found && performance.now() - started < 1000) await sleep(5);
       const t = trial;

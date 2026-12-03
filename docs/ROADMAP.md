@@ -27,6 +27,9 @@ a clipboard is mandatory.
 - HEVC for viewers whose Chrome decodes it, H.264 for the rest (Run 22).
 - The VA encoder kept at its target bitrate, and flow control that leaves frames out instead of restarting the
   encoder (Runs 23 to 25).
+- The host's screen follows the viewer's window, so the picture is shown pixel for pixel (3 Dec 2026, `baseline.md`,
+  "Screen size follows the window"): about 0.47 s from the window's last change to the sharp picture, 0.4 s of it
+  the page waiting for the window to settle. Needs PipeWire 1.5.81 or our patched 1.4 pipewiresrc.
 
 ## 1. Hyprland must not crash when a viewer disconnects
 
@@ -63,8 +66,9 @@ Text copied on one side can be pasted on the other. Mandatory (owner, 2 Dec 2026
 Resizing the Chrome window changes the host screen to match, so the picture is never scaled.
 
 - Payoff: high, since scaled text is blurry.
-- Effort: probably small on a headless Hyprland, where the output's size is a setting; the capture and encoder must
-  follow the change. Not tried yet.
+- Done on a test container (3 Dec 2026); see Done. Left: build the patched pipewiresrc on 480. On the newest
+  components (Arch: Hyprland 0.57.2, portal 1.5.0) the cast stops at the first size change, so it is off there
+  until the portal is worked around (`baseline.md`).
 - Files: `trial/sender_ws.py` (renegotiate size), `trial/webcodecs.html` (report window size).
 
 ## 5. Encode only on change, and build to lossless

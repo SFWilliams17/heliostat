@@ -12,7 +12,11 @@ With no viewer the valve is shut, so frames are thrown away as they arrive: noth
 itself keeps running. Pausing it instead would cost nothing at all, but PipeWire's session manager suspends a paused
 cast after a few seconds, which frees its buffers (the crash again) and pipewiresrc then fails to resume ("unhandled
 format").
+
+When the desktop's screen changes size (resize.py), the portal renegotiates the same stream: new caps flow down the
+pipeline and the converter and encoders follow them. The keeper tells its size listeners.
 """
+import re
 import threading
 
 from gi.repository import Gio, GLib, Gst
@@ -52,6 +56,8 @@ class CaptureKeeper:
         self.casts_opened = 0
         self.bus = None
         self.watches = []
+        # Called as listener(width, height) from a streaming thread when the captured picture changes size.
+        self.size_listeners = []
 
     # The cast
 
@@ -93,6 +99,7 @@ class CaptureKeeper:
         # The probe must sit on the pad that sends it on (the valve's): a probe on pipewiresrc's own pad runs after
         # the pad has already noted the request.
         self.gate.get_static_pad("sink").add_probe(Gst.PadProbeType.EVENT_UPSTREAM, self._drop_reconfigure)
+        self.src.get_static_pad("src").add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, self._on_caps)
         bus = self.pipe.get_bus()
         bus.add_signal_watch()
         bus.connect("message::error", self._on_error, self.pipe)
@@ -105,6 +112,16 @@ class CaptureKeeper:
     def _drop_reconfigure(_pad, info):
         if info.get_event().type == Gst.EventType.RECONFIGURE:
             return Gst.PadProbeReturn.DROP
+        return Gst.PadProbeReturn.OK
+
+    def _on_caps(self, _pad, info):
+        event = info.get_event()
+        if event.type == Gst.EventType.CAPS:
+            size = caps_size(event.parse_caps())
+            if size and size != self.size:
+                self.size = size
+                for listener in list(self.size_listeners):
+                    listener(*size)
         return Gst.PadProbeReturn.OK
 
     def _watch_portal(self):
@@ -231,3 +248,11 @@ class CaptureKeeper:
         with self.lock:
             if generation == self.generation:
                 self.broken = True
+
+
+def caps_size(caps):
+    """(width, height) of a caps, or None. This PyGObject's structures have no usable getters, so read the string."""
+    text = caps.to_string() if caps is not None else ""
+    width = re.search(r"(?<![\w-])width=\(int\)(\d+)", text)
+    height = re.search(r"(?<![\w-])height=\(int\)(\d+)", text)
+    return (int(width.group(1)), int(height.group(1))) if width and height else None

@@ -279,6 +279,109 @@ What this shows:
   could not be measured on 9806: without Tailscale it has a self-signed certificate, which Chrome refuses for
   WebTransport, so this whole comparison is on the WebSocket.
 
+## Screen size follows the window (proxmini 9802, Hyprland 0.55.2, test Chrome on this PC), 3 Dec 2026
+
+The host's screen takes the size of the viewer's video area in device pixels, so the picture is shown pixel for pixel
+(`trial/resize.py`, `trial/resize.js`). No before and after for delay: this is a new feature. The figure that
+matters is sharpness, below.
+
+Setup:
+
+- Host: test container 9802 (`heliostat-test-2`), Hyprland 0.55.2 with our aquamarine patches, headless output at
+  120 Hz, Radeon 780M. Other sessions used the same GPU at the same time (9801, 9803, 480), so CPU and timing figures
+  are noisy.
+- Sender: `sender_ws.py --encoder va --codec hevc --bitrate 16000 --insecure-http`, port 8090, PipeWire 1.4.2 with
+  pipewiresrc rebuilt from `patches/pipewire-1.4-gst-renegotiation.patch` (`trial/deploy/pipewire-gst/build.sh`).
+- Viewer: a test Chrome on this PC through an SSH forward, devicePixelRatio 1, video as datagrams.
+- `tools/resize-test.mjs` changes the Chrome window's size through the DevTools protocol and reads
+  `window.heliostat.resize`. The desktop shows a terminal of still text and one that records typed keys.
+
+Without the patch it does not work: pipewiresrc 1.4.2 fails with "unhandled format" on the first size change (20 ms
+after the command, once), the cast ends, and a new one opened 1.2 s later. Ending a cast is the path that crashes
+Hyprland 0.55 about once in 50 (Run 27), so this was not run further. Restarting pipewiresrc on each change instead of
+patching it crashed 0.55.2 once in about 300 changes. So `--resize auto` turns the feature on only with PipeWire
+1.5.81 or later, or the patched 1.4.
+
+### Host alone: output size command to a key frame at the new size
+
+A script on the host (no browser) changes the output's size every 0.4 s and watches the encoder's output.
+
+| Run | Changes | Key frames at the new size | Stream errors | Median | 90th percentile | Worst |
+|---|---|---|---|---|---|---|
+| 1 | 300 | 300 | 0 | 37 ms | 45 ms | 71 ms |
+| 2 | 300 | 300 | 0 | 39 ms | 49 ms | 68 ms |
+
+Hyprland did not crash in either (same process before and after run 2).
+
+### End to end: window changed to a sharp picture on screen
+
+24 window sizes between 800x600 and 1600x1000, each held about 2 s, with a pointer move and three key presses
+sent during each change. Every change was followed, and every new picture was shown pixel for pixel.
+
+| Measure | Median | 90th percentile | Worst |
+|---|---|---|---|
+| Window's last change to the first frame of the new size on screen | 465 ms | 476 ms | 477 ms |
+| of which the page waiting for the window to settle | 400 ms | | |
+| Page sending the size to that frame on screen | 62 ms | 73 ms | 73 ms |
+| Longest gap between frames during a change | 27 ms | | 120 ms |
+
+Decoder errors: 0. Keys: 72 sent, 72 arrived, in order. The pointer was within 1 pixel of where the page put it once
+the change was over; a move sent in the middle of a change was off by up to 12 pixels in one run (it refers to the old
+size while the screen already has the new one; later moves carry the picture's size with them).
+
+Without input during the changes (for a cleaner CPU figure): 465 ms median, 486 ms worst; page to screen 63 ms
+median, 84 ms worst.
+
+Host CPU per size change, over a quiet stretch subtracted: Hyprland 14 to 17 ms, sender 2 to 12 ms, WirePlumber
+about 3 ms, PipeWire about 1.4 ms, the portal 0 to 3.5 ms. About 35 ms of CPU in all for something that happens when
+the viewer resizes their window.
+
+### Sharpness against the host's own screenshot
+
+The picture as Chrome shows it (a DevTools screenshot of the video's area) against `grim` on the host, over the
+still text. PSNR is how close the two pictures are (higher is closer; 50 dB is almost identical). Edge ratio is how
+sharp the text's edges are compared with `grim` (1.0 is the same).
+
+| Window | Screen | Shown at | PSNR | Edge ratio |
+|---|---|---|---|---|
+| 1284x804, following | 1284x804 | 1:1 | 50.07 dB | 1.004 |
+| 1100x800, `?resize=0` | 1920x1080 | scaled 0.844 | 20.94 dB | 0.68 |
+
+Scaled, the text loses a third of its edge contrast. At 1:1 the only difference left is the video encoding.
+
+### Two viewers
+
+The most recent viewer to connect or resize wins. Second window opened: the screen took its size (984x604) and the
+first window was told and scaled its picture to fit. The first window resized: the screen took its size back
+(1284x754). The second window closed: the size stayed.
+
+### Input delay and the local cursor at other sizes
+
+"Measure input delay" (Run 8), 20 samples each: at 984x604, 0 missed, presented 20.7 ms and displayed 30.1 ms
+(medians); at 1484x854, 0 missed, 20.0 and 30.1 ms. The test's target points scale with the screen.
+
+Local cursor (`--cursor local`, a cursor plane on 9802's desktop): shapes exact at 1184x804, and the cursor stayed at
+scale 1 in windows of 1200x900, 700x520 and 1900x1000. Distance from the host's pointer at 500 px/s: 2.9 px
+median. At 2000 and 5000 px/s there were outliers up to about 550 px, probably because the screen was still changing
+size when that step started; not repeated. Locked mouse not tested: pointer lock from the DevTools protocol fails in
+the test Chrome, with the old page as well.
+
+### The newest components: it does not work (container 9806, Arch), 3 Dec 2026
+
+Hyprland 0.57.2, xdg-desktop-portal-hyprland 1.5.0, PipeWire 1.6.12, GStreamer 1.28.9, the same host-only script.
+0.57.2 takes the `eval hl.monitor(...)` command (applied in 4 to 13 ms), and pipewiresrc 1.6.12 follows the new size
+without our patch: the caps at the new size arrive 11 to 30 ms after the command. Then the cast stops. One frame at
+the new size, sometimes two, then nothing for as long as it was watched (2 s per change in the script; about 7
+minutes for the sender already running on 9806, whose casts the first test change stalled). The portal logs "Out of
+buffers" about 20,000 times a minute meanwhile. The same with our patched 1.4.2 pipewiresrc built for 9806, and with
+plain SHM frames into a `fakesink` (no VA parts), so the stall is in the portal or below it. Portal 1.5.0 dropped the
+renegotiation it did whenever it ran out of buffers, which is what kept 1.4.1 going. So `--resize auto` is off with
+portal 1.5.0, and the feature needs that fixed (in the portal, or by the sender reopening the cast after a change)
+before it works on current Arch.
+
+Not tried: a display scale other than 1, and the live desktop on 480. 480 now runs Hyprland 0.57.2 with portal 1.5.0,
+so `--resize auto` stays off there too.
+
 ## Run 31: flow control on a link that is too small (tailnet, proxmini, Hyprland), 3 Dec 2026
 
 The whole loop (the page's acknowledgements, `flow_control.py` choosing a target, `frame_gate.py` holding the VA

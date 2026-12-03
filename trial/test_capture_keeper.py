@@ -11,7 +11,7 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import Gst  # noqa: E402
 
-from capture_keeper import CaptureKeeper  # noqa: E402
+from capture_keeper import CaptureKeeper, caps_size  # noqa: E402
 
 Gst.init(None)
 HAVE_X264 = Gst.ElementFactory.find("x264enc") is not None
@@ -26,7 +26,8 @@ class TestKeeper(CaptureKeeper):
         super().__init__(types.SimpleNamespace(capture="test"), "videoconvert", "video/x-raw,format=I420", 1000)
 
     def _source(self):
-        return "videotestsrc name=src is-live=true pattern=ball ! video/x-raw,width=320,height=240,framerate=60/1"
+        return ("videotestsrc name=src is-live=true pattern=ball "
+                "! capsfilter name=size caps=video/x-raw,width=320,height=240,framerate=60/1")
 
 
 class Viewer:
@@ -124,6 +125,37 @@ class CaptureKeeperTest(unittest.TestCase):
         self.keeper.give_up(old.generation)  # a late complaint about the old cast
         self.assertFalse(self.keeper.stale(new.generation))
         new.leave()
+
+    def test_viewers_follow_a_new_size_of_the_same_cast(self):
+        """What the portal does when the desktop's screen changes size (resize.py): new caps on the same stream."""
+        sizes = []
+        self.keeper.size_listeners.append(lambda w, h: sizes.append((w, h)))
+        one, two = Viewer(self.keeper), Viewer(self.keeper)
+        self.assertEqual(len(one.frames(3)), 3)
+        self.keeper.pipe.get_by_name("size").set_property(
+            "caps", Gst.Caps.from_string("video/x-raw,width=640,height=360,framerate=60/1"))
+        for viewer in (one, two):
+            frames = viewer.frames(60)
+            self.assertEqual(len(frames), 60, "the picture goes on through the change")
+        self.assertEqual(sizes, [(320, 240), (640, 360)])
+        self.assertEqual(self.keeper.size, (640, 360))
+        caps = two.sink.get_static_pad("sink").get_current_caps()
+        self.assertEqual(caps_size(caps), (640, 360), "the encoder works at the new size")
+        if HAVE_X264:
+            sample = two.sink.emit("try-pull-sample", 2 * Gst.SECOND)
+            self.assertIsNotNone(sample)
+        self.assertEqual(self.keeper.casts_opened, 1, "no new cast")
+        self.assertEqual(self.errors(), [])
+        self.assertFalse(self.keeper.broken)
+        one.leave()
+        two.leave()
+
+    def test_caps_size(self):
+        self.assertEqual(caps_size(Gst.Caps.from_string("video/x-raw,format=NV12,width=1366,height=768")), (1366, 768))
+        self.assertEqual(caps_size(Gst.Caps.from_string(
+            "video/x-raw,max-width=10,width=2560,max-height=10,height=1440")), (2560, 1440))
+        self.assertIsNone(caps_size(Gst.Caps.from_string("video/x-raw")))
+        self.assertIsNone(caps_size(None))
 
 
 if __name__ == "__main__":

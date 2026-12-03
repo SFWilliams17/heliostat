@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <title>Heliostat trial (WebCodecs)</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px/1.5 ui-monospace, Consolas, monospace; }
-  video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #111; color: #ddd; font: 13px/1.5 ui-monospace, Consolas, monospace; }
+  video { display: block; width: 100%; height: 100%; object-fit: contain; background: #000; }
   #meter { position: fixed; top: 8px; left: 8px; padding: 8px 10px; background: rgba(0, 0, 0, .75); white-space: pre; pointer-events: none; }
   #controls { position: fixed; top: 8px; right: 8px; display: flex; gap: 6px; }
   #controls button { font: inherit; padding: 4px 8px; }
@@ -23,6 +23,7 @@ import { openDatagrams } from './datagram.js';
 import { createAudio } from './audio.js';
 import { createClipboard } from './clipboard.js';
 import { setupCursor } from './cursor.js';
+import { setupResize } from './resize.js';
 // Frames arrive over a WebSocket, are decoded here with WebCodecs and handed straight to a <video> element through
 // a track generator. There is no jitter buffer in this path.
 const video = document.getElementById('video');
@@ -154,6 +155,7 @@ function connect() {
     lastMessageAt = net.connectedAt = performance.now();
     net.lastArrival = 0;
     needKey = true; // the host starts each connection with a key frame
+    resize.connected();
   };
   sock.onclose = () => { if (sock === ws) dropped(); };
   sock.onmessage = (event) => { if (sock === ws) onMessage(event); };
@@ -205,6 +207,7 @@ function onMessage(event) {
       return;
     }
     if (data.type === 'clipboard') { if (clipboard) clipboard.onMessage(data); return; }
+    if (data.type === 'screen') { resize.onMessage(data); return; }
     if (cursor && (data.type === 'cursor' || data.type === 'cursorpos')) { cursor.onMessage(data); return; }
     if (data.type === 'host') {
       window.heliostat.host = data;
@@ -279,6 +282,9 @@ if (clipboard) window.heliostat.clipboard = clipboard.stats;
 // ?cursor=local (and a host started with --cursor local): the browser draws the pointer itself (cursor.js).
 const cursor = params.get('cursor') === 'local' ? setupCursor({ video, send, sendInput }) : null;
 const pointerSend = cursor ? cursor.sendInput : sendInput;
+// The host's screen follows this window's size and the picture is shown pixel for pixel (resize.js); ?resize=0 not.
+const resize = setupResize({ video, send, params });
+window.heliostat.resize = resize.stats;
 if (params.get('noinput') !== '1') setupInput({ video, send: clipboard ? clipboard.gate(pointerSend) : pointerSend, controls });
 setupLatencyTest({ video, send: sendInput, controls, hooks });
 codecsChecked.then(connect);
@@ -335,6 +341,7 @@ setInterval(() => {
     `clipboard ${h.clipboard ? h.clipboard.state : 'off'}`,
     h.cursor ? `cursor ${h.cursor.state}  shape ${h.cursor.id ?? '–'} of ${h.cursor.shapes}` +
       (h.cursor.exact === false ? ' (cut out)' : '') + (h.cursor.locked ? '  locked' : '') : 'cursor in the video',
+    `screen ${h.resize.screen ? h.resize.screen.join('x') : '–'}  ${h.resize.state}` + (h.resize.exact ? '  pixel for pixel' : '  scaled'),
   ].join('\n');
 }, 1000);
 </script>

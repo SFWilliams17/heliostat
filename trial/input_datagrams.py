@@ -41,7 +41,8 @@ class InputReceiver:
             return
         if int(p.get("a", 0)) > self.abs_seq:
             self.abs_seq = int(p["a"])
-            self.apply({"type": "pointer", "x": p["x"], "y": p["y"], "probe": bool(p.get("pr"))})
+            self.apply({"type": "pointer", "x": p["x"], "y": p["y"], "w": p.get("w"), "h": p.get("h"),
+                        "probe": bool(p.get("pr"))})
         if int(p.get("r", 0)) > self.rel_seq:
             self.rel_seq = int(p["r"])
             dx, dy = p["rx"] - self.rx, p["ry"] - self.ry

@@ -67,8 +67,12 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/cursor.js` | The page's side: the picture becomes the video's CSS cursor; with the mouse locked it is drawn over the video at a predicted position; the cursor measurements |
 | `tools/cursor-test.mjs` | Checks the local cursor in a test Chrome: shapes, scaling, distance from the host's pointer, shape change time, locked mouse, and the old mode |
 | `trial/deploy/cursor-desktop/` | Scripts for a second, private Hyprland on 480 (own socket, own D-Bus session, cursor plane on), to test without touching the live desktop |
-| `patches/` | Patches we carry for other projects (aquamarine: Hyprland headless on a render device, and a cursor plane for the headless output); `aquamarine-0.16-*` for the live 0.57.2, the unnumbered ones for 0.11.0 (0.55.2) |
+| `patches/` | Patches we carry for other projects (aquamarine: Hyprland headless on a render device, and a cursor plane for the headless output; PipeWire 1.4: pipewiresrc follows a format change); `aquamarine-0.16-*` for the live 0.57.2, the unnumbered ones for 0.11.0 (0.55.2) |
 | `trial/deploy/hypr-057/` | Hyprland 0.57.2 for container 480: `build.sh` (every component from source into `/opt/hypr-057`), the live unit, Lua config and portal drop-in, `hyprland-switch`, and the scripts for a private test desktop and its benchmarks |
+| `trial/resize.py` | Screen size follows the viewer's window, host side: which viewer's size is in force, the limits, Hyprland's IPC for 0.55 and 0.57 (`test_resize.py`) |
+| `trial/resize.js` | The page's side: reports its video area in device pixels, shows the picture pixel for pixel when it is this window's size, times each change |
+| `tools/resize-test.mjs` | Screen size end to end in a test Chrome: time to a picture at the new size, frame gaps, keys and pointer during a change, CPU, two viewers, sharpness against `grim` |
+| `trial/deploy/pipewire-gst/build.sh` | Builds PipeWire 1.4's pipewiresrc with `patches/pipewire-1.4-gst-renegotiation.patch` into the user's GStreamer plugin folder |
 | `trial/motion_bench.py` | Host cost and frame rate while the pointer moves all the time (`host_bench.py` measures a still screen) |
 | `trial/signed_in.py` | Signs the host test tools in (`--password-file`) |
 | `trial/sender_ws.py` | Host program, WebCodecs version: capture, encode, frames over a WebSocket, host-side timing |
@@ -153,6 +157,18 @@ since. It needs Hyprland started with `AQ_HEADLESS_CURSOR_PLANE=1` and the aquam
 cast beside the usual one (`capture_keeper.py`); it opens when the first of them comes. The live desktop (0.57.2) has the
 patch but starts with `AQ_HEADLESS_CURSOR_PLANE=0`, so the cursor stays in the video there. `window.heliostat.measureCursorDistance()` and
 `measureShapeChange()` are the measurements (Run 29); "Measure input delay" only works with the cursor in the video.
+
+Screen size: the host's screen follows the viewer's window, so the picture is shown pixel for pixel. The page sends
+its video area in device pixels when it connects and 400 ms after the window last changed size (fullscreen and zoom
+included); the sender sets Hyprland's output to that size, rounded down to even numbers, between `--resize-min`
+(320x240) and `--resize-max` (3840x2160), keeping refresh rate, position and scale. The most recent viewer to connect
+or resize wins; the others get the picture scaled to their window. `--resize auto` (the default) turns it on only when
+pipewiresrc can follow a size change of the cast: PipeWire 1.5.81 or later, or 1.4 with our patch, built and installed
+for the user that runs the sender with `sh trial/deploy/pipewire-gst/build.sh patches/pipewire-1.4-gst-renegotiation.patch`
+(needs `gcc pkg-config curl patch libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libpipewire-0.3-dev`),
+and only with xdg-desktop-portal-hyprland 1.4.x: 1.5.0 (Arch) freezes the picture at the first size change.
+`--resize on` forces it (with stock 1.4 each change then ends the cast and opens a new one), `--resize off` and
+`?resize=0` on the page turn it off. `window.heliostat.resize` has the state and the time of each change.
 
 Datagrams: video goes over WebTransport datagrams by default (`--no-datagrams` turns it off), on UDP at the web
 server's port number, so the page's `connect-src 'self'` allows it. The page gets a one-time token over its signed-in
@@ -566,6 +582,35 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
   The sender does, so this needs nothing; `wpctl status` before that shows no sink.
 - Hyprland 0.57.2 logs `getConvertedColor: failed to get image description` on every frame of a headless output.
   Harmless here.
+- Changing the headless output's size at run time: Hyprland 0.55.2 takes `keyword monitor
+  HEADLESS-2,1600x900@120,0x0,1` on its IPC socket (about 1 ms, any size). 0.57 reads its config as Lua and has no
+  `keyword` command; the same is `eval hl.monitor({output = "HEADLESS-2", mode = "1600x900@120", position = "0x0",
+  scale = "1"})`, which Arch's 0.57.2 accepts (applied in 4 to 13 ms; `j/monitors` shows the old size for those
+  few milliseconds). A config reload or a restarted Hyprland
+  goes back to the configured size; the sender sets the size again after it finds a new cast.
+- xdg-desktop-portal-hyprland answers a change of the output's size by renegotiating the same PipeWire stream, and
+  sends its formats again every time it runs out of buffers ("Retrying screencopy" in its log).
+- xdg-desktop-portal-hyprland 1.5.0 (Arch, with Hyprland 0.57.2 and PipeWire 1.6.12) stops a cast for good at the
+  first size change of its output: the consumer gets new buffers and one frame, then the portal logs "Out of
+  buffers" about 20,000 times a minute and sends nothing. Every cast of that output stalls, other senders' too. It
+  is not pipewiresrc: our patched 1.4.2 and plain SHM into a `fakesink` stall the same way. 1.5.0 no longer
+  renegotiates when it runs out of buffers (`Screencopy.cpp`, the comment above "Retrying screencopy"); 1.4.1 did,
+  and with 1.4.1 the same changes work. `resize.py` keeps `--resize auto` off with 1.5.0.
+- pipewiresrc in PipeWire 1.4.x (Debian 13: 1.4.2) cannot follow a format change after the first: it forgets the
+  caps it accepts once negotiated and the stream dies with "unhandled format". Fixed upstream in 1.5.81 (commit
+  3c62d29a), which is what `patches/pipewire-1.4-gst-renegotiation.patch` carries. 1.4 already pushes new caps
+  downstream once it accepts them; `vapostproc` and the VA encoders then reconfigure, the encoder starting with a key
+  frame. Restarting pipewiresrc instead does not work: xdph renegotiates again at once and the restarts loop, and
+  Hyprland 0.55.2 crashed once in about 300 such restarts.
+- GStreamer loads a plugin from `~/.local/share/gstreamer-1.0/plugins` in place of the system's copy of the same
+  plugin; `gst-inspect-1.0 pipewiresrc` shows which file and version it uses.
+- A `<video>` that is `display: inline` at 100% height overflows the page by its line's descent, so a scrollbar
+  shows for a moment while the page loads and the window's content size changes under it. `webcodecs.html` makes it a
+  block and hides overflow. A ResizeObserver with `box: 'device-pixel-content-box'` gives the exact device-pixel size.
+- In the test Chrome on 3 Dec 2026, pointer lock from a CDP click on "Lock mouse" failed (`pointerlockerror`) with the
+  old page as well as the new; locked-mouse tests need another way to lock.
+- Truncating a file that `cat > file` has open does not move cat's write position: the next keys land after a run of
+  zero bytes. Count from the file's size before instead.
 
 ## Rules
 
