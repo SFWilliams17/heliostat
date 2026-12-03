@@ -694,9 +694,11 @@ class Session:
 
 
 async def websocket(request):
-    # heartbeat: a viewer that vanishes without closing (sleep, network gone) is noticed within about 10 s,
-    # so its session stops and any held keys are released.
-    ws = web.WebSocketResponse(compress=False, max_msg_size=0, heartbeat=5)
+    # heartbeat: a viewer that vanishes without closing (sleep, network gone) is noticed within about 15 s,
+    # so its session stops and any held keys are released. aiohttp closes the socket when a pong takes more than
+    # half the heartbeat; at 5 s that was 2.5 s, and a slow link's queue at the start of a cap (2.9 s at 1.5 Mbit/s)
+    # held the pong longer and dropped a viewer whose link was working.
+    ws = web.WebSocketResponse(compress=False, max_msg_size=0, heartbeat=10)
     await ws.prepare(request)
     transport = request.transport
     sock = transport.get_extra_info("socket") if transport else None

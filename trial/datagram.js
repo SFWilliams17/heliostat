@@ -25,12 +25,18 @@ const INPUT_BYTES = 1000;   // keep each input datagram under Chrome's datagram 
 const REORDER_MS = 60;
 const GIVE_UP_MS = 200;        // no packet of the frame for this long
 const GIVE_UP_MOST_MS = 3000;  // however slowly its packets come
+const INCOMING_QUEUE = 4096;   // datagrams Chrome may hold for the page (a key frame at 16 Mbit/s is about 120)
 
 export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
   const transport = new WebTransport(url);
   await transport.ready;
+  // Chrome keeps only this many datagrams the page has not read yet and drops the rest without a word; a page busy
+  // decoding for a few milliseconds can fall that far behind. Recorded, then raised.
+  const incomingDefault = transport.datagrams.incomingHighWaterMark;
+  try { transport.datagrams.incomingHighWaterMark = INCOMING_QUEUE; } catch { /* older Chrome */ }
   const writer = transport.datagrams.writable.getWriter();
-  const stats = { packets: 0, framesIn: 0, recovered: 0, lost: 0, late: 0, open: true, inputSent: 0, inputResent: 0 };
+  const stats = { packets: 0, framesIn: 0, recovered: 0, lost: 0, late: 0, open: true, inputSent: 0, inputResent: 0,
+    incomingDefault, incomingQueue: transport.datagrams.incomingHighWaterMark };
   const frames = new Map();      // frame id -> partial frame
   const complete = new Map();    // frame id -> { key, timestamp, bytes, at }
   let next = null;               // next frame id to hand on
