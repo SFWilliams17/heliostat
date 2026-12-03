@@ -8,8 +8,14 @@ so most of a slow spell went out starved.
 Passing fewer frames to the encoder lowers what it sends straight away, with no restart. FrameGate turns flow
 control's target into:
 - level: the bitrate the encoder is set for. It comes down only when the target stays far below it and is not
-  rising (under 0.4 of it for 4 s, or under 0.2 for 1 s), to twice the target, so a ramp back up has room; it goes
-  back to the full bitrate when the target passes it. A short slow spell costs no restart, a long one two.
+  rising (under 0.4 of it for 4 s, or under 0.2 for 1 s), to twice the target, so a ramp back up has room; when
+  the target passes it, it goes to twice the target again, or the full bitrate if that is less. A short slow spell
+  costs no restart; a long one costs one on the way down and one for each doubling on the way back. Straight back
+  to the full bitrate is one restart at most, but on a link that stays slow the target passes a lowered level
+  without the link having got any faster: the encoder's frames are then several times the size the link was
+  carrying, and the restart's key frame alone is a queue. Under a real 4 Mbit/s cap the level went round every
+  5 to 11 s, each round a freeze, and the target never got near what the link carries (docs/baseline.md, "Flow
+  control on a link that is too small").
 - a frame rate: target / what an encoded frame has really cost lately. Measured, not worked out from the encoder's
   budget: with fewer frames each one costs more (1.2 to 1.9 times its budget at 25 to 40 fps, Run 25), and how
   many frames the capture delivers moves with the picture (70 to 120 for a 60 fps film, Run 26).
@@ -50,7 +56,7 @@ class FrameGate:
         rising = target_kbps > self.target_kbps
         self.target_kbps = target_kbps
         if target_kbps > self.level_kbps:
-            self.level_kbps = self.max_kbps
+            self.level_kbps = min(self.max_kbps, target_kbps * 2)   # not straight to the full bitrate: see above
         keep = target_kbps / self.level_kbps
         self.low_since = (self.low_since or now) if keep < LOW_KEEP and not rising else None
         self.very_low_since = (self.very_low_since or now) if keep < VERY_LOW_KEEP and not rising else None
@@ -58,6 +64,10 @@ class FrameGate:
                 or (self.very_low_since is not None and now - self.very_low_since >= VERY_LOW_SECONDS)):
             self.level_kbps = max(self.min_kbps, min(self.max_kbps, target_kbps * 2))
             self.low_since = self.very_low_since = None
+        if self.level_kbps != old and self.frame_kbit:
+            # A frame's cost follows the level. Left to the running average, the first twenty or so frames after
+            # a change would be let through at the old cost: several times the target after a rise.
+            self.frame_kbit *= self.level_kbps / old
         return self.level_kbps if self.level_kbps != old else None
 
     def on_encoded(self, size, key):

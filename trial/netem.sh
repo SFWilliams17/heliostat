@@ -21,6 +21,11 @@
 #   slow      15 ms delay, capped at 4 Mbit/s
 #   tight     15 ms delay, capped at 1.5 Mbit/s
 #   spike     5 ms delay normally; a 400 ms stall every 10 s (runs in the foreground; Ctrl+C ends it)
+#   open      15 ms delay, no cap (slow and tight without their limit)
+#   squeeze <rate> [before] [hold] [after]
+#             15 ms delay throughout; no cap for <before> s (30), capped at <rate> (4mbit, 1500kbit) for <hold> s
+#             (60), no cap again for <after> s (60), then off. The queue is kept across each change. Prints the time
+#             of each change; runs in the foreground.
 set -e
 DEV=${DEV:-eth0}
 IFB=${IFB:-ifb0}
@@ -65,6 +70,21 @@ case "${1:-status}" in
       sleep 0.4
       change delay 5ms
     done ;;
+  open)    apply delay 15ms rate 1gbit limit 1000 ;;
+  squeeze)
+    # "rate 1gbit" stands for no cap: a netem change that names no rate keeps the old one.
+    apply delay 15ms rate 1gbit limit 1000 >/dev/null
+    trap 'clear; exit 0' INT TERM
+    echo "$(date +%s.%N) open"
+    sleep "${3:-30}"
+    change delay 15ms rate "${2:?squeeze needs a rate, for example 4mbit}" limit 1000
+    echo "$(date +%s.%N) limit $2"
+    sleep "${4:-60}"
+    change delay 15ms rate 1gbit limit 1000
+    echo "$(date +%s.%N) open"
+    sleep "${5:-60}"
+    clear
+    echo "$(date +%s.%N) off" ;;
   status) ;;
   *) echo "unknown profile: $1" >&2; exit 2 ;;
 esac
