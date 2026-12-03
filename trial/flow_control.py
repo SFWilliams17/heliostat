@@ -20,8 +20,11 @@ Decisions:
   measured partly before the queue began). The old rule cut
   by 0.7 every half second while the old queue drained, and one real queue took the target from 16000 to the floor.
 - The ramp back up is slow near the last link rate measured, and fast once the target is well past it with no
-  queue and the link has delivered well past it too (the link got faster, or the cap lifted). Fast from just past it overshot a real 4 Mbit/s cap by a quarter
-  every few seconds: the link rate measured while a queue drains is a little low.
+  queue and the link has delivered well past it too (the link got faster, or the cap lifted). Fast from just past
+  it overshot a real 4 Mbit/s cap by a quarter every few seconds: the link rate measured while a queue drains is a
+  little low.
+- Losses: frames given up with no queue to explain them cut the target, and the target at that cut is a ceiling
+  until frames stop being lost: on a lossy link a bigger frame is more packets and more of them lost.
 - Skipping: when the backlog passes a limit, stop sending changes (delta frames) and send a fresh key frame once
   the backlog has cleared, so the viewer jumps to the present instead of replaying the past. A skip is only worth
   it for a backlog well beyond what that key frame takes to send: on a slow link a skip for less ended in a key
@@ -33,7 +36,7 @@ Decisions:
 - Frames lost whole are never acknowledged; when nothing at all comes back for long enough they are counted as
   given up (see _give_up_stalled), so a skip cannot wait forever.
 
-The figures (shares, waits, steps) and why: docs/baseline.md, "Flow control that holds a small link".
+The figures (shares, waits, steps) and why: docs/baseline.md, "Flow control on a link that is too small".
 """
 import collections
 import time

@@ -358,20 +358,28 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
     share of the target, and then waits for a frame sent after it to arrive with no queue before cutting again
     (the queue the old rate built takes its time to drain). Cutting every half second meanwhile is what took the
     target from 16000 to the 500 floor in 5 s.
-  - The ramp back up goes 4% a step below 0.9 of the last link rate, 2% up to 1.1 of it, and 25% beyond (the cap
-    lifted). 4% near the link overshot it every few seconds and the queue swung to 100 to 400 ms.
+  - The ramp back up goes 4% a step below 0.9 of the last link rate, 2% up to 1.1 of it, and 25% beyond once the
+    acknowledgements also show the link delivering more than 1.1 of it (the cap lifted). 4% near the link overshot
+    it every few seconds and the queue swung to 100 to 400 ms; 25% as soon as the target alone passed 1.1 took it
+    from 790 to 1270 in a second at a 1.5 Mbit/s cap, since a queue shows only an acknowledgement later.
   - Losses: two frames given up within 2 s, with no queue or draining cut to explain them, cut the target by 30%
-    (at most once a second) and stop it rising; from 0.9 of the target at that cut up, the ramp is 2% a step with no
-    fast step, for 60 s. On a lossy link more bitrate is more packets a frame and more frames lost: the old rule (two
-    in one quarter-second tick) almost never fired, and the fast ramp between loss cuts swung the target from 500 to
-    12000. `test_flow_sim.py` loses packets, not whole frames, so it shows this.
+    (at most once a second). The target at that cut becomes a ceiling, lowered by each later loss cut and forgotten
+    after 10 s with no frame lost. On a lossy link more bitrate is more packets a frame and more frames lost: the old
+    rule (two in one quarter-second tick) almost never fired, the fast ramp between loss cuts swung the target from
+    500 to 12000, and a slow ramp past each cut kept a 3% loss link at 700 to 1000 kbit/s with three times the
+    freezes of staying at the floor. A ceiling kept for a fixed 60 s held a stream at 740 after a cap lifted.
+    `test_flow_sim.py` loses packets, not whole frames, so it shows this.
   - The jitter allowance on the queue threshold takes no samples above the threshold while a cut drains or frames
     are skipped: a queue building inflated it as fast as the queue grew, and no recut came. Left out at all times,
     a jittery link's allowance stayed too small and its jitter read as a queue.
   - At a cap of a tenth of the bitrate, the backlog limit (250 ms) is reached only after the oldest frame waited
     that long, and by then 16 Mbit/s has put 3 s in the queue. A brake skips at once when the oldest frame waits past
-    the threshold and less than half of what went out in 0.2 s came back. It only skips: for the target a queue
-    must show in the delay or the backlog.
+    the threshold and less than half of what went out in 0.2 s came back. It counts as a queue for the cut too,
+    except within 0.5 s of a reported loss (the stall below looks the same); without that the first cut at 1.5
+    Mbit/s came late, the queue reached 2.9 s and the viewer reconnected.
+  - The floor (the delay with nothing waiting, the lowest smoothed delay of the last 10 s) rises at most 5 ms a
+    second. Following the 10 s minimum at once, a viewer that connected inside a standing queue took it as the
+    floor, the floor rose with the queue, and a 3 s queue stood unseen for 50 s.
   - The page acknowledges frames in order, so a frame lost on its way holds every later acknowledgement until the
     page gives it up (60 to 200 ms). That stall looks exactly like a queue and like a very slow link (191 to 475
     kbit/s measured on a link with room). For 0.5 s after a reported loss, acknowledgements give no delay sample and
