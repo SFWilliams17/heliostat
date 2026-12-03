@@ -6,28 +6,18 @@
 // sign-in form; it is never printed. Give `cookie:<file>` instead to set an existing session cookie (its value in
 // the file) and skip the form. [spki-hash] (base64 SHA-256 of the certificate's public key) makes this Chrome
 // accept that one self-signed certificate and no other; leave it empty for a real certificate.
-import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { startChrome } from './test-chrome.mjs';
 
 const [url, passwordFile, profile, spki = '', label = ''] = process.argv.slice(2);
 if (!url || !passwordFile || !profile) throw new Error('usage: browser-check.mjs <url> <password-file> <profile-dir> [spki] [label]');
 const cookieMode = passwordFile.startsWith('cookie:');
 const secret = readFileSync(cookieMode ? passwordFile.slice(7) : passwordFile, 'utf8').trim();
 const port = 9334;
-const args = [`--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--mute-audio',
-  '--window-position=32,94', '--window-size=1157,1048',
-  // a window that others cover would count as hidden and show no frames
-  '--disable-features=CalculateNativeWinOcclusion', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'];
+const args = ['--window-position=32,94', '--window-size=1157,1048'];
 if (spki) args.push(`--ignore-certificate-errors-spki-list=${spki}`);
-const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [...args, 'about:blank'], { stdio: 'ignore' });
-
-let target;
-for (let i = 0; i < 50 && !target; i++) {
-  await sleep(200);
-  try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); } catch { /* starting */ }
-}
-if (!target) { chrome.kill(); throw new Error('Chrome did not start'); }
+const { chrome, target } = await startChrome({ profile, port, args });
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
 let nextId = 1;

@@ -21,6 +21,10 @@ Set by the owner on 29 Nov 2026, "for now":
   virtual keyboard and pointer protocols. Hyprland packages: Arch 0.57.2, Debian 13 backports 0.55.2, Ubuntu 26.04
   0.53.3.
 - Current Debian, Ubuntu and Arch.
+- The newest release of every component, not what a distribution happens to package (owner, 3 Dec 2026): Hyprland
+  and its libraries, the portals, PipeWire and WirePlumber, GStreamer, Mesa, Python packages. Build from source or
+  use a rolling distribution (Arch) where Debian is behind. The kernel is proxmini's own (containers share it) and is
+  not ours to change.
 - The main target is a headless GPU server, not someone's own desktop with a monitor (owner, 2 Dec 2026). So the
   aquamarine patch in `patches/` is part of the normal setup.
 - The host program stays in Python (owner, 2 Dec 2026). Do not propose a move to Rust.
@@ -48,6 +52,7 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/portal_capture.py` | Screen capture through the desktop portal (Hyprland, GNOME, KDE). The sender's default. |
 | `trial/capture_keeper.py` | One screen cast for the sender's whole life, shared by every viewer; each viewer adds its own encoder (`test_capture_keeper.py`) |
 | `trial/cast_cycles.py`, `trial/cast_exit_test.sh` | Count desktop crashes over many viewer connects and disconnects, and over many sender stops |
+| `trial/crash_recovery.py` | Crashes the live desktop under a connected viewer and times how long until it has video again |
 | `trial/idle_cost.py` | CPU of the sender, the desktop and the capture services, and GPU load, over a stretch of time |
 | `trial/web_auth.py` | HTTPS (self-signed or supplied certificate) and the password sign-in for the sender |
 | `trial/auth_test.py` | Checks every sign-in and socket rule against a running sender |
@@ -70,6 +75,8 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/flow_control.py` | Bitrate and frame skipping from the page's per-frame acknowledgements (`test_flow_control.py`) |
 | `trial/rate_trim.py` | Keeps a VA encoder's real output at its target: corrects for the real frame rate and for pictures that overshoot (`test_rate_trim.py`) |
 | `trial/frame_gate.py` | Flow control for a VA encoder: leaves frames out before it instead of changing its bitrate, which restarts its rate control (`test_frame_gate.py`) |
+| `trial/link_watch.py` | What really leaves the network interface each second, and the shaper's queue, for tests on a capped link |
+| `tools/congestion-run.sh`, `congestion-test.mjs`, `congestion-report.mjs` | One run with the link capped mid-stream: sender, link and viewer logged each second, then lined up |
 | `trial/datagram_transport.py` | Video over WebTransport datagrams: QUIC server, packets with XOR parity, the `heliostat-steady` window (`test_datagram_fec.py`) |
 | `trial/datagram.js` | The page's side: rebuilds frames from datagrams, hands them on in order, acknowledges or gives up each; sends input as datagrams |
 | `trial/audio_stream.py` | Desktop sound: capture through PipeWire's PulseAudio interface, Opus in 10 ms packets, the click player for the audio delay test (`test_audio_stream.py`) |
@@ -81,6 +88,7 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/mutter_capture.py` | Screen capture on GNOME through Mutter's own interface, no permission dialog (`--capture mutter`; the WebRTC sender always uses it) |
 | `trial/codec_bench.py` | GPU encoders compared on the same drawn clips: encode time, frame sizes, PSNR and SSIM; writes the streams for `tools/codec-decode.mjs` (Run 22) |
 | `tools/codec-decode.mjs` | Times WebCodecs decoding of those streams in a test Chrome on this PC |
+| `tools/test-chrome.mjs` | Starts every test Chrome: its own profile, clipboard allowed for every site, muted, keeps drawing when covered |
 | `README.md` | What Heliostat is, what is in and out of scope, the gaming bar (beat Wolf), open questions |
 | `docs/ROADMAP.md` | Features ranked by payoff against effort |
 | `docs/baseline.md` | Measurements. Every optimization adds a before and after number here. |
@@ -93,7 +101,9 @@ Sign-in: `sender_ws.py` serves HTTPS and needs a password. Set it once on the ho
 `--cert`/`--key` it makes a self-signed certificate in `~/.config/heliostat/tls/` on first start, which browsers warn
 about. `--insecure-http` turns TLS off, only for testing through an SSH forward to `localhost`. The GPU container has a
 generated test password in `~dev/.config/heliostat/test-password`; never print it. `tools/browser-check.mjs` signs in
-and streams in a separate test Chrome. The host test tools (`host_bench.py`, `host_probe.py`, `motion_bench.py`) sign in
+and streams in a separate test Chrome. Every tool that opens a test Chrome starts it with `startChrome` from
+`tools/test-chrome.mjs`, never with its own `spawn`: that allows the clipboard in the profile and through DevTools for
+every site, so no permission prompt ever appears on the owner's screen (owner, 3 Dec 2026). The host test tools (`host_bench.py`, `host_probe.py`, `motion_bench.py`) sign in
 with `--password-file`; run a second sender for them with `--insecure-http --bind 127.0.0.1 --port 8083` after
 `systemctl --user stop heliostat`, and start the service again afterwards. The clipboard test has its own sender setup in 480: code in
 `~dev/trial-clipboard`, port 8086, `--config-dir ~dev/.config/heliostat-clipboard` (a generated test password in
@@ -191,8 +201,19 @@ CPUs, 8 GB RAM, 40 GB disk, no GPU. It is separate from the `fleet-*` VMs, which
 
 ## GPU test container (proxmini)
 
-For anything that needs a GPU, use container 480 `heliostat-gpu` on the owner's Proxmox host `proxmini`. Proxmini also
-runs the owner's other services: create, change or delete only container 480, and nothing on the host itself.
+For anything that needs a GPU, use container 480 `heliostat-gpu` on the owner's Proxmox host `proxmini`, or a test
+container. Heliostat has no users yet, so nothing on 480 is live: test there freely (owner, 3 Dec 2026). Proxmini
+also runs the owner's other services (container 420 `llm` uses the same GPU): touch only Heliostat's own guests,
+480 and the test containers below, and nothing on the host itself beyond what this file allows.
+
+Test containers (owner, 3 Dec 2026: use as many VMs and containers on proxmini as it can carry). 9801 to 9805
+`heliostat-test-1` to `-5` are clones of 480 made on 1 Dec 2026 (Hyprland 0.55.2 in `/opt/aq-rn`, 4 cores, 3 GB,
+tag `heliostat-test`, no Tailscale), reached as root on the LAN with the same key, addresses in the SSH config
+(`heliostat-test-1` and so on; DHCP, so check `ssh proxmini pct exec <id> -- hostname -I` if one fails). New ones
+may be cloned from 480 with IDs from 9806 up and the same tag. Proxmini has 16 threads and about 15 GB free with
+420 running, so run three or four test containers at once, and stop them when idle. They share one GPU, so a
+timing measurement taken while another container encodes is noisy: take before and after back to back, and note
+what else was running.
 
 - Debian 13, 8 cores, 8 GB RAM, 24 GB disk, LAN address 192.0.2.13 (DHCP). Radeon 780M shared in through
   `dev0: /dev/dri/renderD128,gid=992` (992 is the container's `render` group). Starts only when asked (`onboot 0`).
@@ -237,11 +258,23 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 ### Testing bad connections
 
 - `trial/netem.sh <profile>` (as root in container 480) shapes outgoing traffic on eth0: `wifi`, `cable`, `mobile`,
-  `bad`, `burst`, `slow`, `tight`, `spike`, `off`. It needs `sch_netem` loaded on proxmini (`ssh proxmini modprobe
+  `bad`, `burst`, `slow`, `tight`, `spike`, `open`, `squeeze`, `off`. It needs `sch_netem` loaded on proxmini (`ssh proxmini modprobe
   sch_netem`; the owner allowed this for tests on 30 Nov 2026; unload with `modprobe -r sch_netem` after). `IN=1`
   shapes incoming traffic (input) the same way through an ifb device (`IN=only`: incoming alone), which also needs `ifb numifbs=0`, `act_mirred`,
   `cls_matchall` and `sch_ingress` loaded on proxmini (unload them after too). Shaping
   slows everything to and from 480, SSH included, so tell any other session using 480 first.
+- Run `netem.sh status` before measuring anything on 480: on 3 Dec a shaper (`delay 15ms rate 20Mbit`) was found
+  left on eth0 by an earlier session, adding 15 ms to everything including the live service.
+- Only `slow` (4 Mbit/s) and `tight` (1.5 Mbit/s) limit bandwidth. `netem.sh squeeze <rate> [before] [hold] [after]`
+  caps the rate in the middle of a stream and lifts it again, keeping the queue across each change (a netem change
+  that names no rate keeps the old one, so "no cap" is `rate 1gbit`). netem's queue here holds 1000 packets and
+  dropped none in any capped run: frames the page gives up on a capped link are late, not lost.
+- `tools/congestion-run.sh` (`S=<scratch> LABEL=x RATE=4mbit`) does one such run against a test sender on 8085
+  (unit `heliostat-congestion`, from `~dev/trial-congestion` with its own `--config-dir`), with `link_watch.py` and
+  the shaping as transient units so nothing is typed over SSH while the link is capped;
+  `tools/congestion-report.mjs <scratch>/runs/<label> --rows` prints it second by second. The sender's
+  `--stats-log` writes its figures each second.
+- `tools/net-profiles.sh` takes `TRIAL`, `UNIT`, `PORT` and `CONFIG` to use another copy of `trial/` than the live one.
 - `tools/net-profiles.sh` runs profiles in two or more modes (`MODES="--no-datagrams|--datagrams"`, default flow
   control off and on) against a test sender on 8084 (a transient user
   unit `heliostat-test`, so SSH returns at once), each scored by `tools/net-test.mjs` in a test Chrome with a session
@@ -304,7 +337,22 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 - The VA encoders shift timestamps by 1000 hours, like `x264enc`.
 - A test Chrome on this PC that other windows cover goes `document.visibilityState === 'hidden'`: the decoder keeps
   outputting every frame, but the video element drops them and the page's frame counts read 0. Before blaming the
-  stream, check visibility and `video.getVideoPlaybackQuality()`.
+  stream, check visibility and `video.getVideoPlaybackQuality()`. `net-test.mjs` and `congestion-test.mjs` start
+  Chrome with `--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows
+  --disable-renderer-backgrounding --disable-background-timer-throttling`, which keeps a covered window showing
+  frames (a minimized one still stops).
+- On the wire the stream costs about 1.4 times the video bitrate plus 0.5 Mbit/s (error correction, packet headers,
+  Tailscale; sound with the copy in each packet is about 0.3 Mbit/s of it). A 4 Mbit/s link has room for about
+  2.5 Mbit/s of video. At the 500 kbit/s floor the stream is still about 1.2 Mbit/s, so a 1.5 Mbit/s link has no
+  room for a key frame.
+- Flow control does not hold a link that is really too small (`docs/baseline.md`, Run
+  31). At the cap the target falls from 16000 to the 500 floor in 5 s, because it is cut every half second
+  while the queue the old bitrate built is still draining. Then every skip and every frame given up ends in a key
+  frame, and at a low target the key frames are the overload. The frame gate's level going straight back to the
+  full bitrate made it worse (an encoder restart every 5 to 11 s) and is fixed; the rest needs flow control's decisions
+  changed, not tuned.
+- A frame takes its size / the link's rate to arrive, and the page gives a frame up 200 ms after its first packet
+  whatever is still coming: 100 KB at 4 Mbit/s, 37 KB at 1.5. A key frame bigger than that never gets through.
 - In a bash script, `wait` with no arguments also waits for a background server it started. Wait on a PID.
 - Unpatched Hyprland cannot run with only a GPU render device. Its backend library (aquamarine, 0.11.0 to 0.16.0
   and main) builds its buffer allocator from a display device (`/dev/dri/card*`) or a parent compositor; its headless
@@ -349,12 +397,16 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
     stops the capture for both.
   - To see what `pipewiresrc` does, run with `GST_DEBUG=pipewiresrc:6` and count "disconnect capture" and
     "remove buffer" lines.
-- A Hyprland crash costs the desktop about 2 minutes, not seconds: `hyprland-headless.service` (copy in
-  `trial/deploy/`) has `Restart=on-failure`, but its `ExecStartPost` restart of `xdg-desktop-portal` hangs for the
-  whole 90 s start timeout the first time (the GTK portal backend does not answer), systemd then kills the new
-  Hyprland too, and only the second start works (seen 30 Nov twice and 2 Dec). Anything open on the desktop is lost.
-  Not fixed yet. The sender rides it out: it opens a new cast when the portal is back and a connected viewer gets its
-  picture again without reconnecting.
+- A Hyprland crash costs a viewer about 8 s of picture (since 3 Dec 2026; it was 2 minutes, `docs/baseline.md`,
+  Run 30). Anything open on the desktop is still lost. The 2 minutes came from
+  D-Bus: right after the crash the main portal asks D-Bus to start the GTK or Hyprland portal, that start fails (no
+  display yet, or the unit's quick retries used up), and D-Bus keeps the request open for 120 s, so everything that
+  needs that portal waits, and the unit's blocking portal restart ran into its 90 s start timeout and got the new
+  Hyprland killed. The fix: drop-ins that make both portals retry once a second for up to a minute
+  (`trial/deploy/xdg-desktop-portal-{gtk,hyprland}.service.d/`, installed in `~dev/.config/systemd/user/`), and a
+  `--no-block` portal restart in `hyprland-headless.service`. Keep both when the unit changes. The sender rides a
+  crash out: it opens a new cast when the portal is back and a connected viewer gets its picture again without
+  reconnecting. `trial/crash_recovery.py` measures it (each run crashes the live desktop).
 - When the sender exits it still ends the cast: it pauses, waits 0.3 s, then frees the buffers. 50 stops and kills in
   a row did not crash Hyprland (`trial/cast_exit_test.sh`). Restarting the sender is therefore safe; ending a cast in
   any other order is not.
@@ -393,7 +445,8 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   take "the newest instance" in `$XDG_RUNTIME_DIR/hypr` pick the wrong one too: the live instance is the one whose
   `hyprland.lock` names `wayland-1`.
 - A test Chrome needs `--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows
-  --disable-renderer-backgrounding`, or a window that others cover counts as hidden and shows no frames. While a
+  --disable-renderer-backgrounding` (in `tools/test-chrome.mjs`), or a window that others cover counts as hidden and
+  shows no frames. While a
   test has the pointer locked, the PC's real mouse moves it too.
 - Chrome ignores a CSS cursor picture larger than 128 CSS pixels and shows the fallback.
 - `motion_bench.py`'s `fps_sent` is not a video figure (it reads 100, the sound packets' rate, whatever the video

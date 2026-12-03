@@ -7,9 +7,9 @@
 // shape and screenshots of the page go to <out-dir>. [steps] is a comma-separated list, default all:
 // shapes, scale, distance, change, locked, video (the old mode: the input-delay test still finds the cursor).
 // SPOTS are stream pixels where the test desktop shows different cursors; change them for another desktop.
-import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { startChrome } from './test-chrome.mjs';
 
 const [url, passwordFile, profile, outDir, stepList = 'shapes,scale,distance,change,locked,video'] = process.argv.slice(2);
 if (!url || !passwordFile || !profile || !outDir) throw new Error('usage: cursor-test.mjs <url> <password-file> <profile-dir> <out-dir> [steps]');
@@ -18,19 +18,7 @@ const SPOTS = JSON.parse(process.env.SPOTS || '{"terminal":[960,540],"edge":[5,5
 const secret = readFileSync(passwordFile, 'utf8').trim();
 mkdirSync(outDir, { recursive: true });
 const port = 9337;
-const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [`--user-data-dir=${profile}`,
-  `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--mute-audio',
-  '--autoplay-policy=no-user-gesture-required',
-  // A window that other windows cover would count as hidden and show no frames.
-  '--disable-features=CalculateNativeWinOcclusion', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
-  '--window-position=40,60', '--window-size=1200,900', 'about:blank'], { stdio: 'ignore' });
-
-let target;
-for (let i = 0; i < 50 && !target; i++) {
-  await sleep(200);
-  try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); } catch { /* starting */ }
-}
-if (!target) { chrome.kill(); throw new Error('Chrome did not start'); }
+const { chrome, target } = await startChrome({ profile, port, args: ['--window-position=40,60', '--window-size=1200,900'] });
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
 let nextId = 1;

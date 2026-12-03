@@ -176,6 +176,250 @@ YouTube playing full screen throughout; a crash is a change of the private Hyprl
 | Sender killed (KILL) while a viewer watches | | 0 in 25 |
 
 The same Hyprland process ran from the first of the 100 cycles to the last exit round (about 40 minutes).
+## Run 31: flow control on a link that is too small (tailnet, proxmini, Hyprland), 3 Dec 2026
+
+The whole loop (the page's acknowledgements, `flow_control.py` choosing a target, `frame_gate.py` holding the VA
+encoder to it) against a link with less room than the 16 Mbit/s the sender wants. Run 25 set the target by hand on a
+clear link; this is the first run of the loop against a real limit.
+
+It does not work. On a link capped at 4 Mbit/s the stream falls to its 500 kbit/s floor within 5 s, never climbs
+back to what the link carries, and freezes about once every 4 s. At 1.5 Mbit/s it never settles at all. One cause
+was cheap to fix and is fixed here (the frame gate's level); the others are in how flow control decides, and are
+listed with a recommendation at the end.
+
+Setup: container 480, Hyprland 0.55.2 at 120 Hz, Big Buck Bunny full screen in Firefox with a black strip across it
+for the cursor test, a test sender on port 8085 with the live settings (`--encoder va --codec hevc --bitrate 16000`,
+datagrams, sound), a test Chrome on this PC over the tailnet. `tools/congestion-run.sh`: 30 s with no cap, 60 s
+capped, 60 s with no cap again, 15 ms of delay throughout (`netem.sh squeeze`). Logged each second: the sender's
+figures (`--stats-log`), what left the network interface and the shaper's queue (`link_watch.py`), and in the page the
+frames really put on screen and the waits between them (`congestion-test.mjs`). The input test (20 moves) ran once
+before the cap, 20 s and 46 s into it, and twice after. One run per column; each run is a different stretch of
+film. A first deployed run at 4 Mbit/s is left out: the test Chrome was covered by another window and stopped
+drawing, so it counted no frames shown.
+
+A shaper was found already on 480's network when this started (`delay 15ms rate 20Mbit`, left by an earlier
+session, nobody using it). It was removed before the first run. Anything measured on 480 while it was there had
+15 ms more delay each way out and a 20 Mbit/s ceiling.
+
+### What the stream costs on the wire
+
+With no cap, 14 to 15 Mbit/s of video left the interface as 20 to 21 Mbit/s. Across the runs the wire carries about
+1.4 times the video (one parity packet per five, packet headers, Tailscale) plus about 0.5 Mbit/s that does not
+shrink with the video; sound is about 0.3 Mbit/s of that (96 kbit/s of Opus in 100 packets a second, each with a
+copy of an earlier packet and about 150 bytes of headers). So a 4 Mbit/s link has room for about 2.5 Mbit/s of
+video, and at the 500 kbit/s floor the stream still needs about 1.2 Mbit/s.
+
+### A 4 Mbit/s cap for 60 s
+
+| | Deployed | Frame gate fix | Frame gate fix, repeat | Other history's flow control |
+|---|---|---|---|---|
+| Video sent, after the first 10 s | 1.06 Mbit/s | 1.37 | 1.32 | 1.79 |
+| On the wire, of 4.0 | 2.16 | 2.46 | 2.39 | 3.00 |
+| Flow control's target, average (range) | 746 (500 to 1992) | 1118 (500 to 3031) | 1204 (500 to 3086) | 1701 (500 to 2671) |
+| Frames shown a second, after the first 10 s | 52 | 53 | 53 | 47 |
+| Freezes over 250 ms, whole 60 s | 16 | 6 | 8 | 4 |
+| Longest wait between frames | 2.8 s | 3.2 s | 5.7 s | 3.9 s |
+| Frames given up by the page | 18 | 12 | 20 | 13 |
+| Frames skipped for the backlog | 379 | 419 | 600 | 188 |
+| Key frames sent | 50 | 46 | 40 | 21 |
+| Encoder level changes (each a restart) | 16 | 12 | 11 | 7 |
+| Input to display, median (95th), at 20 s | 49 ms (368), 1 of 20 missed | 54 (687) | 42 (59), 1 missed | 45 (138), 3 missed |
+| The same at 46 s | 47 (537), 1 missed | 59 (274) | 52 (82), 1 missed | 63 (109) |
+| Last second with a freeze, a skip or a frame given up | 57 | 60 | 53 | 18 |
+
+Before the cap, input to display was 39 to 53 ms median (95th percentile 49 to 151) in these runs, which includes
+the shaper's 15 ms; with no shaper at all it was 22 to 26 ms (27 to 33).
+
+"Other history's flow control" is `flow_control.py`, `frame_gate.py` and `rate_trim.py` from the `src/` history that
+this checkout's `origin/main` points at (commits 4c30a850 and 6519e5e5 there), dropped into this branch's sender in
+a test folder with the two calls they need (`give_up_stalled`, and `on_done` for a frame given up). It was measured
+to see whether that work holds on a real link; it is not part of this branch.
+
+What happens in the deployed version, second by second:
+
+- The first 5 s go the same way in every run. The target is cut by 0.7 every half second while the
+  acknowledgements are late: 16000, 11200, 5487, 2688, 1316, then 921, or 644 and 500. The lateness it reacts to is
+  the queue the old bitrate built, which takes seconds to drain however low the target goes, so the cuts stop only
+  near the floor. The picture stops for 0.6 to 5.7 s.
+- The frame gate lowers the encoder's level to twice the target (2632 at first, later 1000 to 1854). The target then climbs 8 percent
+  every half second, passes the level after about 5 s, and the level went straight back to 16000: an encoder
+  restart whose key frame and first frames are sized for 16 Mbit/s. That is a queue at once, the target is cut to
+  500 again, a second later the level drops again. One round every 5 to 11 s, each with a freeze of 0.2 to 2.8 s.
+  The target never passed 2.0 Mbit/s, so the link's real limit was never reached.
+- Whenever a frame is skipped or given up, a key frame follows, often 2 to 4 in one second. At a target of 500
+  kbit/s those seconds went out at 2 to 3 Mbit/s: the key frames are the overload, and they cause the next skip.
+- The shaper dropped no packet in any run (its queue holds 1000 packets). Every frame the page gave up was late,
+  not lost: the page gives a frame up 200 ms after its first packet, and 200 ms of a 4 Mbit/s link is 100 KB.
+
+The fix made here: when the target passes a lowered level, the level goes to twice the target (or the full bitrate
+if that is less), not straight to the full bitrate, and the gate's measure of what a frame costs is scaled with the
+level at each change. The other history made the same change after seeing the level go round every 9 s. It removes
+the restart at 16 Mbit/s. In three runs freezes went from 16 to 6, 8 and 4, restarts from 16 to 12, 11 and 8, and
+video sent from 1.06 to 1.37, 1.32 and 1.38 Mbit/s; frames given up did not clearly improve (18 against 12, 20 and
+11). The third run (target 1264 on average, 37 frames shown a second, longest wait 2.9 s, 21 key frames, input 58
+and 67 ms median with 95th percentiles of 143 and 133) is not in the table because a compile ran beside it; see
+"Other work on 480" below. It does not make the loop
+work: each doubling is still a restart with a key frame, and about half of them still end in the cuts to the floor.
+
+The other history's flow control gets further. After two collapses in the first 18 s (the same cuts to the floor,
+with waits of 3.1 and 3.9 s) it held from 19 s to the end of the cap: the target climbed back, the encoder's level
+went up twice (at 22 and 26 s) and then did not change again, and from 26 s the target moved between 1.2 and 2.7
+Mbit/s in a sawtooth, 1.6 to 4.0 Mbit/s on the wire. No frame was skipped or given up, 23 to 82 frames were shown a
+second, and no wait passed 180 ms.
+
+### A 1.5 Mbit/s cap for 60 s
+
+| | Deployed | Frame gate fix | Other history's flow control |
+|---|---|---|---|
+| Video sent, after the first 10 s | 0.62 Mbit/s | 0.62 | 0.58 |
+| On the wire, of 1.5 | 1.48 | 1.47 | 1.46 |
+| Flow control's target, average (range) | 509 (500 to 687) | 516 (500 to 687) | 532 (500 to 687) |
+| Waiting in the shaper's queue, average (most) | 465 ms (2252) | 388 (1706) | 677 (3343) |
+| Frames shown a second, after the first 10 s | 33 | 28 | 42 |
+| Freezes over 250 ms, whole 60 s | 13 | 8 | 3 |
+| Longest wait between frames | 9.9 s | 11.1 s | 18.7 s |
+| Frames given up by the page | 39 | 41 | 14 |
+| Frames skipped for the backlog | 1922 | 2261 | 517 |
+| Key frames sent | 61 | 56 | 17 |
+| Input to display, median (95th), at 20 s | 88 ms (531) | 67 (278) | 52 (616), 7 of 20 missed |
+| The same at 46 s | 251 (745), 5 missed | 216 (311), 14 missed | 104 (706) |
+
+No version works here, and no flow control could with the stream as it is: at its floor the stream fills the link
+(1.46 to 1.48 of 1.5 Mbit/s on the wire), so there is nothing left to cut and every key frame is a queue of half a
+second or more. Runs 15 and 17 passed this profile at 8 Mbit/s at most, before sound existed and before the frame
+gate; full-screen film with sound does not fit.
+
+### When the cap lifts
+
+| | Deployed | Frame gate fix | Other history's flow control |
+|---|---|---|---|
+| Target back at 16000, after 4 Mbit/s | 17 s | 15, 11 and 19 s | 12 s |
+| The same, after 1.5 Mbit/s | 18 s | 20 s | 20 s |
+| Sending as much as before the cap (10 s average within 10 percent), after 4 / 1.5 Mbit/s | 15 / 21 s | 10, 8 and 15 / 14 s | 9 / 15 s |
+| Encoder level changes on the way up | 1 | 2 to 4 | 2 to 4 |
+| Freezes over 250 ms | 0 | 1 (1.7 s, after 1.5 Mbit/s) | 0 |
+
+The climb is flow control's fixed ramp, 8 percent every half second, so the time depends on how low the target was.
+There is nothing to overshoot on a clear link and nothing did: no queue, no skipped frame. During the climb the gate
+lets 15 to 55 frames a second through until the target passes about 7 Mbit/s. The frame gate fix trades the single restart
+straight to 16 Mbit/s for one restart at each doubling, which is what it has to do while the link's limit is unknown.
+Input to display was back at 39 to 43 ms (47 to 53) in the last test of every run. The one or two frames given up in
+the last second of each run are the shaper being removed.
+
+### Connecting on a link that is already capped
+
+`tools/net-profiles.sh` with the live settings: the profile is applied before the page connects, 6 s warm-up, 20 s
+of samples, then the input test. One run per row. `slow` and `tight` are the only profiles in `netem.sh` that limit
+bandwidth; `spike` is a stall and the others are delay and loss, which Runs 15 to 20 cover.
+
+| Profile | Version | Frame rate | Arriving video | Gaps over 250 ms (over 1 s) | Frames given up | Target at the end | Move to on screen, median (95th) | Moves missed |
+|---|---|---|---|---|---|---|---|---|
+| lan | deployed | 81 fps | 14.0 Mbit/s | 0 | 0 | 16000 | 84 ms (119) | 0 |
+| slow | deployed | 33 fps | 0.82 Mbit/s | 11 (0) | 15 | 500 | 55 ms (540) | 1 |
+| tight | deployed | 60 fps | 0.50 Mbit/s | 5 (1) | 6 | 500 | 272 ms (280) | 16 |
+| slow | frame gate fix | 47 fps | 1.44 Mbit/s | 3 (0) | 8 | 500 | 50 ms (74) | 0 |
+| tight | frame gate fix | 32 fps | 0.63 Mbit/s | 9 (0) | 3 | 500 | 168 ms (610) | 12 |
+| slow | frame gate fix, again | 56 fps | 1.75 Mbit/s | 1 (0) | 1 | 500 | 43 ms (263) | 1 |
+| tight | frame gate fix, again | 45 fps | 0.65 Mbit/s | 2 (0) | 6 | 500 | 120 ms (310) | 2 |
+
+The deployed rows were taken before the test Chrome was told to keep drawing when covered by another window; their
+frame rates may be low for that reason, and the lan row's input figure is out of line with every other clear-link
+test here (22 to 26 ms) and should not be used. The gaps count frames arriving, which that does not affect. Runs 15
+and 17 had these two profiles at 54 to 58 fps with no gaps, at 8 Mbit/s at most, with no sound and the encoder's
+bitrate changed directly.
+
+### Other work on 480 during the last runs
+
+Another session built Hyprland 0.57.2 and then GCC 15.3.0 on 480 (at `nice -n 19`, 4 jobs) while these tests ran.
+By the clock: its downloads (00:38 to 00:39 UTC) fell in the 1.5 Mbit/s run with the frame gate fix, mostly
+incoming, which the shaper does not touch. Its first compile (00:43 to 00:48) covered the last 10 s of the cap and
+the climb of the second 4 Mbit/s run with the fix, and the first pair of `slow` and `tight` rows with the fix. The
+GCC compile (from about 00:52, load average 5) covered the third 4 Mbit/s run and the second pair of rows. During
+that third run the encoder's 95th percentile was 7.5 ms against 5.6 to 6.0 in the quiet runs, with one second at
+15.5 ms. The encoder runs on the GPU, and the figures of the runs with a compile beside them fall inside the range
+of the quiet ones, so they are kept and marked rather than run again. The deployed runs and the other history's
+runs were all quiet.
+
+### Does the loop work
+
+- Does it settle under the limit: under, yes, far under. At 4 Mbit/s the deployed version uses about half the
+  link and sends less than half the video the link has room for. It does not settle: something
+  goes wrong every few seconds to the end of the cap.
+- Does it oscillate: yes. Deployed, the target goes 500 to about 1000 to 2000 and back to 500 every 5 to 11 s.
+- Does it overshoot on the way back up: no, not when the cap is gone. Under the cap every climb ends in a collapse
+  to the floor instead of a small step back.
+- Does the encoder restart when it should not: yes, 16 times in 60 s deployed (12, 11 and 8 with the fix), and the trim
+  changed the encoder's figure up to 4 more times under the cap in windows where no frame was left out.
+
+What is still wrong after the frame gate fix, in order of how much it costs:
+
+1. The cut does not wait for its own effect. It repeats every half second on readings from frames sent before the
+   last cut, so one real queue takes the target from 16000 to 500.
+2. A key frame is treated as a queue. It takes its size / the link's rate to arrive, the frames behind it wait that
+   long, and flow control reads that as congestion and as a backlog to skip for, which asks for another key frame.
+3. Key frames are asked for too freely: by the page over the WebSocket and by its datagram for the same lost
+   frame, again for losses that the key frame already on its way will cure, and by every level change.
+4. The page gives a frame up 200 ms after its first packet even while its packets are still coming.
+5. The floor is too high for 1.5 Mbit/s: 0.5 Mbit/s of video is 1.2 Mbit/s on the wire.
+
+Options:
+
+- A. Bring over the other history's flow control (its `flow_control.py`, `frame_gate.py`, `rate_trim.py`,
+  `start_rate.py`, the page's give-up rule, and its simulator `test_flow_sim.py`). It already answers 1, 2 and 4,
+  it dropped into this sender with two added calls, and on the real 4 Mbit/s link it was the only version that
+  settled. It still collapses to the floor twice in the first 18 s and does nothing for 1.5 Mbit/s.
+- B. Fix 1 to 4 again on this branch. Each is small alone (items 3 and 4 are a few lines), but together they are the
+  same redesign, done twice.
+- C. For links under about 2 Mbit/s, a separate piece of work whichever way the rest goes: drop the second copy
+  of each sound packet when the target is low, a lower floor with a lower frame rate, and key frames spread over
+  several frames or sized to the link.
+
+Recommended: A, then measure again with `tools/congestion-run.sh`, then decide on C. The first seconds after a cap
+(the 16000 to 500 fall) are the next thing to fix in either history: cut once to what the acknowledgements show the
+link delivering, then wait for frames sent after the cut before cutting again.
+
+Not covered: a cap between 4 and 16 Mbit/s, a cap with loss or jitter on top, the WebSocket path, H.264, x264.
+
+## Run 30: desktop recovery after a Hyprland crash (proxmini, Hyprland 0.55.2), 3 Dec 2026
+
+What it measures: how long a connected viewer has no picture when the desktop crashes. `trial/crash_recovery.py`
+keeps one signed-in viewer on a test sender (port 8087, this branch's `trial/`, H.264 on the VA encoder), waits
+for 10 s of steady video, sends the live `hyprland-headless` unit's main process signal 11, and times the kill to
+the unit being active again and to the first frame after the gap. The viewer stayed connected throughout (the
+sender opens a new screen cast by itself). A GCC build was running on 4 of the container's 8 cores at the time.
+
+| | Crash 1 | Crash 2 | Crash 3 | Hyprland starts per crash |
+|---|---|---|---|---|
+| Before: kill to video again | 121.8 s | 121.3 s | 121.4 s | 2 |
+| After: kill to video again | 8.0 s | 8.0 s | 7.9 s | 1 |
+
+Why it took 2 minutes (the journal, every crash here and the four earlier ones on 30 Nov and 2 Dec):
+
+1. Hyprland dies, and the GTK portal (`xdg-desktop-portal-gtk`) and the Hyprland portal (`-hyprland`) lose their
+   display and exit.
+2. The main portal, `xdg-desktop-portal`, is still running and at once asks D-Bus to start one of them again. That
+   start fails: the GTK portal finds no display, and the Hyprland portal has used its five quick retries (0.1 s
+   apart) before the new Hyprland exists, so systemd refuses to start it ("Start request repeated too quickly").
+   D-Bus is not told and keeps the request open for its `service_start_timeout` of 120 s; every later request for
+   that portal waits behind it. Which portal it hits varies (the GTK one in crash 1, the Hyprland one in 2 and 3).
+3. The unit's `ExecStartPost=systemctl --user restart xdg-desktop-portal` waited for the new main portal, which
+   waited for that request. At the unit's 90 s start timeout systemd killed the new Hyprland, started it again, and
+   that start came after D-Bus's 120 s were up. "Failed to activate service ...: timed out
+   (service_start_timeout=120000ms)" appears exactly 120 s after each crash.
+
+The crash sent by hand on 30 Nov 05:05 recovered at once because neither portal was running then.
+
+The fix, all on the systemd side (copies in `trial/deploy/`):
+
+- Drop-ins for both portals (`xdg-desktop-portal-gtk.service.d/restart.conf`,
+  `xdg-desktop-portal-hyprland.service.d/restart.conf`): restart on failure once a second, up to 60 times in 2
+  minutes. Each portal now comes up as soon as the new Hyprland does, which answers the open D-Bus request.
+- `hyprland-headless.service`: the portal restart is `--no-block`, so it can never hold up the unit or get the new
+  Hyprland killed again, and `reset-failed` covers the GTK portal too.
+
+Where the 8 s go: 5 s waiting for a forked Hyprland child that hangs on exit (`TimeoutStopSec=5`), 2 s
+`RestartSec`, then about 0.5 s until Hyprland and both portals are up and 0.5 s until the new cast delivers frames.
+The first 7 s could shrink with shorter values, at the cost of less time for a normal clean stop; not changed here.
 
 ## Run 29: local cursor, the browser draws the pointer (proxmini, a private Hyprland, test Chrome on this PC), 2 Dec 2026
 
