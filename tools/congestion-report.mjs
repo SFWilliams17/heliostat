@@ -75,15 +75,17 @@ const summary = phases.map(([name, from, to]) => {
 });
 
 // Steady after the cap: the first second from which, for the next 10 s, the shaper's queue stays under 100 ms and
-// no wait between shown frames passes 250 ms. Back after it lifts: the target at its top again, and the first
+// no wait between shown frames passes 250 ms. That can be a calm spell between two bad ones, so also: the last
+// second under the cap with a wait over 250 ms, a frame given up or a frame skipped. Back after it lifts: the target at its top again, and the first
 // second from which 10 s of video average 90 percent of what went out before the cap.
-let steady = null, targetBack = null, rateBack = null;
+let steady = null, lastTrouble = null, targetBack = null, rateBack = null;
 if (limit) {
   const cappedRows = rows.filter((x) => x.s >= 0 && x.s < lifted - t0);
   for (const r of cappedRows) {
     const next = rows.filter((x) => x.s >= r.s && x.s < r.s + 10 && x.s < lifted - t0);
     if (next.length >= 10 && next.every((x) => (x.queueMs ?? 0) < 100 && (x.gap ?? 0) <= 250)) { steady = r.s; break; }
   }
+  for (const r of cappedRows) if ((r.gap ?? 0) > 250 || r.lost > 0 || r.skipped > 0) lastTrouble = r.s;
   const beforeSent = avg(rows.filter((x) => x.s < 0 && x.s >= -20).map((x) => x.sent));
   const top = max(rows.map((x) => x.target));
   const after = rows.filter((x) => x.s >= lifted - t0);
@@ -96,12 +98,12 @@ if (limit) {
 }
 
 if (flags.includes('--json')) {
-  console.log(JSON.stringify({ meta: meta[0], capKbps, cappedFor: lifted - t0, steady, targetBack, rateBack, summary }));
+  console.log(JSON.stringify({ meta: meta[0], capKbps, cappedFor: lifted - t0, steady, lastTrouble, targetBack, rateBack, summary }));
 } else {
   console.log(meta[0]);
   console.log(`cap ${capKbps} kbit/s for ${(lifted - t0).toFixed(0)} s; this PC's clock is ${pcBehind.toFixed(2)} s behind the host's`);
   for (const p of summary) console.log(JSON.stringify(p));
-  console.log(`steady ${steady} s after the cap; target at its top ${targetBack} s after it lifts; sending as before ${rateBack} s after it lifts`);
+  console.log(`steady ${steady} s after the cap, last trouble at ${lastTrouble} s; target at its top ${targetBack} s after it lifts; sending as before ${rateBack} s after it lifts`);
   for (const x of log.filter((l) => l.text.startsWith('bitrate:'))) console.log(`${(x.t - t0).toFixed(1).padStart(7)}  ${x.text}`);
 }
 if (flags.includes('--rows')) {
