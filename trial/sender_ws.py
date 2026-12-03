@@ -40,6 +40,7 @@ import web_auth  # noqa: E402
 from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
 from frame_gate import KEEPALIVE_GATED_MS, KEEPALIVE_MS, FrameGate  # noqa: E402
 from rate_trim import WINDOW_SECONDS, RateTrim  # noqa: E402
+import resize  # noqa: E402
 
 try:
     from datagram_transport import DatagramServer  # needs aioquic
@@ -99,9 +100,10 @@ CAPS = {"va": "video/x-raw(memory:VAMemory),format=NV12"}
 class Session:
     """One viewer: an encoder behind the shared capture, and a WebSocket."""
 
-    def __init__(self, ws, loop, args, keeper, datagrams=None, viewer_codecs=(), local_cursor=False):
+    def __init__(self, ws, loop, args, keeper, datagrams=None, viewer_codecs=(), local_cursor=False, resizer=None):
         self.ws = ws
         self.keeper = keeper
+        self.resizer = resizer  # the screen's size follows the viewers' windows (resize.py)
         self.branch = None
         self.enc = None
         self.generation = 0
@@ -205,6 +207,17 @@ class Session:
             except Exception as error:  # the page then keeps its own arrow
                 print(f"cursor: not available: {error}", flush=True)
                 self.cursor = None
+        if self.keeper.size:
+            self.on_screen_size(*self.keeper.size)
+        if self.resizer:
+            self.resizer.add(self, self.send_json)
+
+    def on_screen_size(self, width, height):
+        """The captured screen changed size (resize.py): input and the cursor watcher work in its pixels."""
+        if self.input:
+            self.input.width, self.input.height = width, height
+        if self.cursor:
+            self.cursor.width, self.cursor.height = width, height
 
     def attach_capture(self):
         """Put this viewer's encoder behind the shared capture. Called with capture_lock held."""
@@ -231,6 +244,7 @@ class Session:
         probe(self.enc, "src", both, self.stage_probe, "encoded")
         if self.trim_wanted or self.gate:
             probe(self.enc, "sink", Gst.PadProbeType.BUFFER, self.on_offered)
+        self.keeper.size_listeners.append(self.on_screen_size)
         self.silent_seconds = 0
         self.keeper.start(self.branch)
 
@@ -239,6 +253,8 @@ class Session:
         for pad, probe_id in self.probes:
             pad.remove_probe(probe_id)
         self.probes = []
+        if self.on_screen_size in self.keeper.size_listeners:
+            self.keeper.size_listeners.remove(self.on_screen_size)
         if self.branch is not None:
             self.keeper.detach(self.branch)
         self.pipe = self.branch = self.enc = self.sink = None
@@ -257,6 +273,9 @@ class Session:
             except Exception as error:  # the desktop or its portal is not back yet
                 print(f"capture: no screen cast yet: {error}", flush=True)
                 self.detach_capture()
+                return
+        if self.resizer:  # a restarted desktop starts at its configured size
+            self.resizer.reapply()
 
     def stop(self):
         if self.stats_timer:
@@ -271,6 +290,8 @@ class Session:
         with self.capture_lock:
             self.stopped = True
             self.detach_capture()
+        if self.resizer:
+            self.resizer.forget(self)
         if self.audio:
             self.audio.stop()
             self.audio = None
@@ -320,6 +341,11 @@ class Session:
         if kind == "ping":  # round trip over the same socket as video and input
             asyncio.ensure_future(self.ws.send_str(json.dumps({"type": "pong", "t": message.get("t")})))
             return
+        if kind == "size":  # the page's video area in device pixels: the screen follows it (resize.py)
+            if self.resizer:
+                self.loop.run_in_executor(None, self.resizer.request, self,
+                                          int(message["width"]), int(message["height"]))
+            return
         if kind == "cursorwatch":  # the page wants the pointer's position (locked mouse, or a measurement)
             if self.cursor:
                 self.cursor.watch_position(message.get("on"))
@@ -328,7 +354,7 @@ class Session:
             return
         if kind == "pointer":
             received = time.monotonic_ns()
-            self.input.move_to(message["x"], message["y"])
+            self.input.move_to(message["x"], message["y"], message.get("w"), message.get("h"))
             if message.get("probe"):
                 with self.lock:
                     self.probe = {"x": int(message["x"]), "y": int(message["y"]), "received": received,
@@ -694,7 +720,8 @@ async def websocket(request):
     local_cursor = (args.cursor == "local" and request.query.get("cursor") == "local"
                     and "capture_hidden" in request.app and CursorWatcher is not None)
     keeper = request.app["capture_hidden"] if local_cursor else request.app["capture"]
-    session = Session(ws, asyncio.get_running_loop(), args, keeper, datagrams, viewer_codecs, local_cursor)
+    session = Session(ws, asyncio.get_running_loop(), args, keeper, datagrams, viewer_codecs, local_cursor,
+                      request.app.get("resizer"))
     try:
         session.start()
         if datagrams is not None:
@@ -729,6 +756,10 @@ async def clipboard_script(_request):
 
 async def cursor_script(_request):
     return web.FileResponse(HERE / "cursor.js", headers={"Content-Type": "text/javascript"})
+
+
+async def resize_script(_request):
+    return web.FileResponse(HERE / "resize.js", headers={"Content-Type": "text/javascript"})
 
 
 async def input_script(_request):
@@ -778,6 +809,12 @@ def main():
     parser.add_argument("--cursor", choices=["video", "local"], default="video",
                         help="video: the cursor is part of the picture; local: a page opened with ?cursor=local "
                              "draws it itself and the capture leaves it out (cursor.py; needs a cursor plane)")
+    parser.add_argument("--resize", choices=["auto", "on", "off"], default="auto",
+                        help="set the desktop's screen to the size of the viewer's window (resize.py; Hyprland). auto: "
+                             "on when pipewiresrc can follow a size change (PipeWire 1.5.81 or later, or the patched 1.4)")
+    parser.add_argument("--resize-min", default="x".join(map(str, resize.MIN_SIZE)), help="smallest screen, WxH")
+    parser.add_argument("--resize-max", default="x".join(map(str, resize.MAX_SIZE)), help="largest screen, WxH")
+    parser.add_argument("--resize-output", default="", help="Hyprland output to resize (default: the first)")
     parser.add_argument("--wayland-display", default="",
                         help="compositor socket to inject input into (default: $WAYLAND_DISPLAY)")
     parser.add_argument("--encoder", choices=sorted(ENCODERS), default="x264",
@@ -818,6 +855,10 @@ def main():
         # Viewers who draw the cursor themselves need a cast without it. Opened when the first of them comes.
         app["capture_hidden"] = CaptureKeeper(args, convert, caps, KEEPALIVE_MS, CURSOR_HIDDEN)
 
+    resizer = resize.make_resizer(args)
+    if resizer:
+        app["resizer"] = resizer
+
     async def close_capture(_app):
         for name in ("capture", "capture_hidden"):
             if name in _app:
@@ -839,6 +880,7 @@ def main():
                     web.get("/audio.js", audio_script), web.get("/audio-worklet.js", audio_worklet_script),
                     web.get("/clipboard.js", clipboard_script),
                     web.get("/cursor.js", cursor_script),
+                    web.get("/resize.js", resize_script),
                     web.get("/ws", websocket)])
     scheme = "https" if ssl_context else "http"
     web.run_app(app, host=args.bind, port=args.port, ssl_context=ssl_context,

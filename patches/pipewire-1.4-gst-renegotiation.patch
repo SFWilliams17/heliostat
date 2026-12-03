@@ -1,0 +1,60 @@
+pipewiresrc (PipeWire 1.4.x): follow a format change from the producer instead of failing.
+
+Why: when the desktop's output changes size, xdg-desktop-portal-hyprland renegotiates the same PipeWire stream with
+the new size (and re-sends its formats whenever it runs out of buffers). pipewiresrc 1.4.x forgets the caps it can
+accept once the first format is agreed (possible_caps = NULL), so any later format fails with "unhandled format" and
+the stream dies. Upstream fixed this in commit 3c62d29a ("gstpipewiresrc: Fix re-linking", 25 Mar 2025), released in
+1.5.81 and so in 1.6; Debian 13 ships 1.4.2. This is that commit, plus two things:
+- the keepalive's last buffer is dropped on a format change, so a picture of the old size is never resent under the
+  new caps;
+- the connect-error path releases the caps it keeps instead of leaking them.
+create() in 1.4.x already pushes new caps downstream when the format changes, so nothing else is needed.
+
+Build and install for one user: trial/deploy/pipewire-gst/build.sh (Heliostat).
+
+--- a/src/gst/gstpipewiresrc.c
++++ b/src/gst/gstpipewiresrc.c
+@@ -982,7 +982,7 @@
+   GST_DEBUG_OBJECT (basesrc, "connect capture with path %s, target-object %s",
+                     pwsrc->stream->path, pwsrc->stream->target_object);
+ 
+-  pwsrc->possible_caps = possible_caps;
++  gst_caps_replace (&pwsrc->possible_caps, possible_caps);
+   pwsrc->negotiated = FALSE;
+ 
+   enum pw_stream_flags flags;
+@@ -1019,7 +1019,6 @@
+   }
+ 
+   negotiated_caps = g_steal_pointer (&pwsrc->caps);
+-  pwsrc->possible_caps = NULL;
+   pw_thread_loop_unlock (pwsrc->stream->core->loop);
+ 
+   if (negotiated_caps == NULL)
+@@ -1068,7 +1067,7 @@
+ connect_error:
+   {
+     g_clear_pointer (&pwsrc->caps, gst_caps_unref);
+-    pwsrc->possible_caps = NULL;
++    gst_caps_replace (&pwsrc->possible_caps, NULL);
+     GST_DEBUG_OBJECT (basesrc, "connect error");
+     pw_thread_loop_unlock (pwsrc->stream->core->loop);
+     return FALSE;
+@@ -1092,6 +1091,9 @@
+ 
+   pw_peer_caps = gst_caps_from_format (param);
+ 
++  /* The last buffer is of the old format; never send it again as a keepalive under the new caps. */
++  gst_buffer_replace (&pwsrc->last_buffer, NULL);
++
+   if (pw_peer_caps && pwsrc->possible_caps) {
+     GST_DEBUG_OBJECT (pwsrc, "peer caps %" GST_PTR_FORMAT, pw_peer_caps);
+     GST_DEBUG_OBJECT (pwsrc, "possible caps %" GST_PTR_FORMAT, pwsrc->possible_caps);
+@@ -1464,6 +1466,7 @@
+   pwsrc->eos = false;
+   gst_buffer_replace (&pwsrc->last_buffer, NULL);
+   gst_caps_replace(&pwsrc->caps, NULL);
++  gst_caps_replace(&pwsrc->possible_caps, NULL);
+   pwsrc->transform_value = UINT32_MAX;
+   pw_thread_loop_unlock (pwsrc->stream->core->loop);
+ 

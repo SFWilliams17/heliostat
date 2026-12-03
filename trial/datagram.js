@@ -39,10 +39,10 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
   };
 
   // Input state: the pointer's latest position and relative totals, and events waiting for the host to apply them.
-  const input = { events: [], seq: 0, a: 0, x: 0, y: 0, pr: false, r: 0, rx: 0, ry: 0,
+  const input = { events: [], seq: 0, a: 0, x: 0, y: 0, w: undefined, h: undefined, pr: false, r: 0, rx: 0, ry: 0,
     ackD: 0, ackA: 0, ackR: 0, lastSent: 0 };
   const encoder = new TextEncoder();
-  const pointerState = () => ({ a: input.a, x: input.x, y: input.y, pr: input.pr || undefined, r: input.r,
+  const pointerState = () => ({ a: input.a, x: input.x, y: input.y, w: input.w, h: input.h, pr: input.pr || undefined, r: input.r,
     rx: input.rx, ry: input.ry });
 
   function flushInput() {
@@ -64,7 +64,7 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
   }
 
   function sendInput(m) {
-    if (m.type === 'pointer') { input.a++; input.x = m.x; input.y = m.y; input.pr = !!m.probe; }
+    if (m.type === 'pointer') { input.a++; input.x = m.x; input.y = m.y; input.w = m.w; input.h = m.h; input.pr = !!m.probe; }
     else if (m.type === 'move') { input.r++; input.rx += m.dx; input.ry += m.dy; }
     else { input.seq++; input.events.push({ s: input.seq, m, p: pointerState() }); }
     flushInput();

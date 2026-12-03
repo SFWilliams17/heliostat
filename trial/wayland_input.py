@@ -101,12 +101,13 @@ class WaylandInput:
 
     # Pointer
 
-    def move_to(self, x, y):
-        """Absolute position in screen pixels."""
-        x = min(max(int(x), 0), self.width - 1)
-        y = min(max(int(y), 0), self.height - 1)
+    def move_to(self, x, y, width=None, height=None):
+        """Absolute position in pixels of a width x height picture of the screen (default: the screen's size)."""
+        width, height = int(width or self.width), int(height or self.height)
+        x = min(max(int(x), 0), width - 1)
+        y = min(max(int(y), 0), height - 1)
         now = _now_ms()
-        self.pointer.motion_absolute(now, x, y, self.width, self.height)
+        self.pointer.motion_absolute(now, x, y, width, height)
         # Hyprland 0.55.2 sends apps no wl_pointer.frame after an absolute motion, only after a relative one, and
         # GTK apps (Firefox) act on a motion only at the frame: no hover, no change of cursor until the next click.
         # A relative motion of nothing makes it send the frame.
