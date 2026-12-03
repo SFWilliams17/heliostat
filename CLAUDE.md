@@ -362,6 +362,9 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
     lifted). 4% near the link overshot it every few seconds and the queue swung to 100 to 400 ms.
     The target at which losses last forced a cut counts as such a limit too: on a lossy link more bitrate is more
     packets a frame and more frames lost, and ramping straight back swung the target and restarted the encoder.
+  - Losses: two frames given up within 2 s cut the target by 30% (at most once a second) and stop it rising. Two
+    within one quarter-second tick, the old rule, almost never happened at 1 to 2 a second, and the target stayed
+    high with many packets a frame. `test_flow_sim.py` loses packets, not whole frames, so it shows this.
   - The jitter allowance on the queue threshold takes no samples above the threshold while a cut drains or frames
     are skipped: a queue building inflated it as fast as the queue grew, and no recut came. Left out at all times,
     a jittery link's allowance stayed too small and its jitter read as a queue.
