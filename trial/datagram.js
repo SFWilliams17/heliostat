@@ -3,9 +3,11 @@
 // The host splits each frame into datagrams plus XOR parity packets (datagram_transport.py has the layout). Here:
 // - Each datagram is filed under its frame. A frame is complete when all its data packets are in, or when each
 //   group is missing at most one packet and that group's parity packet arrived (the missing one is rebuilt).
-// - Frames are handed on in order. A frame still incomplete when a later one is complete and 60 ms have passed, or
-//   when no packet of it has come for 200 ms, is given up: the host is told, and the page waits for the next key
-//   frame. A frame whose packets are still coming is not given up (up to GIVE_UP_MOST_MS): on a slow link a key frame
+// - Frames are handed on in order. A frame still incomplete when a later one is complete and 60 ms have passed with
+//   no packet of its own (150 ms if none of it has come at all), or when no packet of it has come for 200 ms, is
+//   given up: the host is told, and the page waits for the next key frame. With 25 ms of jitter a key frame of
+//   dozens of packets nearly always finished more than 60 ms after the small frame sent just after it, so on that
+//   rule alone every key frame was given up and the picture did not come back for half a minute. A frame whose packets are still coming is not given up (up to GIVE_UP_MOST_MS): on a slow link a key frame
 //   takes its size / the link's rate to arrive, and giving it up after a fixed 200 ms meant that a key frame larger
 //   than 200 ms of the link never got through, and each one given up asked for another.
 // - Every frame handed on is acknowledged with a datagram, which feeds the host's flow control.
@@ -23,6 +25,7 @@ const RESEND_MS = 20;
 const INPUT_BYTES = 1000;   // keep each input datagram under Chrome's datagram size limit
 // Jitter delivers frames out of order; wait this long after a later frame completes before giving one up.
 const REORDER_MS = 60;
+const REORDER_WHOLE_MS = 150;  // the same for a frame none of whose packets has come
 const GIVE_UP_MS = 200;        // no packet of the frame for this long
 const GIVE_UP_MOST_MS = 3000;  // however slowly its packets come
 const INCOMING_QUEUE = 4096;   // datagrams Chrome may hold for the page (a key frame at 16 Mbit/s is about 120)
@@ -133,7 +136,9 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
       for (const [id, c] of complete) if (id > next) laterSince = Math.min(laterSince, c.at);
       const partial = frames.get(next);
       const stuck = partial ? now - partial.lastAt > GIVE_UP_MS || now - partial.firstAt > GIVE_UP_MOST_MS : false;
-      if ((laterSince !== Infinity && now - laterSince > REORDER_MS) || stuck) {
+      const passed = partial ? Math.min(now - laterSince, now - partial.lastAt) > REORDER_MS
+        : now - laterSince > REORDER_WHOLE_MS;
+      if (passed || stuck) {
         frames.delete(next);
         stats.lost++;
         tell(KIND_LOST, next);
