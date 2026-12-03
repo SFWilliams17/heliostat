@@ -147,7 +147,7 @@ class Run:
                         self.flow.on_ack(fid, at)
                     elif kind == "lost":
                         self.flow.on_done(fid, at)
-                        self.flow.note_loss()
+                        self.flow.note_loss(at)
                         if self.keys.want(at, fid):
                             self.force_key = True
                 self.page(now)

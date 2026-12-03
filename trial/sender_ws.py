@@ -477,7 +477,7 @@ class Session:
             if self.flow:
                 # Not an acknowledgement: the time it took to give the frame up says nothing about the link.
                 self.flow.on_done(frame_id)
-                self.flow.note_loss()
+                self.flow.note_loss(time.monotonic())
         self.ask_key_frame(frame_id)
 
     def encoder_kbps(self, kbps):
