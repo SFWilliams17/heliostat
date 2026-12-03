@@ -21,6 +21,10 @@ Set by the owner on 29 Nov 2026, "for now":
   virtual keyboard and pointer protocols. Hyprland packages: Arch 0.57.2, Debian 13 backports 0.55.2, Ubuntu 26.04
   0.53.3.
 - Current Debian, Ubuntu and Arch.
+- The newest release of every component, not what a distribution happens to package (owner, 3 Dec 2026): Hyprland
+  and its libraries, the portals, PipeWire and WirePlumber, GStreamer, Mesa, Python packages. Build from source or
+  use a rolling distribution (Arch) where Debian is behind. The kernel is proxmini's own (containers share it) and is
+  not ours to change.
 - The main target is a headless GPU server, not someone's own desktop with a monitor (owner, 2 Dec 2026). So the
   aquamarine patch in `patches/` is part of the normal setup.
 - The host program stays in Python (owner, 2 Dec 2026). Do not propose a move to Rust.
@@ -88,6 +92,7 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/mutter_capture.py` | Screen capture on GNOME through Mutter's own interface, no permission dialog (`--capture mutter`; the WebRTC sender always uses it) |
 | `trial/codec_bench.py` | GPU encoders compared on the same drawn clips: encode time, frame sizes, PSNR and SSIM; writes the streams for `tools/codec-decode.mjs` (Run 22) |
 | `tools/codec-decode.mjs` | Times WebCodecs decoding of those streams in a test Chrome on this PC |
+| `tools/test-chrome.mjs` | Starts every test Chrome: its own profile, clipboard allowed for every site, muted, keeps drawing when covered |
 | `README.md` | What Heliostat is, what is in and out of scope, the gaming bar (beat Wolf), open questions |
 | `docs/ROADMAP.md` | Features ranked by payoff against effort |
 | `docs/baseline.md` | Measurements. Every optimization adds a before and after number here. |
@@ -100,7 +105,9 @@ Sign-in: `sender_ws.py` serves HTTPS and needs a password. Set it once on the ho
 `--cert`/`--key` it makes a self-signed certificate in `~/.config/heliostat/tls/` on first start, which browsers warn
 about. `--insecure-http` turns TLS off, only for testing through an SSH forward to `localhost`. The GPU container has a
 generated test password in `~dev/.config/heliostat/test-password`; never print it. `tools/browser-check.mjs` signs in
-and streams in a separate test Chrome. The host test tools (`host_bench.py`, `host_probe.py`, `motion_bench.py`) sign in
+and streams in a separate test Chrome. Every tool that opens a test Chrome starts it with `startChrome` from
+`tools/test-chrome.mjs`, never with its own `spawn`: that allows the clipboard in the profile and through DevTools for
+every site, so no permission prompt ever appears on the owner's screen (owner, 3 Dec 2026). The host test tools (`host_bench.py`, `host_probe.py`, `motion_bench.py`) sign in
 with `--password-file`; run a second sender for them with `--insecure-http --bind 127.0.0.1 --port 8083` after
 `systemctl --user stop heliostat`, and start the service again afterwards. The clipboard test has its own sender setup in 480: code in
 `~dev/trial-clipboard`, port 8086, `--config-dir ~dev/.config/heliostat-clipboard` (a generated test password in
@@ -453,7 +460,8 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   take "the newest instance" in `$XDG_RUNTIME_DIR/hypr` pick the wrong one too: the live instance is the one whose
   `hyprland.lock` names `wayland-1`.
 - A test Chrome needs `--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows
-  --disable-renderer-backgrounding`, or a window that others cover counts as hidden and shows no frames. While a
+  --disable-renderer-backgrounding` (in `tools/test-chrome.mjs`), or a window that others cover counts as hidden and
+  shows no frames. While a
   test has the pointer locked, the PC's real mouse moves it too.
 - Chrome ignores a CSS cursor picture larger than 128 CSS pixels and shows the fallback.
 - `motion_bench.py`'s `fps_sent` is not a video figure (it reads 100, the sound packets' rate, whatever the video
