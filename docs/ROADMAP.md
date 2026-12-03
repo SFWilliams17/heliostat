@@ -116,9 +116,12 @@ exists.
 
 Full colour resolution, which removes the coloured fringes on small text.
 
-- Payoff: high for text.
-- Effort: large and uncertain. It depends on what each GPU can encode and what Chrome can decode.
-- First step: a short test of what Chrome decodes in 4:4:4 through WebCodecs.
+- Status (3 Dec 2026): built as an option, `--chroma 444` and `?chroma=444` (`docs/baseline.md`, "4:4:4 chroma").
+  H.264 High 4:4:4 from x264, which every Chrome decodes in software. No AMD GPU encodes 4:4:4, so it costs about a
+  CPU core at 1080p while the screen moves.
+- Left: an NVENC path (`nvh264enc` takes Y444; the page needs no change) once there is an NVIDIA host; the cast's
+  GPU buffer straight into GL instead of through memory (about 4 ms a frame); x264's rate control on a still screen
+  (it sends a third of its target and refines slowly), best done with item 5.
 
 ## Later, for the CPU fallback
 

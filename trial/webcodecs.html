@@ -128,9 +128,14 @@ function hevcCodec(sps) {
 // What this Chrome can decode, sent to the host when connecting so it can choose. Chrome decodes HEVC only with a
 // hardware decoder; without one the host sends H.264. ?codec=h264 asks for H.264 even where HEVC would work.
 let viewerCodecs = 'h264';
-const codecsChecked = new URLSearchParams(location.search).get('codec') === 'h264' ? Promise.resolve()
+const codecsChecked = (new URLSearchParams(location.search).get('codec') === 'h264' ? Promise.resolve()
   : VideoDecoder.isConfigSupported({ codec: 'hvc1.1.6.L150.B0' })
   .then((r) => { if (r.supported) viewerCodecs = 'hevc,h264'; })
+  .catch(() => {}))
+  // ?chroma=444 asks for full colour resolution (H.264 High 4:4:4, which Chrome decodes in software) from a host
+  // started with --chroma 444.
+  .then(() => new URLSearchParams(location.search).get('chroma') === '444'
+    && VideoDecoder.isConfigSupported({ codec: 'avc1.f4002a' }).then((r) => { if (r.supported) viewerCodecs = 'h264-444,' + viewerCodecs; }))
   .catch(() => {})
   .then(() => { window.heliostat.viewerCodecs = viewerCodecs; });
 function configure() {
