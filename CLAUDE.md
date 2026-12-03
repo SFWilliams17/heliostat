@@ -362,11 +362,17 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
     lifted). 4% near the link overshot it every few seconds and the queue swung to 100 to 400 ms.
     The target at which losses last forced a cut counts as such a limit too: on a lossy link more bitrate is more
     packets a frame and more frames lost, and ramping straight back swung the target and restarted the encoder.
-  - The jitter allowance on the queue threshold takes no samples above the threshold: a queue building inflated
-    it as fast as the queue grew, and no cut came.
+  - The jitter allowance on the queue threshold takes no samples above the threshold while a cut drains or frames
+    are skipped: a queue building inflated it as fast as the queue grew, and no recut came. Left out at all times,
+    a jittery link's allowance stayed too small and its jitter read as a queue.
   - At a cap of a tenth of the bitrate, the backlog limit (250 ms) is reached only after the oldest frame waited
     that long, and by then 16 Mbit/s has put 3 s in the queue. A brake skips at once when the oldest frame waits past
-    the threshold and less than half of what went out in 0.2 s came back.
+    the threshold and less than half of what went out in 0.2 s came back. It only skips: for the target a queue
+    must show in the delay or the backlog.
+  - The page acknowledges frames in order, so a frame lost on its way holds every later acknowledgement until the
+    page gives it up (60 to 200 ms). That stall looks exactly like a queue and like a very slow link (191 to 475
+    kbit/s measured on a link with room). For 0.5 s after a reported loss, acknowledgements give no delay sample and
+    no link rate. Acknowledging each frame on arrival would remove the stall, but changes the page's protocol.
   - Key frames: `key_frames.py` drops requests for a frame a later key frame already covers and requests made while
     one is on its way, and spaces key frames by at least their own send time. Skipping asks again every 0.5 s until a
     key frame comes; asking once, with that key frame itself skipped, stopped a stream for good.
