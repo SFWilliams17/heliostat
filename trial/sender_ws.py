@@ -41,7 +41,7 @@ import web_auth  # noqa: E402
 from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
 from frame_gate import KEEPALIVE_GATED_MS, KEEPALIVE_MS, FrameGate  # noqa: E402
 from key_frames import KeyFrames  # noqa: E402
-from rate_trim import WINDOW_SECONDS, RateTrim  # noqa: E402
+from rate_trim import MIN_FPS, WINDOW_SECONDS, RateTrim  # noqa: E402
 from refine import Refiner, fps_from_caps  # noqa: E402
 from filler import strip_filler  # noqa: E402
 
@@ -621,7 +621,11 @@ class Session:
         """Every two seconds: correct the figure the VA encoder is given so it sends what was asked."""
         with self.lock:
             gated = self.gate_dropped_since("trim") > 0
-            scale = self.trim.tick(hold=gated) if self.trim else None
+            # With refine.py a still screen's repeats never reach the encoder, so a mostly still window says
+            # nothing about the frame rate. Letting it reset the pace to 1 restarted the encoder (a second of
+            # starved picture and a key frame) every time motion stopped, and again when it started.
+            still = self.refiner is not None and self.trim is not None and self.trim.offered < MIN_FPS * WINDOW_SECONDS
+            scale = self.trim.tick(hold=gated or still) if self.trim else None
             if scale:
                 self.set_encoder_bitrate()
                 given, level = self.given_kbps, self.level_kbps
