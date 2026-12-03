@@ -84,6 +84,10 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/mutter_capture.py` | Screen capture on GNOME through Mutter's own interface, no permission dialog (`--capture mutter`; the WebRTC sender always uses it) |
 | `trial/codec_bench.py` | GPU encoders compared on the same drawn clips: encode time, frame sizes, PSNR and SSIM; writes the streams for `tools/codec-decode.mjs` (Run 22) |
 | `tools/codec-decode.mjs` | Times WebCodecs decoding of those streams in a test Chrome on this PC |
+| `tools/chroma-page.html`, `tools/chroma-picture.mjs` | The 4:4:4 test picture (small coloured text, code, one-pixel colour strips, a photo) and the script that renders it in a test Chrome |
+| `tools/chroma-decode.mjs` | What Chrome decodes in 4:4:4 through WebCodecs, how fast, and whether full colour reaches the screen |
+| `trial/chroma_bench.py` | 4:2:0 against 4:4:4 on that picture: quality in RGB, encode time and CPU per encoder; `--compare` scores a viewer's frame against a host screenshot |
+| `tools/chroma-test.mjs` | `--chroma 444` end to end in a test Chrome: codec, colour detail, the frame on show, decode and host timings |
 | `README.md` | What Heliostat is, what is in and out of scope, the gaming bar (beat Wolf), open questions |
 | `docs/ROADMAP.md` | Features ranked by payoff against effort |
 | `docs/baseline.md` | Measurements. Every optimization adds a before and after number here. |
@@ -168,6 +172,14 @@ as a remote desktop client does, so anything copied on the PC (a password too) r
 the tab is in front. It needs Hyprland (or another compositor with `ext-data-control-v1`) and `python3-pywayland`;
 the tests need `wl-clipboard` on the host. `window.heliostat.clipboard` has its state and timings.
 
+Full colour (4:4:4): off by default. With `--chroma 444` on the sender and `?chroma=444` on the page, the viewer
+gets H.264 High 4:4:4 from x264, colour at full resolution, which keeps small coloured text sharp
+(`docs/baseline.md`, "4:4:4 chroma"). Other viewers of the same sender get the usual stream. No GPU here encodes
+4:4:4 (no AMD GPU does), so it costs about a CPU core while the screen moves at 1080p: use `--preset ultrafast`
+with it. Chrome decodes it in software, about 2 ms a frame. The cast is converted on the GPU with GL, which needs
+`gstreamer1.0-gl`; 4:4:4 viewers share a kept cast of their own, like local-cursor viewers, and a viewer asking for
+both gets the local cursor and 4:2:0.
+
 Unit tests: `python3 -m unittest discover -s trial -p "test_*.py"` from the repo's top folder runs all of them. Run
 it on the VM or the GPU container; on the Windows PC the files that need `aioquic` or `python3-gi` fail to load and
 one cursor theme test fails; the rest pass.
@@ -175,7 +187,8 @@ one cursor theme test fails; the rest pass.
 Packages it needs on Debian 13: `gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice gstreamer1.0-pipewire python3-gi
 python3-gst-1.0 gir1.2-gst-plugins-bad-1.0 python3-aiohttp python3-aioquic pipewire-pulse` (sound is captured through
-PipeWire's PulseAudio interface).
+PipeWire's PulseAudio interface). `--chroma 444` also needs `gstreamer1.0-gl`, and `trial/chroma_bench.py` needs
+`gstreamer1.0-libav` (CPU decoders); container 9803 has both, the other clones do not.
 
 ## Dev VM
 
@@ -481,6 +494,24 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   against 45 ms from the PC to the container. Cause not established (`docs/baseline.md`, Run 28).
 - A fault that shows only now and then may be the garbage collector. The clipboard one appeared only on a sender
   that had just generated its bindings (more memory churn); forcing `gc.collect()` made it happen every time.
+- 4:4:4 (checked 3 Dec 2026): the 780M's VA driver encodes nothing in 4:4:4 (`vainfo` lists only 4:2:0 encode
+  profiles; the VA encoders take NV12 or P010), and no AMD GPU does. NVIDIA (H.264, HEVC) and Intel (HEVC from Ice
+  Lake, VP9) do, per their documentation. Chrome decodes H.264 4:4:4 (`avc1.f4...`), VP9 profile 1 and AV1 High in
+  software everywhere; HEVC 4:4:4 only with a hardware decoder that has it, never on Linux or AMD. This PC's RX
+  5700 XT has none.
+- `vapostproc` on the 780M accepts Y444 output but blurs the colour: each column gets a quarter of its
+  neighbour's. Convert to 4:4:4 with GL: `glupload ! glcolorconvert ! gldownload`, with `GST_GL_PLATFORM=egl
+  GST_GL_WINDOW=surfaceless` on a headless host. `glupload` cannot take `pipewiresrc`'s DMA-BUFs itself (an
+  assertion on the video meta's format, then "Failed to upload buffer"), so `vapostproc` imports them first and
+  hands on BGRx: RGB to RGB loses nothing.
+- A capture pipeline that fails to negotiate makes the sender open a new screen cast every second while a viewer
+  waits, and each one ends: the ending that can crash Hyprland 0.55. Try a new converter in a bench first.
+- `h264parse` with downstream caps that do not name a stream format hands on length-prefixed (`avc`) frames, not
+  Annex B; the page decodes only Annex B. Name `stream-format=byte-stream,alignment=au`.
+- ffprobe's packet `pos` in an IVF file is the 12-byte frame header, not the frame.
+- `av1enc` (libaom) did not keep to its `target-bitrate` in realtime CBR (100 Mbit/s while scrolling).
+- Local port forwards on this PC are shared by every session: 8090 was already another session's, and a test
+  signed in to the wrong sender. Check `netstat -ano | findstr :<port>` first, or use a port of your own.
 
 ## Rules
 

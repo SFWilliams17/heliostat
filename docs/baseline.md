@@ -91,6 +91,188 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## 4:4:4 chroma: full colour resolution for coloured text (proxmini container 9803, test Chrome on this PC), 3 Dec 2026
+
+The question: can Heliostat send 4:4:4 video (colour at the same resolution as brightness) so small coloured text
+stays sharp, on which GPUs, at what cost. Today's stream is 4:2:0: one colour sample per 2x2 pixels.
+
+Answer: yes, as an option (`--chroma 444` on the sender, `?chroma=444` on the page), as H.264 High 4:4:4 from x264
+on the CPU. No GPU we have encodes 4:4:4: the Radeon 780M cannot, and no AMD GPU can. NVIDIA (H.264 and HEVC) and
+Intel (HEVC from Ice Lake, VP9) can, from their documentation; untested, no such hardware here. Every desktop Chrome
+decodes H.264 4:4:4 in software, about 2 ms a 1080p frame here. The CPU path (x264 `ultrafast`) costs about one
+core of the host's Ryzen 7 255 while the screen moves at 1080p 60 fps and one and a half at 120 fps, keeps up at
+1080p 60 and 120 fps and at 1440p 60 fps on 4 cores (not at 1440p 120), and adds about 7 ms on the host and 1.5 ms
+in Chrome per frame. Coloured text goes from unreadable to sharp (pictures below).
+
+Setup: container 9803 (4 cores, 3 GB, Radeon 780M shared with containers 480, 9801 and 9802, which other sessions
+were using: proxmini's load average was 4 to 8 throughout, so timings are noisy). Viewer PC: Windows 11, Ryzen 7
+2700X, Radeon RX 5700 XT, Chrome 158.0.8127. Test picture: `tools/chroma-page.html` rendered 1920x1080 by Chrome on
+this PC (`tools/chroma-picture.mjs`), which draws text with ClearType (coloured subpixel edges, the hardest case),
+with a photo on the right and two strips of one-pixel red and blue (and red and green) columns.
+
+### What Chrome decodes in 4:4:4 (`tools/chroma-decode.mjs`)
+
+Short streams of the picture scrolling, made with ffmpeg on this PC (1080p, 60 fps, about 5 to 15 Mbit/s). "Strip"
+is the mean difference of R and of B between neighbouring columns of the red/blue strip as shown (255 in the
+picture; 4:2:0 blends the columns to purple), read from the decoded frame and from the `<video>` fed through a
+`MediaStreamTrackGenerator` as `webcodecs.html` shows it (the same in every case).
+
+| Stream | Codec string | Hardware / software supported | Decoded as | Decode ms, avg / p95 | Strip R / B |
+|---|---|---|---|---|---|
+| H.264 High 4:2:0 | `avc1.64002a` | yes / yes | NV12, hardware | 0.64 / 0.9 | 40 / 40 |
+| H.264 High 4:4:4 Predictive | `avc1.f4002a` | no / yes | I444, software | 2.83 / 4.3 | 239 / 202 |
+| HEVC Main | `hvc1.1.6.L123.90` | yes / no | NV12, hardware | 0.54 / 0.8 | 37 / 37 |
+| HEVC Range Extensions 4:4:4 | `hvc1.4.10.L123.9E.8` | no / no | not decodable | | |
+| VP9 profile 0 | `vp09.00.40.08` | yes / yes | NV12, hardware | 0.50 / 0.8 | 36 / 37 |
+| VP9 profile 1 (4:4:4) | `vp09.01.40.08.03` | no / yes | I444, software | 5.35 / 13.6 (max 45) | 254 / 254 |
+| AV1 Main | `av01.0.08M.08` | no / yes | I420, software | 12.3 / 18.8 | 36 / 37 |
+| AV1 High (4:4:4) | `av01.1.08M.08.0.000` | no / yes | I444, software | 10.9 / 15.2 | 254 / 254 |
+
+Full colour reaches the screen for every 4:4:4 stream Chrome accepts. HEVC 4:4:4 needs a hardware decoder that has
+it (Intel from Ice Lake and NVIDIA from Turing on Windows, Apple Silicon); the RX 5700 XT has none, Chrome has no
+software HEVC decoder, and on Linux Chrome never offers it. So H.264 4:4:4 is the one 4:4:4 format every viewer can
+use and the cheapest to decode. On the bench's own streams (below, 1080p, 120 fps, 16 Mbit/s): x264 4:4:4 decodes
+in 1.7 to 2.5 ms on average (p95 2.8 to 4.2 ms), against 0.55 ms for 4:2:0 in hardware.
+
+### What the hosts can encode
+
+- Radeon 780M (Mesa 25.0.7 radeonsi): `vainfo --display drm` lists encode entry points only for H.264 Constrained
+  Baseline, Main and High, HEVC Main and Main10, and AV1 Profile 0: all 4:2:0. `vah264enc` takes NV12,
+  `vah265enc` and `vaav1enc` NV12 and P010. No AMD GPU encodes 4:4:4 in any codec (AMF: "All codecs are 4:2:0";
+  Mesa's table for every VCN up to 5.3 lists NV12 and P010 only).
+- NVIDIA (documentation, untested): H.264 High 4:4:4 since Maxwell (CAVLC only), HEVC 4:4:4 since Pascal, AV1 4:2:0
+  only. GStreamer 1.26's `nvh264enc` takes Y444, `nvh265enc` Y444 and GBR, when the GPU reports 4:4:4 encode.
+- Intel (documentation, untested): HEVC 4:4:4 from Ice Lake (`vah265lpenc`, VUYA or Y410 input), VP9 profile 1 on
+  Ice Lake to Meteor Lake (`vavp9enc`); no H.264 or AV1 4:4:4; the QSV elements are 4:2:0 only.
+- Vulkan Video: GStreamer 1.26 has no Vulkan encoder; Mesa's ANV and RADV refuse 4:4:4 encode profiles.
+- CPU: x264 (`x264enc` takes Y444, profile `high-4:4:4`), x265 (Y444, `main-444`), libvpx VP9 (profile 1), libaom AV1
+  (High). SVT-AV1 is 4:2:0 only.
+
+The conversion to 4:4:4 on the GPU: `vapostproc` on the 780M accepts Y444 output but blurs the colour (on the
+one-pixel red/blue pattern each column keeps three quarters of its own colour and a quarter of its neighbour's;
+the 4:4:4 round trip scored 26 dB, see "none-444" below). GL does it right: `glupload ! glcolorconvert ! gldownload`
+with `GST_GL_PLATFORM=egl GST_GL_WINDOW=surfaceless`, 40.4 dB round trip (8-bit rounding). `videoconvert` on the CPU
+also works (37.8 dB, about 4 ms a frame more CPU).
+
+### Quality: 4:2:0 against 4:4:4 at the same bitrate (`trial/chroma_bench.py`)
+
+The picture goes in as BGRx, through `vapostproc` to NV12 for the VA encoders (as the sender does) and through GL
+for the software encoders, is encoded, decoded on the CPU, turned back to RGB and compared with the source. PSNR in
+RGB over the text column (left half), over the photo, and the mean SSIM of R, G and B. "Still" is the picture with a
+blinking text cursor for 3 s; key is its first frame, last its last. "Scroll" moves it 6 px a frame. 1080p, 60 fps,
+3 s. "Sent" is what the encoder really produced (x264 stays under its target, the VA encoders keep it).
+
+| Variant | Target, sent Mbit/s | Still: text key / last | Still: photo last | Still: SSIM RGB last | Scroll: text avg / min |
+|---|---|---|---|---|---|
+| 4:2:0, converter only (perfect 4:2:0) | | 23.0 | 38.0 | 0.914 | 23.0 |
+| 4:4:4, converter only (perfect 8-bit 4:4:4) | | 41.0 | 38.2 | 0.998 | 41.0 |
+| HEVC 4:2:0, 780M (`vah265enc`, the live stream) | 8, 5.3 | 18.8 / 21.9 | 35.1 | 0.904 | 21.6 / 18.8 |
+| HEVC 4:2:0, 780M | 16, 10.7 | 20.4 / 21.9 | 35.1 | 0.904 | 21.8 / 20.4 |
+| H.264 4:2:0, 780M | 16, 10.7 | 20.3 / 21.9 | 35.3 | 0.904 | 21.8 / 20.3 |
+| H.264 4:2:0, x264 `superfast` | 16, 6.8 | 22.0 / 23.0 | 37.9 | 0.913 | 22.9 / 22.0 |
+| H.264 4:4:4, x264 `superfast` | 8, 4.7 to 5.5 | 23.7 / 38.9 | 37.9 | 0.993 | 32.6 / 23.7 |
+| H.264 4:4:4, x264 `superfast` | 16, 7.8 to 8.3 | 26.9 / 40.2 | 38.1 | 0.996 | 37.2 / 26.9 |
+| H.264 4:4:4, x264 `ultrafast` | 8, 5.9 to 6.2 | 24.9 / 40.6 | 38.1 | 0.997 | 31.7 / 24.5 |
+| H.264 4:4:4, x264 `ultrafast` | 16, 8.4 to 11.6 | 28.6 / 40.8 | 38.1 | 0.997 | 37.5 / 28.6 |
+| HEVC 4:4:4, x265 `ultrafast` | 16, 7.2 to 10.1 | 24.7 / 40.5 | 38.0 | 0.996 | 35.7 / 24.7 |
+| VP9 profile 1, libvpx realtime | 16, 14.4 to 15.6 | 39.6 / 40.4 | 38.2 | 0.997 | 39.2 / 33.9 |
+
+At 120 fps and 16 Mbit/s the scroll scores are: HEVC 4:2:0 21.6, x264 4:2:0 22.7, x264 4:4:4 34.8 (`superfast`) and
+34.6 (`ultrafast`).
+
+What it says: on this picture no 4:2:0 stream can pass 23 dB on the text, however many bits it gets, because the
+colour is gone before the encoder. x264 4:4:4 at an 8 Mbit/s target (about 5.5 Mbit/s sent) beats the live HEVC
+4:2:0 stream at 16 Mbit/s (10.7 sent) by 11 dB while scrolling and by 17 dB once still, and the photo is as good or
+better. Key frames are the weak point: the first picture after a change is 24 to 29 dB, refined over the next frames.
+x265 and VP9 are no better than x264 here and much slower (below); libaom's `av1enc` ignored its bitrate target
+(100 Mbit/s while scrolling) and took 46 to 79 ms a frame. `docs/chroma-444-red-text.png` shows the red text 4x
+enlarged: source, perfect 4:2:0, the live HEVC, x264 4:2:0 and x264 4:4:4, all at 16 Mbit/s.
+
+### Cost on the host (`trial/chroma_bench.py --no-score`, 9803, 4 cores)
+
+CPU is the bench process's (encoder, converter download and the bench's own frame copies); the "converter only" row
+is the overhead to subtract. "Late" is how far behind real time the last frame left, over 5 s: more than a few
+tenths of a second means it does not keep up. The bench uploads BGRx from memory to the GPU, which the sender does
+not (the cast's buffers are already there), so its converter figures are pessimistic.
+
+| Size, fps | Variant | CPU cores | CPU ms a frame | Encode delay avg / p95 ms | Late, s (still / scroll) |
+|---|---|---|---|---|---|
+| 1080p 60 | converter only, GL | 0.4 to 0.5 | 6.3 to 8.6 | | 0 / 0 |
+| 1080p 60 | HEVC 4:2:0, 780M | 0.2 | 3.0 | 19.5 / 20.3 (see note) | 0 / 0 |
+| 1080p 60 | x264 4:2:0 `superfast` | 1.0 to 1.05 | 16.0 to 17.5 | 5.5 to 5.8 / 7.1 to 7.6 | 0 / 0 |
+| 1080p 60 | x264 4:4:4 `superfast` | 1.24 to 1.3 | 20.7 to 21.7 | 8.5 to 9.9 / 10.7 to 11.8 | 0 / 0 |
+| 1080p 60 | x264 4:4:4 `superfast`, CPU converter | 1.44 to 1.5 | 24.0 to 25.0 | 6.4 to 6.6 / 8.4 to 8.5 | 0 / 0 |
+| 1080p 60 | x264 4:4:4 `ultrafast` | 0.77 to 0.9 | 12.8 to 15.0 | 5.5 to 6.2 / 6.8 to 7.2 | 0 / 0 |
+| 1080p 60 | x265 4:4:4 `ultrafast` | 2.4 to 2.5 | 54 to 61 | 19 to 23 / 31 to 35 | 1.0 to 1.2 / 1.4 to 1.6 |
+| 1080p 60 | VP9 profile 1 | 1.0 | 20 to 45 | 17 to 40 / 21 to 46 | 0.6 / 3.4 to 4.7 |
+| 1080p 120 | x264 4:2:0 `superfast` | 1.7 | 15.1 to 15.2 | 5.7 to 6.3 / 7.5 to 8.2 | 0.2 / 0.5 |
+| 1080p 120 | x264 4:4:4 `superfast` | 1.7 to 1.8 | 20.1 to 21.0 | 8.0 to 8.9 / 11.6 to 13.6 | 1.6 / 2.3 |
+| 1080p 120 | x264 4:4:4 `ultrafast` | 1.4 to 1.6 | 12.1 to 14.1 | 5.4 to 6.1 / 7.0 to 7.3 | 0.1 / 0.2 to 0.3 |
+| 1440p 60 | x264 4:2:0 `superfast` | 1.6 to 1.7 | 27.6 | 9.6 to 11.3 / 13.4 to 13.5 | 0 / 0.05 |
+| 1440p 60 | x264 4:4:4 `superfast` | 1.8 to 1.9 | 34.3 to 41.6 | 13.7 to 17.1 / 17.6 to 27.6 | 0.5 / 1.9 |
+| 1440p 60 | x264 4:4:4 `ultrafast` | 1.4 to 1.5 | 23.2 to 25.9 | 9.5 to 11.6 / 12.2 to 13.8 | 0 / 0.06 |
+| 1440p 120 | converter only, GL | 1.0 to 1.2 | 10.4 to 13.2 | | 1.1 / 1.6 |
+| 1440p 120 | x264 4:4:4 `ultrafast` | 1.6 to 1.7 | 18.8 to 23.3 | 7.9 to 8.9 / 10.1 to 10.8 | 2.1 / 3.4 |
+
+Note: the VA encoders took 19 to 21 ms per frame at 60 fps and 11 ms at 120 fps in this bench, where the live sender
+measured 3 to 5 ms (Run 26); this bench's input path (frames uploaded from memory) or the shared GPU is the likely
+cause, not established. Their CPU figure is right.
+
+So on 4 cores x264 4:4:4 with `ultrafast` keeps up at 1080p 60 and 120 fps and at 1440p 60 fps, using under one
+core at 1080p 60; 1440p at 120 fps does not keep up. `ultrafast` loses nothing measurable against `superfast` on
+this picture (it spends more of the target) and is the preset to use. A host with 8 cores has more room; x264
+spreads over cores.
+
+### End to end: the option in a test Chrome against 9803 (`tools/chroma-test.mjs`)
+
+Sender: `sender_ws.py --encoder va --codec hevc --bitrate 16000 --chroma 444 --preset ultrafast --insecure-http`
+on port 8090 (video over the WebSocket, as there is no TLS for datagrams), reached through an SSH forward. The
+remote desktop shows `tools/chroma-page.html` in Firefox on Hyprland (Linux fonts, greyscale edges, so a milder case
+than ClearType). The same test Chrome connects with `?chroma=444` and then without, back to back. The frame on show
+is drawn from the `<video>` and compared with a `grim` screenshot of the host, leaving out the area the pointer
+crosses (x 700 to 1220, y 300 to 780). Then the pointer circles over the video for 8 s.
+
+| | HEVC 4:2:0 (usual) | H.264 4:4:4, `ultrafast` | H.264 4:4:4, `superfast` |
+|---|---|---|---|
+| Codec the page decodes | `hvc1.1.6.L150.90` | `avc1.f40033` | `avc1.f40033` |
+| Strip R / B (255 on the host) | 36 / 36 | 243 / 255 | 251 / 237 |
+| Text PSNR after 4 s still / 20 s still | 23.4 / 24.0 | 28.0 / 31.0 | 28.6 (20 s) |
+| Photo PSNR after 4 s still / 20 s still | 37.7 / 41.1 | 34.0 / 37.1 | 38.3 (20 s) |
+| Pointer circling: frames captured / shown a second | 78 / 79 to 91 | 72 / 59 to 69 | 62 / 64 |
+| Host: capture to converted, avg ms | 0.64 | 5.1 | 11.6 |
+| Host: capture to encoded, avg ms | 4.0 | 11.3 | 21.6 |
+| Chrome: decode avg / p95 ms | 0.6 / 1.0 | 1.8 to 2.3 / 3.0 to 4.5 | 2.8 / 5.1 |
+| Chrome: receive to display avg ms | 7.3 to 10.8 | 10.3 to 11.7 | 8.6 |
+| Sent while moving | 15.4 Mbit/s | 5.8 Mbit/s | 5.1 Mbit/s |
+| Sender CPU, still / moving (one core = 100%) | 9% / 22 to 25% | 9% / 93 to 112% | |
+
+`docs/chroma-444-live.png` shows the viewer's red and blue text 4x enlarged against the host's: pure red on dark
+is barely readable in the usual stream and sharp in 4:4:4.
+
+Live, the 4:4:4 text is 7 dB better but short of the bench's 40 dB, and the photo is a little worse than HEVC's.
+The reason: on a still screen the cast repeats the picture only once a second, so x264 has few frames to refine its
+first key frame, and it sends well under its target (5.8 of 16 Mbit/s). Building a still screen up to lossless
+(roadmap item 5) would fix both streams; tuning x264's rate control for 4:4:4 is the smaller step. The host's
+conversion costs 4.5 ms more than the usual path: the cast's GPU buffer is copied to memory as BGRx, uploaded to GL,
+converted and copied back (glupload cannot take the cast's buffer directly). The `superfast` run had less CPU to
+itself (proxmini's load rose to 8) and is the noisier one.
+
+### The other way: 4:2:0 plus the missing colour as a second picture (not built)
+
+Microsoft's RDP does this (AVC444): each frame is sent as two 4:2:0 H.264 pictures in one stream, the usual one and
+an auxiliary one whose planes carry the colour samples the first dropped; the client rebuilds 4:4:4 in a shader.
+Amazon DCV and Citrix instead send 4:2:0 while the screen moves and refresh still regions losslessly; Selkies sends
+4:4:4 from x264 or NVENC and re-sends still regions at higher quality.
+
+For Heliostat this would work on any GPU (every encoder does 4:2:0) and keep the viewer's hardware decoder. Against
+it: the page would have to stop showing frames through the `<video>` element and composite two decoded pictures in
+WebGL or WebGPU each frame, a new display path whose delay is unmeasured, where today's path takes about 1 ms (Run
+4); every frame costs two encodes (or the colour picture comes late, only when still); and the extra picture is
+about as large as the first, so at the same bitrate each gets half. True 4:4:4 from x264 needed two small hooks and
+no change to how the page shows frames. Recommendation: keep true 4:4:4 as the option; revisit the second picture
+only if a host must do 1440p at 120 fps with no spare CPU and no NVIDIA or Intel GPU, and then as part of
+building a still screen up to lossless (roadmap item 5), which needs a page-side compositor anyway.
+
 ## Run 31: flow control on a link that is too small (tailnet, proxmini, Hyprland), 3 Dec 2026
 
 The whole loop (the page's acknowledgements, `flow_control.py` choosing a target, `frame_gate.py` holding the VA
