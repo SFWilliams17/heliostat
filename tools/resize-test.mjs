@@ -13,7 +13,8 @@
 // needs the cursor in the video and a dark screen where it looks, so close the text and keys windows first). viewers
 // opens a second window as a second viewer. NOINPUT=1 sends no pointer moves or keys during the changes (for a clean CPU
 // figure). Each result is one JSON line.
-import { spawn, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
+import { startChrome } from './test-chrome.mjs';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { inflateSync } from 'node:zlib';
@@ -87,18 +88,9 @@ function compare(shown, original, [x0, y0, w, h]) {
 }
 
 const port = 9338;
-const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [`--user-data-dir=${profile}`,
-  `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--mute-audio',
-  '--autoplay-policy=no-user-gesture-required',
-  '--disable-features=CalculateNativeWinOcclusion', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
-  '--disable-background-timer-throttling', '--window-position=40,40', '--window-size=1200,900', 'about:blank'], { stdio: 'ignore' });
-
-let target;
-for (let i = 0; i < 50 && !target; i++) {
-  await sleep(200);
-  try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); } catch { /* starting */ }
-}
-if (!target) { chrome.kill(); throw new Error('Chrome did not start'); }
+// The shared launcher allows the clipboard for every site, so the page never shows a permission prompt.
+const { chrome, target } = await startChrome({ profile, port,
+  args: ['--window-position=40,40', '--window-size=1200,900'] });
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
 let nextId = 1;
