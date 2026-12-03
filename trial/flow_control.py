@@ -78,7 +78,10 @@ BRAKE_TIMES = 2.0          # waiting past the queue threshold: the link is far s
 HELD_SECONDS = 0.5         # after a frame is reported lost: acknowledgements held behind it say nothing of the link
 ASK_AGAIN_SECONDS = 0.5    # skipping and waiting for a key frame: ask again this often until one comes
 STALL_SECONDS = 1.0        # frames out, nothing acknowledged or reported done for this long: given up
-LOSS_CUT = 0.7             # two or more frames lost in a tick: smaller frames lose fewer packets each
+LOSS_CUT = 0.7             # LOSS_COUNT frames lost within LOSS_SECONDS: smaller frames lose fewer packets each
+LOSS_COUNT = 2
+LOSS_SECONDS = 2.0         # two in a tick, as it was, almost never happened at 1 to 2 losses a second
+LOSS_EVERY = 1.0           # at most one loss cut this often
 EARLY = 0.05               # ticks come every TICK_SECONDS give or take a little; a wait of n ticks allows for this
 
 
@@ -116,6 +119,7 @@ class FlowControl:
         self.braked = False                        # braking() stopped a frame since the last tick
         self.asked_at = None                       # when this skip last asked for a key frame
         self.losses = 0
+        self.loss_times = collections.deque()      # when frames were reported lost, for the loss rate
         self.lost_at = None                        # when the page last reported a frame given up
         self.bytes_acked = 0
         self.decreases = 0
@@ -216,6 +220,7 @@ class FlowControl:
         The page acknowledges frames in order, so every later frame's acknowledgement waited behind it until the
         page gave it up (60 to 200 ms): a stall that looks like a queue and a link far slower than it is."""
         self.losses += 1
+        self.loss_times.append(_clock(now))
         self.lost_at = _clock(now)
 
     def _held(self, now):
@@ -357,7 +362,9 @@ class FlowControl:
         queue = self.queue_ms()
         backlog = self.backlog_ms(now)
         delivered = self.delivered_kbps(now)
-        lossy = self.losses >= 2
+        while self.loss_times and now - self.loss_times[0] > LOSS_SECONDS:
+            self.loss_times.popleft()
+        lossy = len(self.loss_times) >= LOSS_COUNT
         self.losses = 0
         # A brake skips at once, but a frame lost on its way stalls the acknowledgements just the same, so for the
         # target it takes the backlog limit (or the delay) to show a queue.
@@ -381,9 +388,10 @@ class FlowControl:
             aim = self._aim(queued)
             if self.target_kbps > RECUT_ABOVE * aim:
                 self._cut(aim, now)
-        elif lossy and now - self.last_decrease > 0.5:
-            self.loss_kbps, self.loss_at = self.target_kbps, now
-            self._cut(self.target_kbps * LOSS_CUT, now, drain=False)
+        elif lossy:
+            if now - self.last_decrease >= LOSS_EVERY - EARLY:
+                self.loss_kbps, self.loss_at = self.target_kbps, now
+                self._cut(self.target_kbps * LOSS_CUT, now, drain=False)
         elif not queued and not self.draining and queue < self.queue_low_ms():
             self._raise(now)
         return self.target_kbps if self.target_kbps != old else None
