@@ -78,6 +78,8 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/sender_ws.py` | Host program, WebCodecs version: capture, encode, frames over a WebSocket, host-side timing |
 | `trial/webcodecs.html` | Its Chrome page: WebCodecs decode, display through a track generator, timing meter |
 | `trial/flow_control.py` | Bitrate and frame skipping from the page's per-frame acknowledgements (`test_flow_control.py`) |
+| `trial/key_frames.py` | Which requests for a key frame the encoder gets: no storms of them on a small link (`test_key_frames.py`) |
+| `trial/test_flow_sim.py` | The whole loop (frame gate, encoder, flow control, key frames, a link with a queue, the page) against simulated links too small for the stream; `-v` prints each second |
 | `trial/rate_trim.py` | Keeps a VA encoder's real output at its target: corrects for the real frame rate and for pictures that overshoot (`test_rate_trim.py`) |
 | `trial/frame_gate.py` | Flow control for a VA encoder: leaves frames out before it instead of changing its bitrate, which restarts its rate control (`test_frame_gate.py`) |
 | `trial/link_watch.py` | What really leaves the network interface each second, and the shaper's queue, for tests on a capped link |
@@ -312,6 +314,11 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   the shaping as transient units so nothing is typed over SSH while the link is capped;
   `tools/congestion-report.mjs <scratch>/runs/<label> --rows` prints it second by second. The sender's
   `--stats-log` writes its figures each second.
+- `congestion-run.sh` runs against a test container over the LAN too (`SSH_HOST=heliostat-test-1`, `URL`, `TLS=""`,
+  `BIND=0.0.0.0`, `CHROME_ARGS` with the certificate's hash and `--webtransport-developer-mode`; header of the
+  script), with `RATE=profile:<name>` for a whole run under one `netem.sh` profile, and `TRIAL` naming the copy of
+  `trial/` to run, so before and after can run back to back from two copies. Full-screen YouTube in Firefox on a
+  test container needs the film page and Firefox set up as on 480 ("Real video on the desktop").
 - `tools/net-profiles.sh` takes `TRIAL`, `UNIT`, `PORT` and `CONFIG` to use another copy of `trial/` than the live one.
 - `tools/net-profiles.sh` runs profiles in two or more modes (`MODES="--no-datagrams|--datagrams"`, default flow
   control off and on) against a test sender on 8084 (a transient user
@@ -417,14 +424,58 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
   Tailscale; sound with the copy in each packet is about 0.3 Mbit/s of it). A 4 Mbit/s link has room for about
   2.5 Mbit/s of video. At the 500 kbit/s floor the stream is still about 1.2 Mbit/s, so a 1.5 Mbit/s link has no
   room for a key frame.
-- Flow control does not hold a link that is really too small (`docs/baseline.md`, Run
-  31). At the cap the target falls from 16000 to the 500 floor in 5 s, because it is cut every half second
-  while the queue the old bitrate built is still draining. Then every skip and every frame given up ends in a key
-  frame, and at a low target the key frames are the overload. The frame gate's level going straight back to the
-  full bitrate made it worse (an encoder restart every 5 to 11 s) and is fixed; the rest needs flow control's decisions
-  changed, not tuned.
-- A frame takes its size / the link's rate to arrive, and the page gives a frame up 200 ms after its first packet
-  whatever is still coming: 100 KB at 4 Mbit/s, 37 KB at 1.5. A key frame bigger than that never gets through.
+- Flow control on a link too small for the stream (`docs/baseline.md`, "Flow control on a link that is too small"
+  and Run 31). What it does now, and why each part is there:
+  - A cut aims at 0.85 of what the page acknowledged per second while a queue stood (`link_kbps`), not at a fixed
+    share of the target, and then waits for a frame sent after it to arrive with no queue before cutting again
+    (the queue the old rate built takes its time to drain). Cutting every half second meanwhile is what took the
+    target from 16000 to the 500 floor in 5 s.
+  - The ramp back up goes 4% a step below 0.9 of the last link rate, 2% up to 1.1 of it, and 25% beyond once the
+    acknowledgements also show the link delivering more than 1.1 of it (the cap lifted). 4% near the link overshot
+    it every few seconds and the queue swung to 100 to 400 ms; 25% as soon as the target alone passed 1.1 took it
+    from 790 to 1270 in a second at a 1.5 Mbit/s cap, since a queue shows only an acknowledgement later.
+  - Losses: two frames given up within 2 s, with no queue or draining cut to explain them, cut the target by 30%
+    (at most once a second). The target at that cut becomes a ceiling, lowered by each later loss cut and forgotten
+    after 10 s with no frame lost. On a lossy link more bitrate is more packets a frame and more frames lost: the old
+    rule (two in one quarter-second tick) almost never fired, the fast ramp between loss cuts swung the target from
+    500 to 12000, and a slow ramp past each cut kept a 3% loss link at 700 to 1000 kbit/s with three times the
+    freezes of staying at the floor. A ceiling kept for a fixed 60 s held a stream at 740 after a cap lifted.
+    `test_flow_sim.py` loses packets, not whole frames, so it shows this.
+  - The jitter allowance on the queue threshold takes no samples above the threshold while a cut drains or frames
+    are skipped: a queue building inflated it as fast as the queue grew, and no recut came. Left out at all times,
+    a jittery link's allowance stayed too small and its jitter read as a queue.
+  - At a cap of a tenth of the bitrate, the backlog limit (250 ms) is reached only after the oldest frame waited
+    that long, and by then 16 Mbit/s has put 3 s in the queue. A brake skips at once when the oldest frame waits past
+    the threshold and less than half of what went out in 0.2 s came back. It counts as a queue for the cut too,
+    except within 0.5 s of a reported loss (the stall below looks the same); without that the first cut at 1.5
+    Mbit/s came late, the queue reached 2.9 s and the viewer reconnected.
+  - The floor (the delay with nothing waiting, the lowest smoothed delay of the last 10 s) rises at most 5 ms a
+    second. Following the 10 s minimum at once, a viewer that connected inside a standing queue took it as the
+    floor, the floor rose with the queue, and a 3 s queue stood unseen for 50 s.
+  - The page acknowledges frames in order, so a frame lost on its way holds every later acknowledgement until the
+    page gives it up (60 to 200 ms). That stall looks exactly like a queue and like a very slow link (191 to 475
+    kbit/s measured on a link with room). For 0.5 s after a reported loss, acknowledgements give no delay sample and
+    no link rate. Acknowledging each frame on arrival would remove the stall, but changes the page's protocol.
+  - Key frames: `key_frames.py` drops requests for a frame a later key frame already covers and requests made while
+    one is on its way, and spaces key frames by their own send time, between 0.2 and 1 s (uncapped, a send time
+    from a link rate a stall made tiny kept a viewer waiting for good). The send time is at the measured link rate,
+    or the stream's top rate when no limit is measured: at the target, a key frame at the 500 floor counted as 1.4 s
+    and each lost key frame on a lossy link with room cost a 1 s freeze. Skipping asks again every 0.5 s until a
+    key frame comes; asking once, with that key frame itself skipped, stopped a stream for good.
+  - The frame gate drops its level at once while flow control skips, so frames get smaller as well as fewer.
+- aiohttp closes a WebSocket when a pong takes more than half the heartbeat. At `heartbeat=5` a 2.9 s queue at the
+  start of a 1.5 Mbit/s cap dropped a viewer whose link worked; the sender now uses 10.
+- The page gives a frame up when no packet of it has come for 200 ms (most 3 s after its first), or when a later
+  frame is complete and 60 ms have passed with no packet of its own (150 ms if none came). Giving up 200 ms after
+  the first packet lost every key frame bigger than 200 ms of the link; giving up 60 ms after a later frame finished
+  lost every key frame on 25 ms of jitter (a 37 s freeze on `bad`).
+- Chrome's WebTransport keeps one unread datagram for the page by default (`datagrams.incomingHighWaterMark` is 1)
+  and drops the rest without a word; the page raises it to 4096.
+- netem's jitter (`wifi`, `bad`, `mobile`, `cable`) reorders packets heavily, and about a tenth of the datagrams then
+  never reach the page, with no receive errors on the PC: jitter alone gave up 284 frames in 2 minutes, loss alone 4.
+  Every key frame was among them. Real links rarely reorder like that; `wifi-inorder` and `bad-inorder` keep order.
+- A key frame at the 500 kbit/s floor is about 0.8 s of a 1.5 Mbit/s link, so the encoder's regular key frame
+  (every 1024 frames) still makes a queue of 0.5 to 1.1 s there every 17 s or so.
 - In a bash script, `wait` with no arguments also waits for a background server it started. Wait on a PID.
 - Unpatched Hyprland cannot run with only a GPU render device. Its backend library (aquamarine, 0.11.0 to 0.16.0
   and main) builds its buffer allocator from a display device (`/dev/dri/card*`) or a parent compositor; its headless
@@ -520,6 +571,10 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
   desktop. `trial/deploy/cursor-desktop/private-start.sh` puts do-nothing stand-ins first in its `PATH`. Tools that
   take "the newest instance" in `$XDG_RUNTIME_DIR/hypr` pick the wrong one too: the live instance is the one whose
   `hyprland.lock` names `wayland-1`.
+- A test Chrome reaching a container over the LAN with a self-signed certificate needs
+  `--webtransport-developer-mode` for the datagrams: `--ignore-certificate-errors` and
+  `--ignore-certificate-errors-spki-list` do not cover WebTransport. Two test Chromes on one DevTools port drive
+  each other's pages; each tool has its own (`CDP_PORT` in `congestion-test.mjs`).
 - A test Chrome needs `--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows
   --disable-renderer-backgrounding` (in `tools/test-chrome.mjs`), or a window that others cover counts as hidden and
   shows no frames. While a

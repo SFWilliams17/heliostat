@@ -50,8 +50,10 @@ class FrameGate:
         self.very_low_since = None
         self.dropped = 0
 
-    def update(self, target_kbps, now):
-        """Every flow control tick. Returns the new level, or None to keep it."""
+    def update(self, target_kbps, now, key_wanted=False):
+        """Every flow control tick. Returns the new level, or None to keep it. key_wanted: the stream needs a key
+        frame anyway (flow control is skipping frames), so a restart costs nothing extra: the level comes down at
+        once instead of after VERY_LOW_SECONDS, and the key frame that ends the skip is sized for the new level."""
         old = self.level_kbps
         rising = target_kbps > self.target_kbps
         self.target_kbps = target_kbps
@@ -61,7 +63,8 @@ class FrameGate:
         self.low_since = (self.low_since or now) if keep < LOW_KEEP and not rising else None
         self.very_low_since = (self.very_low_since or now) if keep < VERY_LOW_KEEP and not rising else None
         if ((self.low_since is not None and now - self.low_since >= LOW_SECONDS)
-                or (self.very_low_since is not None and now - self.very_low_since >= VERY_LOW_SECONDS)):
+                or (self.very_low_since is not None and now - self.very_low_since >= VERY_LOW_SECONDS)
+                or (key_wanted and keep < LOW_KEEP)):
             self.level_kbps = max(self.min_kbps, min(self.max_kbps, target_kbps * 2))
             self.low_since = self.very_low_since = None
         if self.level_kbps != old and self.frame_kbit:

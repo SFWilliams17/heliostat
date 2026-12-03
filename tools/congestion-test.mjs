@@ -2,7 +2,8 @@
 //
 //   node tools/congestion-test.mjs <url> cookie:<file> <profile-dir> <seconds> [input test times, e.g. 12,50,110] [page query]
 //
-// Uses a session cookie (value in the file), so no password is typed. Each line is JSON with this PC's clock (t,
+// Uses a session cookie (value in the file), so no password is typed. CHROME_ARGS adds Chrome flags (a certificate to
+// trust, for example). Each line is JSON with this PC's clock (t,
 // seconds): frames really put on screen in that second and the longest wait between two of them (counted with the
 // video element's own frame callback, so frames that arrive but cannot be decoded do not count), the longest wait
 // between two arriving frames, and the page's running totals (frames given up, packets rebuilt, reconnects).
@@ -15,8 +16,9 @@ import { startChrome } from './test-chrome.mjs';
 const [url, cookieArg, profile, seconds = '150', inputAt = '', query = ''] = process.argv.slice(2);
 if (!url || !cookieArg?.startsWith('cookie:') || !profile) throw new Error('usage: congestion-test.mjs <url> cookie:<file> <profile-dir> <seconds> [input times] [query]');
 const cookie = readFileSync(cookieArg.slice(7), 'utf8').trim();
-const port = 9337;
-const { chrome, target } = await startChrome({ profile, port, args: ['--window-position=32,94', '--window-size=1157,1048'] });
+const port = Number(process.env.CDP_PORT || 9347);   // its own port: another test Chrome on it would be driven instead
+const { chrome, target } = await startChrome({ profile, port, args: ['--window-position=32,94', '--window-size=1157,1048',
+  ...(process.env.CHROME_ARGS || '').split(' ').filter(Boolean)] });
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
 let nextId = 1;
@@ -38,7 +40,7 @@ const SAMPLE = `JSON.stringify((() => { const h = window.heliostat, n = h.net, w
     gaps250: w.gaps250, arriveGapMax: Math.round(Math.max(0, ...arrive, n.lastArrival ? now - n.lastArrival : 0)),
     drops: n.drops, reconnects: n.reconnects, transport: h.host && h.host.transport,
     r2p: h.frames && h.frames.receiveToPresent && h.frames.receiveToPresent.avg,
-    decodeQueueDrops: h.frames && h.frames.decodeQueueDrops, dg: h.datagram && { ...h.datagram },
+    decodeQueueDrops: h.frames && h.frames.decodeQueueDrops, dg: h.datagram && { ...h.datagram }, dgError: h.datagramError,
     audio: h.audio && { underruns: h.audio.underruns, bufferedMs: h.audio.bufferedMs } };
   w.shown = 0; w.gapMax = 0; w.gaps250 = 0; return out; })())`;
 

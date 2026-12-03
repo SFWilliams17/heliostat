@@ -3,8 +3,13 @@
 // The host splits each frame into datagrams plus XOR parity packets (datagram_transport.py has the layout). Here:
 // - Each datagram is filed under its frame. A frame is complete when all its data packets are in, or when each
 //   group is missing at most one packet and that group's parity packet arrived (the missing one is rebuilt).
-// - Frames are handed on in order. A frame still incomplete when a later one is complete and 60 ms have passed, or
-//   200 ms after its first packet, is given up: the host is told, and the page waits for the next key frame.
+// - Frames are handed on in order. A frame still incomplete when a later one is complete and 60 ms have passed with
+//   no packet of its own (150 ms if none of it has come at all), or when no packet of it has come for 200 ms, is
+//   given up: the host is told, and the page waits for the next key frame. With 25 ms of jitter a key frame of
+//   dozens of packets nearly always finished more than 60 ms after the small frame sent just after it, so on that
+//   rule alone every key frame was given up and the picture did not come back for half a minute. A frame whose packets are still coming is not given up (up to GIVE_UP_MOST_MS): on a slow link a key frame
+//   takes its size / the link's rate to arrive, and giving it up after a fixed 200 ms meant that a key frame larger
+//   than 200 ms of the link never got through, and each one given up asked for another.
 // - Every frame handed on is acknowledged with a datagram, which feeds the host's flow control.
 // Input goes the other way as datagrams too (sendInput): see input_datagrams.py for the format. Each one carries the
 // pointer's latest state and every key, button and wheel event not yet acknowledged, and is sent again every
@@ -20,13 +25,21 @@ const RESEND_MS = 20;
 const INPUT_BYTES = 1000;   // keep each input datagram under Chrome's datagram size limit
 // Jitter delivers frames out of order; wait this long after a later frame completes before giving one up.
 const REORDER_MS = 60;
-const GIVE_UP_MS = 200;
+const REORDER_WHOLE_MS = 150;  // the same for a frame none of whose packets has come
+const GIVE_UP_MS = 200;        // no packet of the frame for this long
+const GIVE_UP_MOST_MS = 3000;  // however slowly its packets come
+const INCOMING_QUEUE = 4096;   // datagrams Chrome may hold for the page (a key frame at 16 Mbit/s is about 120)
 
 export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
   const transport = new WebTransport(url);
   await transport.ready;
+  // Chrome keeps only this many datagrams the page has not read yet and drops the rest without a word; a page busy
+  // decoding for a few milliseconds can fall that far behind. Recorded, then raised.
+  const incomingDefault = transport.datagrams.incomingHighWaterMark;
+  try { transport.datagrams.incomingHighWaterMark = INCOMING_QUEUE; } catch { /* older Chrome */ }
   const writer = transport.datagrams.writable.getWriter();
-  const stats = { packets: 0, framesIn: 0, recovered: 0, lost: 0, late: 0, open: true, inputSent: 0, inputResent: 0 };
+  const stats = { packets: 0, framesIn: 0, recovered: 0, lost: 0, late: 0, open: true, inputSent: 0, inputResent: 0,
+    incomingDefault, incomingQueue: transport.datagrams.incomingHighWaterMark };
   const frames = new Map();      // frame id -> partial frame
   const complete = new Map();    // frame id -> { key, timestamp, bytes, at }
   let next = null;               // next frame id to hand on
@@ -122,8 +135,10 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
       let laterSince = Infinity;
       for (const [id, c] of complete) if (id > next) laterSince = Math.min(laterSince, c.at);
       const partial = frames.get(next);
-      const stuck = partial ? now - partial.firstAt > GIVE_UP_MS : false;
-      if ((laterSince !== Infinity && now - laterSince > REORDER_MS) || stuck) {
+      const stuck = partial ? now - partial.lastAt > GIVE_UP_MS || now - partial.firstAt > GIVE_UP_MOST_MS : false;
+      const passed = partial ? Math.min(now - laterSince, now - partial.lastAt) > REORDER_MS
+        : now - laterSince > REORDER_WHOLE_MS;
+      if (passed || stuck) {
         frames.delete(next);
         stats.lost++;
         tell(KIND_LOST, next);
@@ -178,6 +193,7 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
             firstAt: performance.now() };
           frames.set(id, f);
         }
+        f.lastAt = performance.now();
         const index = v.getUint16(6, true);
         const payload = value.subarray(HEADER);
         if (kind === KIND_DATA) { if (!f.data[index]) { f.data[index] = payload; f.have++; } }

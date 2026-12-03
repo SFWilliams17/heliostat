@@ -73,7 +73,8 @@ window.heliostat.measureRoundTrip = async (count = 50) => {
   if (!v.length) return { n: 0, sent: count }; // no answers, for example while reconnecting
   return { n: v.length, min: +v[0].toFixed(2), p50: +v[Math.floor(v.length / 2)].toFixed(2), p95: +v[Math.floor(v.length * 0.95)].toFixed(2), max: +v[v.length - 1].toFixed(2) };
 };
-const askForKeyFrame = () => { needKey = true; send({ type: 'keyframe' }); };
+// id: the frame given up, so the host can tell whether a key frame already on its way cures it (key_frames.py).
+const askForKeyFrame = (id) => { needKey = true; send(id === undefined ? { type: 'keyframe' } : { type: 'keyframe', id }); };
 
 const decoder = new VideoDecoder({
   output: (frame) => {
@@ -205,7 +206,7 @@ function onMessage(event) {
       openDatagrams({
         url: `https://${location.host}/wt?token=${encodeURIComponent(data.token)}`,
         onFrame: (id, key, timestamp, bytes) => handleFrame(key, timestamp, bytes),
-        onLost: () => { askForKeyFrame(); },
+        onLost: (id) => { askForKeyFrame(id); },
         onAudio: (seq, timestamp, bytes, copy) => { if (audio) audio.onPacket(seq, timestamp, bytes, copy); },
       }).then((session) => { dt = session; window.heliostat.datagram = session.stats; })
         .catch((e) => { window.heliostat.datagramError = String(e); });
