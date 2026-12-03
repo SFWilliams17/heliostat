@@ -155,6 +155,15 @@ step_trial() { # a copy of the repo's trial/ and tools for dev, a test password,
     sudo -u "$DEV" XDG_RUNTIME_DIR=/run/user/$(id -u "$DEV") systemctl --user daemon-reload
 }
 
+step_film() { # optional (not in STEPS): Firefox and the YouTube test page 480 shows, for measurements with video
+    local h=/home/$DEV here; here=$(dirname "$0")
+    pacman -S --noconfirm --needed firefox
+    install -d -o "$DEV" -g "$DEV" "$h/.cache" "$h/.cache/heliostat-yt" "$h/.cache/heliostat-ff"
+    install -m 644 -o "$DEV" -g "$DEV" "$here/film.html" "$h/.cache/heliostat-yt/index.html"
+    install -m 644 -o "$DEV" -g "$DEV" "$here/film-user.js" "$h/.cache/heliostat-ff/user.js"
+    install -m 755 -o "$DEV" -g "$DEV" "$here/film-start" "$h/.local/bin/film-start"
+}
+
 mkdir -p "$SRC/build" "$PREFIX"
 for s in ${@:-$STEPS}; do
     echo "=== $s"
