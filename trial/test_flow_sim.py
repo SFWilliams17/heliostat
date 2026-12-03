@@ -106,7 +106,7 @@ class Run:
             return
         self.frame_id += 1
         self.flow.on_send(self.frame_id, size, now, key=key)
-        self.keys.on_sent(self.frame_id, key, now, self.flow.send_seconds(size))
+        self.keys.on_sent(self.frame_id, key, now, self.flow.key_send_seconds(size))
         if self.keys.due(now):
             self.force_key = True
         self.count(now, "sent", size * 8 / 1000)

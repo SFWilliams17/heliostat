@@ -254,6 +254,12 @@ class SmallLinkDecisionsTest(unittest.TestCase):
         self.assertIsNone(flow.loss_kbps)
         self.assertEqual(flow.target_kbps, 16000)
 
+    def test_key_frame_send_time_uses_the_link_or_the_top_rate(self):
+        flow = FlowControl(16000, start_kbps=500)
+        self.assertLess(flow.key_send_seconds(90000), 0.1)   # no limit seen: not 1.4 s at the target
+        flow.link_kbps, flow.link_at = 1000, 0.0
+        self.assertAlmostEqual(flow.key_send_seconds(90000), 0.72)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

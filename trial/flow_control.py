@@ -302,6 +302,13 @@ class FlowControl:
         """What a frame of this size takes to send on this link, as far as it is known."""
         return size * 8 / ((self.link_kbps or self.target_kbps) * 1000)
 
+    def key_send_seconds(self, size):
+        """What a key frame of this size takes to send, for spacing key frames (key_frames.py). With no limit
+        measured, the link carries at least the stream's top rate: at the target instead, a 90 KB key frame at the
+        500 kbit/s floor counted as 1.4 s, and on a lossy link with room every lost key frame kept the viewer
+        waiting 1 s for the next (twice the freezes of the old code at 3% loss)."""
+        return size * 8 / ((self.link_kbps or self.max_kbps) * 1000)
+
     def next_key_ms(self):
         """What a key frame sent now would take to send on this link: the last one's size, in seconds of the target
         it was sent at, scaled to the target now (the frame gate keeps the encoder's level near twice the target)."""

@@ -420,7 +420,7 @@ class Session:
             self.sent_bytes += buffer.get_size()
             self.key_frames += key
             now = time.monotonic()
-            self.keys.on_sent(frame_id, key, now, self.flow.send_seconds(buffer.get_size()) if self.flow else 0.0)
+            self.keys.on_sent(frame_id, key, now, self.flow.key_send_seconds(buffer.get_size()) if self.flow else 0.0)
             if self.keys.due(now):
                 GLib.idle_add(self.request_key_frame)
 
