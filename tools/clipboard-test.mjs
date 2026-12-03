@@ -27,7 +27,7 @@ const off = roundsArg.startsWith('off-') ? roundsArg : null;
 const password = readFileSync(passwordFile, 'utf8').trim();
 const hostSsh = (process.env.HOST_SSH || 'ssh -F C:/Hyper-V/heliostat-dev/ssh_config heliostat-gpu').split(' ');
 const hostTrial = process.env.HOST_TRIAL || '/home/dev/trial-clipboard';
-const hostEnv = 'sudo -u dev env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1';
+const hostEnv = `sudo -u dev env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=${process.env.HOST_WAYLAND || 'wayland-1'}`;
 const port = 9338;
 
 const sha = (text) => createHash('sha256').update(Buffer.from(text.replace(/\r\n/g, '\n'), 'utf8')).digest('hex');
