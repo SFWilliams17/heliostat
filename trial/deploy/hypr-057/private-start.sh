@@ -17,16 +17,13 @@ VER=${1:?usage: private-start.sh 057|055 [plane mode]}
 MODE=${2:-1}
 D=$HOME/hypr057
 case $VER in
-  057) HYPR=/opt/hypr-057/bin/Hyprland; HYPRCTL=/opt/hypr-057/bin/hyprctl; XDPH=/opt/hypr-057/libexec/xdg-desktop-portal-hyprland
+  057) CONF=$D/hyprland-private.lua; HYPR=/opt/hypr-057/bin/Hyprland; HYPRCTL=/opt/hypr-057/bin/hyprctl; XDPH=/opt/hypr-057/libexec/xdg-desktop-portal-hyprland
        LIBS= ;;
-  055) HYPR=/opt/aq-rn/bin/Hyprland; HYPRCTL=/usr/bin/hyprctl; XDPH=/usr/libexec/xdg-desktop-portal-hyprland
+  055) CONF=$D/hyprland-private.conf; HYPR=/opt/aq-rn/bin/Hyprland; HYPRCTL=/usr/bin/hyprctl; XDPH=/usr/libexec/xdg-desktop-portal-hyprland
        LIBS=$HOME/cursor-aq/lib ;;
   *) echo "unknown version $VER" >&2; exit 1 ;;
 esac
 cd "$D"
-# 0.57 warns on screen when started without its start-hyprland wrapper; 0.55 knows no such option and would show
-# a config error instead. systemd restarts Hyprland here, so the wrapper is not used.
-if [ $VER = 057 ]; then echo 'misc:disable_watchdog_warning = true' > version.conf; else : > version.conf; fi
 mkdir -p bin
 printf '#!/bin/sh\nexit 0\n' > bin/systemctl
 printf '#!/bin/sh\nexit 0\n' > bin/dbus-update-activation-environment
@@ -41,7 +38,7 @@ systemd-run --user --unit=hypr-private --collect -p TimeoutStopSec=5 \
   HYPRLAND_NO_SD_VARS=1 ${TRACE:+HYPRLAND_TRACE=1} PATH=$D/bin:$PATH XDG_CURRENT_DESKTOP=Hyprland \
   XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=Hyprland XDPH=$XDPH HYPR_VERSION=$VER \
   AQ_HEADLESS_RENDER_NODE=/dev/dri/renderD128 AQ_HEADLESS_CURSOR_PLANE=$MODE ${LIBS:+LD_LIBRARY_PATH=$LIBS} \
-  dbus-run-session -- $HYPR -c $D/hyprland-private.conf
+  dbus-run-session -- $HYPR -c $CONF
 for i in $(seq 50); do
   sig=$(comm -13 <(echo "$before") <(ls $XDG_RUNTIME_DIR/hypr) | tail -1)
   if [ -n "$sig" ] && HYPRLAND_INSTANCE_SIGNATURE=$sig $HYPRCTL version >/dev/null 2>&1; then break; fi
