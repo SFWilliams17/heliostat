@@ -6,11 +6,11 @@
 // on 127.0.0.1 (a secure page, as WebCodecs needs). For each stream the page checks whether Chrome will decode it
 // in hardware, then feeds its frames at the stream's frame rate, as they would arrive, and times each frame from
 // decode() to the decoder handing it back. [filter] keeps only files whose name contains it.
-import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { startChrome } from './test-chrome.mjs';
 
 const [dir, profile, filter = ''] = process.argv.slice(2);
 if (!dir || !profile) throw new Error('usage: codec-decode.mjs <bench-dir> <profile-dir> [filter]');
@@ -84,15 +84,8 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const httpPort = server.address().port;
 
 const port = 9335;
-const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [`--user-data-dir=${profile}`,
-  `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--mute-audio',
-  '--window-position=32,94', '--window-size=900,600', 'about:blank'], { stdio: 'ignore' });
-let target;
-for (let i = 0; i < 50 && !target; i++) {
-  await sleep(200);
-  try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); } catch { /* starting */ }
-}
-if (!target) { chrome.kill(); server.close(); throw new Error('Chrome did not start'); }
+const { chrome, target } = await startChrome({ profile, port, args: ['--window-position=32,94', '--window-size=900,600'] })
+  .catch((error) => { server.close(); throw error; });
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
 let nextId = 1;

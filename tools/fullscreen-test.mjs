@@ -5,27 +5,15 @@
 // windowed again. Fullscreen covers the whole screen for about 30 seconds. Chrome is closed at the end.
 //
 //   node tools/fullscreen-test.mjs http://localhost:8083/ <profile-dir>
-import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { startChrome } from './test-chrome.mjs';
 
 const url = process.argv[2] || 'http://localhost:8083/';
 const profile = process.argv[3];
 const port = 9333;
-const chromePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 if (!profile) throw new Error('give a throwaway profile directory as the second argument');
 
-const chrome = spawn(chromePath, [`--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, '--no-first-run',
-  '--no-default-browser-check', '--mute-audio', '--window-position=32,94', '--window-size=1157,1048', url], { stdio: 'ignore' });
-
-let target;
-for (let i = 0; i < 50 && !target; i++) {
-  await sleep(200);
-  try {
-    const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    target = list.find((t) => t.type === 'page' && t.url.startsWith(url.replace(/\/$/, '')));
-  } catch { /* not up yet */ }
-}
-if (!target) { chrome.kill(); throw new Error('Chrome did not open the page'); }
+const { chrome, target } = await startChrome({ profile, port, url, args: ['--window-position=32,94', '--window-size=1157,1048'] });
 
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });

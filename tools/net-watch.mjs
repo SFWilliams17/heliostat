@@ -4,24 +4,15 @@
 //
 // Uses a session cookie (value in the file), so no password is typed. Prints, per sample: connection state, frame
 // rate, link kbit/s, the longest gap between frames, drops and reconnects, and the host's flow-control figures.
-import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { startChrome } from './test-chrome.mjs';
 
 const [url, cookieArg, profile, seconds = '30', label = ''] = process.argv.slice(2);
 if (!url || !cookieArg?.startsWith('cookie:') || !profile) throw new Error('usage: net-watch.mjs <url> cookie:<file> <profile-dir> <seconds> [label]');
 const cookie = readFileSync(cookieArg.slice(7), 'utf8').trim();
 const port = 9335;
-const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [`--user-data-dir=${profile}`,
-  `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--mute-audio', '--window-position=32,94',
-  '--window-size=1157,1048', 'about:blank'], { stdio: 'ignore' });
-
-let target;
-for (let i = 0; i < 50 && !target; i++) {
-  await sleep(200);
-  try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); } catch { /* starting */ }
-}
-if (!target) { chrome.kill(); throw new Error('Chrome did not start'); }
+const { chrome, target } = await startChrome({ profile, port, args: ['--window-position=32,94', '--window-size=1157,1048'] });
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
 let nextId = 1;
