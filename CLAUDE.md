@@ -92,6 +92,9 @@ Set by the owner on 29 Nov 2026, "for now":
 | `README.md` | What Heliostat is, what is in and out of scope, the gaming bar (beat Wolf), open questions |
 | `docs/ROADMAP.md` | Features ranked by payoff against effort |
 | `docs/baseline.md` | Measurements. Every optimization adds a before and after number here. |
+| `docs/components.md` | The newest release of each component, against what Arch and Debian 13 package and what the Arch host runs |
+| `trial/deploy/arch/` | The Arch host, container 9806: `rebuild.sh` makes it from the template in one command, `setup.sh` installs and builds everything on it, `compare.sh` measures two hosts back to back |
+| `trial/deploy/hypr-057/` | Hyprland 0.57.2 built from source on Debian 13 (480), its Lua config and live unit |
 | `tools/reference/` | Script for the Sunshine-to-Moonlight reference measurement |
 
 ## Run the trial
@@ -294,6 +297,34 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 - Check the video is still playing before trusting a run (two `grim` shots a second apart differ, `pgrep firefox`):
   a Hyprland crash takes Firefox with it and the desktop falls back to the foot terminal's clock (57 fps).
 
+## Arch host (container 9806 `heliostat-arch`)
+
+The newest release of every component (owner, 3 Dec 2026), on Arch Linux; `docs/components.md` has the versions.
+Made on 3 Dec 2026 from proxmini's `archlinux-base_20260420-1_amd64.tar.zst`: unprivileged, nesting, 8 cores, 4 GB,
+24 GB on `local-zfs`, DHCP on `vmbr0`, the GPU as `dev0: /dev/dri/renderD128,gid=987` (987 is Arch's `render`
+group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat has no users, so test on it freely.
+
+- Connect: `ssh -F C:/Hyper-V/heliostat-dev/ssh_config heliostat-arch` (root, the same key). Its LAN address comes
+  from DHCP; `rebuild.sh` rewrites the `HostName` in the SSH config. Start and stop it with `ssh proxmini pct start
+  9806` and `pct shutdown 9806`.
+- Rebuild from scratch: `FORCE=1 trial/deploy/arch/rebuild.sh` from the repo's top folder in Git Bash (about 25
+  minutes, mostly Python). It destroys only a container named `heliostat-arch`. `CT=9807 NAME=heliostat-arch-2`
+  makes a second one. After a change to `trial/`, `trial/deploy/arch/push.sh` copies the repo to
+  `/opt/heliostat-repo` and `setup.sh trial` installs it for `dev`.
+- From Arch's packages: Hyprland 0.57.2 and its libraries, the portals, PipeWire, WirePlumber, GStreamer, Mesa,
+  libva. Built into `/opt/heliostat` (never over Arch's files): aquamarine with both our patches
+  (`/opt/heliostat/aquamarine/lib`, loaded by the Hyprland unit through `LD_LIBRARY_PATH`), Python 3.15
+  (`/opt/heliostat/bin/python3`; Arch has 3.14) with the trial's packages from PyPI and gst-python built for it.
+- User `dev` runs `hyprland-headless` (Arch's `/usr/bin/Hyprland`, `~/.config/hypr/hyprland.lua`, a 1920x1080
+  120 Hz headless output on the 780M, cursor plane on: `AQ_HEADLESS_CURSOR_PLANE=1`), the portals with the screen
+  picker and the crash-recovery drop-ins, and `heliostat`: the sender on Python 3.15, plain HTTP on
+  127.0.0.1:8082, `--cursor local`, `--config-dir ~/.config/heliostat-arch` (generated test password in
+  `test-password` there; never print it). Reach it with an SSH forward:
+  `ssh -F C:/Hyper-V/heliostat-dev/ssh_config -N -L 127.0.0.1:8092:127.0.0.1:8082 heliostat-arch`, then
+  `http://localhost:8092/`.
+- Without Tailscale it has no real certificate, so video and input go over the WebSocket: Chrome rejects a
+  self-signed certificate for WebTransport whatever the command line says (see below).
+
 ## Things learned the hard way
 
 - PipeWire's session manager links a client to a node by the node's serial number, not the id that GNOME or the
@@ -489,6 +520,25 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   against 45 ms from the PC to the container. Cause not established (`docs/baseline.md`, Run 28).
 - A fault that shows only now and then may be the garbage collector. The clipboard one appeared only on a sender
   that had just generated its bindings (more memory churn); forcing `gc.collect()` made it happen every time.
+- pacman 7 downloads as a separate user inside a Landlock sandbox, and neither works in an unprivileged container
+  ("restricting filesystem access failed because Landlock is not supported"). `DisableSandboxFilesystem` and
+  `DisableSandboxSyscalls` in `/etc/pacman.conf` fix it. The Arch template is months old: install nothing on it
+  before a full `pacman -Syu`, or dependencies fail.
+- aioquic 1.9 made `on_persistent_congestion` an abstract method of its congestion control base. Without it the
+  `heliostat-steady` window cannot be created, every WebTransport session fails, and the page silently falls back
+  to the WebSocket (`datagram_transport.py` has it now).
+- Chrome accepts a WebTransport server only with a certificate it trusts, or one named by hash in the page's
+  `serverCertificateHashes`. `--ignore-certificate-errors-spki-list` and even `--ignore-certificate-errors` cover
+  HTTPS but not QUIC (`QUIC_TLS_CERTIFICATE_UNKNOWN`). So a host with a self-signed certificate gets no datagrams;
+  `browser-check.mjs` prints `datagramError` when that happens.
+- On Arch, PipeWire's "Dummy Output" (what the sender records when there is no sound card) comes from
+  `pipewire-pulse`'s `module-always-sink`, so it exists only once something has connected to the Pulse socket.
+  The sender does, so this needs nothing; `wpctl status` before that shows no sink.
+- Hyprland 0.57.2 logs `getConvertedColor: failed to get image description` on every frame of a headless output.
+  Harmless here.
+- Git Bash turns a Unix path in an environment variable into a Windows one (`HOST_TRIAL=/home/dev/trial` reached
+  the host as `C:/Program Files/Git/home/dev/trial`). `MSYS2_ENV_CONV_EXCL=HOST_TRIAL MSYS_NO_PATHCONV=1` before
+  the command stops it.
 
 ## Rules
 
