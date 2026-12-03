@@ -202,7 +202,7 @@ class SmallLinkDecisionsTest(unittest.TestCase):
         t, _ = stream_into(flow, 100000, 3)
         slow = flow.target_kbps
         self.assertLess(slow, 3000 * 1.1)
-        t, _ = stream_into(flow, 100000, 7, start=t, first_id=10000)   # 3000 to 16000 in about 4 s
+        t, _ = stream_into(flow, 100000, 10, start=t, first_id=10000)  # 3000 to 16000 in about 7 s
         self.assertEqual(flow.target_kbps, 16000)
 
 

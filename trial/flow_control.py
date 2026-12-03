@@ -19,8 +19,9 @@ Decisions:
   only if the target is still above what the link is now shown to deliver (the first cut may have aimed at a rate
   measured partly before the queue began). The old rule cut
   by 0.7 every half second while the old queue drained, and one real queue took the target from 16000 to the floor.
-- The ramp back up is slow near the last link rate measured, and fast once the target is past it with no queue
-  (the link got faster, or the cap lifted).
+- The ramp back up is slow near the last link rate measured, and fast once the target is well past it with no
+  queue (the link got faster, or the cap lifted). Fast from just past it overshot a real 4 Mbit/s cap by a quarter
+  every few seconds: the link rate measured while a queue drains is a little low.
 - Skipping: when the backlog passes a limit, stop sending changes (delta frames) and send a fresh key frame once
   the backlog has cleared, so the viewer jumps to the present instead of replaying the past. A skip is only worth
   it for a backlog well beyond what that key frame takes to send: on a slow link a skip for less ended in a key
@@ -63,9 +64,11 @@ RECUT_ABOVE = 1.1          # and the target cut again if it is this far above th
 DRAIN_MOST_SECONDS = 4.0   # a drain that has not finished by then: the queue is not draining, aim again
 RAISE_WAIT = 1.0           # after the queue has drained, wait this long before raising
 RAISE_EVERY = 0.5
-NEAR_STEP = 0.04           # below the last link rate measured (NEAR_ABOVE times it): this much a step
-NEAR_ABOVE = 1.0
-FAST_STEP = 0.25           # past it, or with no link rate known: this much a step
+BELOW_STEP = 0.04          # under NEAR_FROM times the last link rate measured: this much a step
+NEAR_FROM = 0.9
+NEAR_STEP = 0.02           # from there to NEAR_TO times it: this much, so a queue builds slowly and is seen small
+NEAR_TO = 1.1
+FAST_STEP = 0.25           # past that, or with no link rate known: this much a step
 USED_SHARE = 0.3           # the bitrate only goes up while the stream sends at least this share of it
 LINK_FORGET_SECONDS = 60.0  # a link rate this old is forgotten
 SKIP_MS = 250              # a backlog longer than this starts a skip
@@ -358,8 +361,13 @@ class FlowControl:
         # what the link carries.
         if self.sent_kbps(now) < USED_SHARE * self.target_kbps:
             return
-        near = self.link_kbps is not None and self.target_kbps < NEAR_ABOVE * self.link_kbps
-        step = NEAR_STEP if near else FAST_STEP
+        link = self.link_kbps
+        if link is None or self.target_kbps >= NEAR_TO * link:
+            step = FAST_STEP     # past the old limit with no queue: the link got faster, or the cap lifted
+        elif self.target_kbps >= NEAR_FROM * link:
+            step = NEAR_STEP
+        else:
+            step = BELOW_STEP
         self.target_kbps = min(self.max_kbps, int(self.target_kbps * (1 + step) + 20))
         self.last_increase = now
 
