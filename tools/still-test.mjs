@@ -7,6 +7,7 @@
 //   open:<query>          load the page with this query (open: for none), wait 5 s
 //   host:<command>        run a command on the host as dev over SSH (SSH_HOST, default heliostat-test-4), wait for it
 //   bg:<command>          the same without waiting
+//   hostlog:<command>     the same, and log what it prints
 //   wait:<seconds>
 //   shot:<name>           the page as shown (<out>/<name>.page.png) and the host's screen (grim, <out>/<name>.host.png)
 //   series:<name>:<ms,..> page screenshots that many ms after the step starts, then one from the host at the end
@@ -96,6 +97,8 @@ try {
         'video { position: fixed; left: 0; top: 0; width: 1920px !important; height: 1080px !important; object-fit: fill }'; document.head.append(s); return 1; })()`);
     } else if (kind === 'host') {
       await host(arg);
+    } else if (kind === 'hostlog') {
+      log({ hostlog: arg, out: (await host(arg)).toString().trim() });
     } else if (kind === 'bg') {
       host(arg).catch((e) => log({ bgError: String(e) }));
     } else if (kind === 'wait') {
