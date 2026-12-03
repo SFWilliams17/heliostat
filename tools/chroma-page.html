@@ -1,0 +1,66 @@
+<!doctype html>
+<!-- The test picture for 4:2:0 against 4:4:4 (tools/chroma-picture.mjs, trial/chroma_bench.py): small coloured text
+     in several fonts and sizes on light, dark and coloured backgrounds, syntax-coloured code, a strip of one-pixel
+     red and blue columns, and a photo (?photo=<url>, not part of the repo). Exactly 1920x1080 at zoom 1. -->
+<meta charset="utf-8">
+<title>chroma test picture</title>
+<style>
+  html, body { margin: 0; width: 1920px; height: 1080px; overflow: hidden; background: #fff; }
+  body { display: grid; grid-template-columns: 980px 940px; }
+  .col { padding: 12px 16px; box-sizing: border-box; height: 1080px; overflow: hidden; }
+  .row { white-space: nowrap; line-height: 1.35; }
+  .dark { background: #1e1e1e; color: #d4d4d4; padding: 6px 10px; margin: 6px 0; }
+  .tint { padding: 4px 10px; margin: 4px 0; }
+  #strip { height: 40px; margin: 8px 0;
+    background: repeating-linear-gradient(90deg, #ff0000 0 1px, #0000ff 1px 2px); }
+  #strip2 { height: 40px; margin: 8px 0;
+    background: repeating-linear-gradient(90deg, #ff0000 0 1px, #00ff00 1px 2px); }
+  #photo { width: 908px; height: 560px; object-fit: cover; display: block; background: #888; }
+  code { font: 13px Consolas, "DejaVu Sans Mono", monospace; }
+  .k { color: #0000ff } .s { color: #a31515 } .c { color: #008000 } .n { color: #098658 } .f { color: #795e26 }
+  .dk { color: #569cd6 } .ds { color: #ce9178 } .dc { color: #6a9955 } .dn { color: #b5cea8 } .df { color: #dcdcaa }
+</style>
+<body>
+<div class="col" id="left"></div>
+<div class="col" id="right">
+  <img id="photo" alt="">
+  <div id="strip"></div>
+  <div id="strip2"></div>
+  <div id="code"></div>
+</div>
+<script>
+const text = 'The quick brown fox jumps over the lazy dog 0123456789 (illustrative, sharp: 1lI| 0O)';
+const fonts = ['Segoe UI', 'Arial', 'Times New Roman', 'Verdana', 'Consolas', 'Georgia', 'DejaVu Sans', 'DejaVu Serif'];
+const colours = ['#000000', '#e00000', '#ff0000', '#0000ff', '#0050d0', '#008000', '#c000c0', '#d07000'];
+const left = document.getElementById('left');
+let html = '';
+for (const [i, font] of fonts.entries()) {
+  const size = 11 + (i % 4);
+  html += `<div class="row" style="font: ${size}px '${font}', sans-serif; color: ${colours[i]}">${size}px ${font}: ${text}</div>`;
+}
+html += '<div class="dark">';
+for (const [i, c] of ['#ff5050', '#ff0000', '#4080ff', '#3060ff', '#00e0e0', '#ffff00', '#ff80ff'].entries())
+  html += `<div class="row" style="font: ${11 + (i % 3)}px '${fonts[i]}', sans-serif; color: ${c}">${c} on dark, ${fonts[i]}: ${text}</div>`;
+html += '</div>';
+for (const [bg, fg] of [['#ffd8d8', '#000'], ['#d8e4ff', '#c00000'], ['#0040c0', '#fff'], ['#c00000', '#fff'],
+  ['#ffff80', '#0000c0'], ['#e8ffe8', '#ff0000'], ['#202060', '#ffc040'], ['#00a000', '#fff']])
+  html += `<div class="tint row" style="background: ${bg}; color: ${fg}; font: 12px 'Segoe UI', 'DejaVu Sans', sans-serif">${fg} on ${bg}: ${text}</div>`;
+for (let i = 0; i < 34; i++) {
+  const size = 10 + (i % 5);
+  html += `<div class="row" style="font: ${size}px '${fonts[(i + 3) % fonts.length]}', sans-serif; color: ${colours[(i + 1) % colours.length]}">${size}px: ${text}</div>`;
+}
+left.innerHTML = html;
+const code = [
+  '<span class="k">def</span> <span class="f">handle_frame</span>(self, sample):  <span class="c"># one encoded frame</span>',
+  '    buffer = sample.<span class="f">get_buffer</span>()',
+  '    ok, info = buffer.<span class="f">map</span>(Gst.MapFlags.READ)',
+  '    <span class="k">if not</span> ok: <span class="k">return</span> <span class="n">-1</span>',
+  '    self.queue.<span class="f">put_nowait</span>((<span class="s">"frame"</span>, info.size, <span class="n">0x1f</span>))',
+];
+const dark = code.map((l) => l.replace(/class="(\w)"/g, 'class="d$1"'));
+document.getElementById('code').innerHTML =
+  '<pre style="margin: 4px 0"><code>' + code.join('\n') + '</code></pre>' +
+  '<pre class="dark" style="margin: 4px 0"><code>' + dark.join('\n') + '</code></pre>';
+const photo = new URLSearchParams(location.search).get('photo');
+if (photo) document.getElementById('photo').src = photo;
+</script>
