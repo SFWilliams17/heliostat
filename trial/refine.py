@@ -17,7 +17,13 @@ So each frame offered to the encoder is one of:
 - a repeat while the screen has been still for less than STILL_SECONDS: dropped. The screen may be about to move
   again, and the live picture is still on its way.
 - a repeat after that: a refinement frame, passed every REFINE_GAP_MS, until the encoder's repeats come out small
-  (under SMALL_SHARE of a frame's budget, SMALL_IN_A_ROW times) or REFINE_MOST_SECONDS have passed. The first one
+  (under SMALL_SHARE of a frame's budget, SMALL_IN_A_ROW times), or alternate between two sizes (each close to the
+  one two before and not to the one before, CYCLE_IN_A_ROW times; close: within CYCLE_MATCH, or both small), or
+  REFINE_MOST_SECONDS have passed. Alternating is what the 780M's HEVC encoder does when it has nothing more to
+  give: on a grainy natural picture it sends a frame of its full budget, then an empty one, and the picture gets no
+  sharper (its rate control keeps the quantizer while each frame spends its budget); after a restart it can
+  alternate two sizes on text. Frames of the same size one after another are not a cycle: a slow refinement at a
+  low bitrate spends the whole budget on every frame and still gains a little each time. The first one
   also carries the newest picture if the frame gate left the last live frame out.
 - then quiet: every repeat is dropped, except one when a key frame has been asked for (the encoder makes one only
   when it gets a frame), and one when the last frame sent has not been acknowledged after ACK_WAIT_SECONDS (lost
@@ -36,6 +42,8 @@ REFINE_GAP_MS = 16          # repeats while refining: at most half the frames th
 REFINE_MOST_SECONDS = 3.0
 SMALL_SHARE = 0.1           # a repeat this small (share of one frame's budget): the encoder has nothing to add
 SMALL_IN_A_ROW = 2
+CYCLE_MATCH = 0.1           # two frame sizes this close (share of the larger) count as the same
+CYCLE_IN_A_ROW = 3          # frames in a row alternating between two sizes: the encoder is not sharpening
 ACK_WAIT_SECONDS = 0.5
 QUIET_KEEPALIVE_MS = 250
 
@@ -58,6 +66,8 @@ class Refiner:
         self.refine_started = None
         self.last_refine_pass = None
         self.small = 0
+        self.sizes = []
+        self.cycling = 0
         self.last_sent_id = None    # the last frame sent, and whether the page has it
         self.last_sent_at = None
         self.acked = True
@@ -82,6 +92,8 @@ class Refiner:
             self.refine_started = now
             self.last_refine_pass = None
             self.small = 0
+            self.sizes = []         # this refinement's frame sizes, for the cycle check
+            self.cycling = 0
             self.refines += 1
         if self.state == REFINING:
             if now - self.refine_started >= REFINE_MOST_SECONDS:
@@ -102,7 +114,15 @@ class Refiner:
         if kind != "refine" or self.state != REFINING:
             return
         self.small = self.small + 1 if budget_bytes and size < SMALL_SHARE * budget_bytes else 0
-        if self.small >= SMALL_IN_A_ROW:
+        self.sizes.append(size)
+        if len(self.sizes) >= 3:
+            small = SMALL_SHARE * (budget_bytes or 0)
+
+            def close(a, b):
+                return abs(a - b) <= CYCLE_MATCH * max(a, b) or (a < small and b < small)
+            alternating = close(size, self.sizes[-3]) and not close(size, self.sizes[-2])
+            self.cycling = self.cycling + 1 if alternating else 0
+        if self.small >= SMALL_IN_A_ROW or self.cycling >= CYCLE_IN_A_ROW:
             self.state = QUIET
 
     def on_sent(self, frame_id, now):

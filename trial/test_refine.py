@@ -2,7 +2,7 @@
 """Unit tests for refine.py, with a simulated capture and encoder. Run: python3 test_refine.py"""
 import unittest
 
-from refine import (ACK_WAIT_SECONDS, QUIET, QUIET_KEEPALIVE_MS, REFINE_GAP_MS, REFINE_MOST_SECONDS, REFINING,
+from refine import (ACK_WAIT_SECONDS, CYCLE_IN_A_ROW, QUIET, QUIET_KEEPALIVE_MS, REFINE_GAP_MS, REFINE_MOST_SECONDS, REFINING,
                     SMALL_IN_A_ROW, SMALL_SHARE, STILL_SECONDS, Refiner, fps_from_caps)
 
 BUDGET = 16000 * 125 / 120   # bytes a frame may cost at 16 Mbit/s and 120 fps
@@ -12,10 +12,11 @@ class Desktop:
     """pipewiresrc on a desktop that changes at the given times: a new frame at each change, and the last one
     again whenever keepalive_ms pass without one (the keepalive is read each time it starts waiting)."""
 
-    def __init__(self, refiner, small_after=3, key_wanted=lambda now: False):
+    def __init__(self, refiner, small_after=3, key_wanted=lambda now: False, sizes=None):
         self.refiner = refiner
         self.small_after = small_after     # the encoder's repeats come out small after this many refinements
         self.key_wanted = key_wanted
+        self.sizes = sizes                 # the encoder's refinement frame sizes, in turn, instead of small_after
         self.passed = []                   # (time, kind)
         self.repeats_since_change = 0
         self.next_id = 1
@@ -30,8 +31,12 @@ class Desktop:
         size = BUDGET
         if kind == "refine":
             self.repeats_since_change += 1
-            if self.repeats_since_change > self.small_after:
+            if self.sizes:
+                size = self.sizes[(self.repeats_since_change - 1) % len(self.sizes)]
+            elif self.repeats_since_change > self.small_after:
                 size = BUDGET * SMALL_SHARE / 2
+            else:   # spends a varying part of its budget, never in a cycle
+                size = BUDGET * (0.3 + 0.7 * (self.repeats_since_change * 0.618034 % 1))
         self.refiner.on_encoded(kind, size, BUDGET)
         self.refiner.on_sent(self.next_id, now)
         self.next_id += 1
@@ -85,6 +90,33 @@ class RefinerTest(unittest.TestCase):
         self.assertEqual(r.state, QUIET)
         self.assertEqual(d.kinds(1.0), [])                 # nothing at all for the rest of the minute
         self.assertEqual(r.keepalive_ms, QUIET_KEEPALIVE_MS)
+
+    def test_an_encoder_going_round_in_a_cycle_ends_the_refinement(self):
+        r = Refiner()
+        d = Desktop(r, sizes=[0.5 * BUDGET, 0.2 * BUDGET])   # never small, but the same two sizes over and over
+        d.run([0.0], 5.0)
+        self.assertEqual(d.kinds().count("refine"), 2 + CYCLE_IN_A_ROW)
+        self.assertEqual(r.state, QUIET)
+
+    def test_a_full_frame_then_an_empty_one_is_a_cycle(self):
+        r = Refiner()   # what the 780M does on a still natural picture: a frame of its budget, then nothing
+        d = Desktop(r, sizes=[1.26 * BUDGET, 0.013 * BUDGET, 1.26 * BUDGET, 0.011 * BUDGET, 1.19 * BUDGET,
+                              0.008 * BUDGET, 1.22 * BUDGET, 0.006 * BUDGET] * 3)
+        d.run([0.0], 5.0)
+        self.assertEqual(d.kinds().count("refine"), 2 + CYCLE_IN_A_ROW)
+        self.assertEqual(r.state, QUIET)
+
+    def test_frames_of_the_same_size_are_not_a_cycle(self):
+        r = Refiner()   # a slow refinement at a low bitrate: the whole budget every time
+        d = Desktop(r, sizes=[BUDGET])
+        d.run([0.0], STILL_SECONDS + 0.3)
+        self.assertEqual(r.state, REFINING)
+
+    def test_frames_still_shrinking_are_not_a_cycle(self):
+        r = Refiner()
+        d = Desktop(r, sizes=[BUDGET * 0.9 ** i for i in range(40)])
+        d.run([0.0], STILL_SECONDS + 0.3)
+        self.assertEqual(r.state, REFINING)
 
     def test_refinement_frames_are_spaced(self):
         d = Desktop(Refiner(), small_after=50)
