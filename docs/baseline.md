@@ -176,6 +176,39 @@ YouTube playing full screen throughout; a crash is a change of the private Hyprl
 | Sender killed (KILL) while a viewer watches | | 0 in 25 |
 
 The same Hyprland process ran from the first of the 100 cycles to the last exit round (about 40 minutes).
+### Rebuilt with the newest release of every component
+
+After the runs above the prefix was rebuilt with the newest release of each Hyprland library and tool (owner's rule,
+3 Dec 2026): hyprutils 0.14.4, hyprcursor 0.1.14, hyprgraphics 0.7.0, aquamarine 9887f39574 (0.16.0 plus fixes),
+`xdg-desktop-portal-hyprland` 85450448ea (1.5.0 plus one fix), libinput 1.32.0, xkbcommon 1.13.2, wayland-protocols
+1.50 (revisions in `build.sh`). Hyprland itself stays 0.57.2, the newest release. Checks on the rebuilt prefix:
+
+| Check | Result |
+|---|---|
+| `tools/browser-check.mjs` | 56 fps shown, input to presented p50 21.2 ms, 0 missed |
+| Clipboard, 10 rounds | 0 failures |
+| Local cursor | shapes exact; shape changes 1 missed in 40, then 0 in 3 runs of 40 (1 in 160); old mode 20 of 20 |
+
+Frame rate, back to back on a loaded GPU: containers 9801 to 9803 were encoding for other tests, the GPU was 43
+percent busy before the first run and CPU figures roughly doubled, so only the frame rate is comparable. Captured
+fps, pointer still / pointer moving, 15 s each:
+
+| Case | 0.57.2 | 0.55.2 |
+|---|---|---|
+| Clock, no cursor plane, first pair | 69.1 / 102.3 | 76.3 / 82.5 |
+| Clock, no cursor plane, second pair | 70.6 / 108.6 | 77.3 / 117.3 |
+| Cursor plane, local cursor | 68.1 / 56.4 | 80.9 / 56.3 |
+| YouTube | 63.9 / 61.7 | 60.3 / 60.8 |
+
+The order flips between cases and pairs: no consistent difference, as on the quiet machine.
+
+### On the live desktop
+
+The live `hyprland-headless` was switched to 0.57.2 at 04:37 UTC on 3 Dec (`~dev/.local/bin/hyprland-switch 057`),
+with the live sender (`~dev/trial`) unchanged and only restarted by the switch. `tools/browser-check.mjs` over the
+tailnet (`https://heliostat-gpu.example.ts.net:8082/`): HEVC, 56.8 fps shown, round trip p50 2.9 ms, input to
+presented p50 19.1 ms (25 inputs, 0 missed), receive to display 42.8 ms. The output runs at 1920x1080 at 120 Hz.
+
 ## Run 31: flow control on a link that is too small (tailnet, proxmini, Hyprland), 3 Dec 2026
 
 The whole loop (the page's acknowledgements, `flow_control.py` choosing a target, `frame_gate.py` holding the VA
