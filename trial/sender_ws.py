@@ -2,7 +2,8 @@
 """Heliostat trial sender, WebCodecs version: Wayland screen -> GStreamer -> H.264 or HEVC frames to Chrome.
 
 The browser decodes the frames itself with WebCodecs, which skips WebRTC's jitter buffer and render queue.
-One viewer at a time. Serves the test page and the WebSocket on one port.
+One viewer at a time. Serves the test page and the WebSocket on one port. The screen cast is opened for the first
+viewer and kept until the sender exits (capture_keeper.py); a viewer only adds and removes its own encoder.
 
 Wire format, one binary WebSocket message per encoded frame (little-endian):
     u8  kind        1 = video

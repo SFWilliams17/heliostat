@@ -25,7 +25,9 @@ for round in $(seq 1 "$count"); do
     --wayland-display wayland-1 --config-dir "$CONFIG"
   sleep 3
   if [ -n "$watching" ]; then
-    view 30 >/dev/null &
+    # Still watching when the sender ends; the timeout stops the viewer's retries afterwards.
+    timeout 12 python3 "$here/cast_cycles.py" --password-file "$CONFIG/test-password" --cycles 1 \
+      --hold-min 30 --hold-max 30 >/dev/null 2>&1 &
     sleep 4
   else
     [ "$(view 3)" = '"frames": 0' ] && no_video=$((no_video + 1))
