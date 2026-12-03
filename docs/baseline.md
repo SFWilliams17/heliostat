@@ -178,8 +178,20 @@ median. At 2000 and 5000 px/s there were outliers up to about 550 px, probably b
 size when that step started; not repeated. Locked mouse not tested: pointer lock from the DevTools protocol fails in
 the test Chrome, with the old page as well.
 
-Not tried: Hyprland 0.57.2 (`resize.py` falls back to `hyprctl eval hl.monitor(...)`, read in its source only), a
-display scale other than 1, and the live desktop on 480 (it has stock pipewiresrc, so `--resize auto` stays off
+### The newest components: it does not work (container 9806, Arch), 3 Dec 2026
+
+Hyprland 0.57.2, xdg-desktop-portal-hyprland 1.5.0, PipeWire 1.6.12, GStreamer 1.28.9, the same host-only script.
+0.57.2 takes the `eval hl.monitor(...)` command (applied in 4 to 13 ms), and pipewiresrc 1.6.12 follows the new size
+without our patch: the caps at the new size arrive 11 to 30 ms after the command. Then the cast stops. One frame at
+the new size, sometimes two, then nothing for as long as it was watched (2 s per change in the script; about 7
+minutes for the sender already running on 9806, whose casts the first test change stalled). The portal logs "Out of
+buffers" about 20,000 times a minute meanwhile. The same with our patched 1.4.2 pipewiresrc built for 9806, and with
+plain SHM frames into a `fakesink` (no VA parts), so the stall is in the portal or below it. Portal 1.5.0 dropped the
+renegotiation it did whenever it ran out of buffers, which is what kept 1.4.1 going. So `--resize auto` is off with
+portal 1.5.0, and the feature needs that fixed (in the portal, or by the sender reopening the cast after a change)
+before it works on current Arch.
+
+Not tried: a display scale other than 1, and the live desktop on 480 (it has stock pipewiresrc, so `--resize auto` stays off
 there until the plugin is built).
 
 ## Run 31: flow control on a link that is too small (tailnet, proxmini, Hyprland), 3 Dec 2026

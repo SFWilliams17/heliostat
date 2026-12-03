@@ -7,6 +7,11 @@ stream with the new size, pipewiresrc pushes new caps, and the converter and eac
 encoder starting with a key frame. pipewiresrc in PipeWire 1.4.x cannot follow a format change unless patched
 (patches/pipewire-1.4-gst-renegotiation.patch); renegotiation_supported() says whether this one can.
 
+xdg-desktop-portal-hyprland 1.5.0 does not follow: after a size change it runs out of buffers and stops sending
+frames for good, to every cast of that output (tried on Hyprland 0.57.2 and PipeWire 1.6.12 with both pipewiresrc
+1.6.12 and the patched 1.4.2). 1.4.1 works because it renegotiates again whenever it runs out of buffers; 1.5.0
+dropped that. portal_follows() says whether the installed portal is one that works.
+
 Several viewers: the most recent request wins (a viewer that connects or resizes its window takes the screen). The
 person changing a window is the one looking at it; a first-viewer rule would tie the screen to a window that may be
 forgotten in a tab elsewhere. The others see the picture unscaled when it fits their window and scaled down when it
@@ -221,9 +226,38 @@ class Resizer:
 
 
 def pipewiresrc_version():
+    import gi
+    gi.require_version("Gst", "1.0")
     from gi.repository import Gst
+    Gst.init(None)  # does nothing when the sender has already started GStreamer
     plugin = Gst.Registry.get().find_plugin("pipewire")
     return plugin.get_version() if plugin else None
+
+
+PORTAL_PATHS = ("/usr/libexec/xdg-desktop-portal-hyprland", "/usr/lib/xdg-desktop-portal-hyprland")
+
+
+def portal_version():
+    """xdg-desktop-portal-hyprland's version, such as '1.4.1', or None when it is not found."""
+    import subprocess
+    for path in PORTAL_PATHS:
+        try:
+            out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        match = re.search(r"v?(\d+(?:\.\d+)+)", out)
+        if match:
+            return match.group(1)
+    return None
+
+
+def portal_follows(version):
+    """Whether this portal keeps a cast going through a size change: 1.4.x does, 1.5.0 stalls (module notes).
+    An unknown version counts as one that works, as before this check."""
+    if not version:
+        return True
+    numbers = tuple(int(n) for n in version.split(".")[:3])
+    return numbers < (1, 5, 0)
 
 
 def make_resizer(args, log=print):
@@ -244,6 +278,13 @@ def make_resizer(args, log=print):
             say(f"resize: off: {why}")
             return None
         say(f"resize: on, but {why}: every size change ends the cast and opens a new one")
+    portal = portal_version()
+    if not portal_follows(portal):
+        why = (f"xdg-desktop-portal-hyprland {portal} stops sending frames after a size change of the screen")
+        if args.resize == "auto":
+            say(f"resize: off: {why}")
+            return None
+        say(f"resize: on, but {why}: the picture will freeze at the first change")
     resizer = Resizer(HyprlandOutputs(args.wayland_display or None), args.resize_output or None,
                       parse_size(args.resize_min), parse_size(args.resize_max), log=say)
     say(f"resize: on (pipewiresrc {version}), screen between {args.resize_min} and {args.resize_max}")

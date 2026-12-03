@@ -161,7 +161,8 @@ included); the sender sets Hyprland's output to that size, rounded down to even 
 or resize wins; the others get the picture scaled to their window. `--resize auto` (the default) turns it on only when
 pipewiresrc can follow a size change of the cast: PipeWire 1.5.81 or later, or 1.4 with our patch, built and installed
 for the user that runs the sender with `sh trial/deploy/pipewire-gst/build.sh patches/pipewire-1.4-gst-renegotiation.patch`
-(needs `gcc pkg-config curl patch libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libpipewire-0.3-dev`).
+(needs `gcc pkg-config curl patch libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libpipewire-0.3-dev`),
+and only with xdg-desktop-portal-hyprland 1.4.x: 1.5.0 (Arch) freezes the picture at the first size change.
 `--resize on` forces it (with stock 1.4 each change then ends the cast and opens a new one), `--resize off` and
 `?resize=0` on the page turn it off. `window.heliostat.resize` has the state and the time of each change.
 
@@ -507,10 +508,17 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 - Changing the headless output's size at run time: Hyprland 0.55.2 takes `keyword monitor
   HEADLESS-2,1600x900@120,0x0,1` on its IPC socket (about 1 ms, any size). 0.57 reads its config as Lua and has no
   `keyword` command; the same is `eval hl.monitor({output = "HEADLESS-2", mode = "1600x900@120", position = "0x0",
-  scale = "1"})` (read in 0.57.2's source, not yet tried on a running 0.57). A config reload or a restarted Hyprland
+  scale = "1"})`, which Arch's 0.57.2 accepts (applied in 4 to 13 ms; `j/monitors` shows the old size for those
+  few milliseconds). A config reload or a restarted Hyprland
   goes back to the configured size; the sender sets the size again after it finds a new cast.
 - xdg-desktop-portal-hyprland answers a change of the output's size by renegotiating the same PipeWire stream, and
   sends its formats again every time it runs out of buffers ("Retrying screencopy" in its log).
+- xdg-desktop-portal-hyprland 1.5.0 (Arch, with Hyprland 0.57.2 and PipeWire 1.6.12) stops a cast for good at the
+  first size change of its output: the consumer gets new buffers and one frame, then the portal logs "Out of
+  buffers" about 20,000 times a minute and sends nothing. Every cast of that output stalls, other senders' too. It
+  is not pipewiresrc: our patched 1.4.2 and plain SHM into a `fakesink` stall the same way. 1.5.0 no longer
+  renegotiates when it runs out of buffers (`Screencopy.cpp`, the comment above "Retrying screencopy"); 1.4.1 did,
+  and with 1.4.1 the same changes work. `resize.py` keeps `--resize auto` off with 1.5.0.
 - pipewiresrc in PipeWire 1.4.x (Debian 13: 1.4.2) cannot follow a format change after the first: it forgets the
   caps it accepts once negotiated and the stream dies with "unhandled format". Fixed upstream in 1.5.81 (commit
   3c62d29a), which is what `patches/pipewire-1.4-gst-renegotiation.patch` carries. 1.4 already pushes new caps

@@ -101,6 +101,13 @@ class CommandsTest(unittest.TestCase):
         self.assertTrue(renegotiation_supported("1.5.81"))
         self.assertTrue(renegotiation_supported("1.6.0"))
 
+    def test_portal_follows(self):
+        self.assertTrue(resize.portal_follows("1.4.1"))
+        self.assertTrue(resize.portal_follows("1.3.11"))
+        self.assertFalse(resize.portal_follows("1.5.0"))
+        self.assertFalse(resize.portal_follows("1.6"))
+        self.assertTrue(resize.portal_follows(None), "unknown: as before")
+
 
 class FakeOutputs:
     """Hyprland's answers: 0.55 takes keywords; 0.57 only eval."""
