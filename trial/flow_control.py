@@ -103,6 +103,8 @@ class FlowControl:
         self.key_target_s = 0.0                    # and its size in seconds of the target it was sent at
         self.link_kbps = None                      # what the link delivered when it last had a queue
         self.link_at = None
+        self.loss_kbps = None                      # the target when losses last forced a cut
+        self.loss_at = None
         self.draining = False                      # a cut was made and its effect has not shown yet
         self.cut_id = 0                            # the last frame sent before that cut
         self.drained_at = None
@@ -353,6 +355,8 @@ class FlowControl:
             self.link_kbps, self.link_at = delivered, now
         if self.link_at is not None and now - self.link_at > LINK_FORGET_SECONDS:
             self.link_kbps = None
+        if self.loss_at is not None and now - self.loss_at > LINK_FORGET_SECONDS:
+            self.loss_kbps = None
         if self.draining and now - self.last_decrease > DRAIN_MOST_SECONDS:
             self.draining = False   # the cut did not drain the queue; if it is still there, cut again below
         if queued and not self.draining:
@@ -365,6 +369,7 @@ class FlowControl:
             if self.target_kbps > RECUT_ABOVE * aim:
                 self._cut(aim, now)
         elif lossy and now - self.last_decrease > 0.5:
+            self.loss_kbps, self.loss_at = self.target_kbps, now
             self._cut(self.target_kbps * LOSS_CUT, now, drain=False)
         elif not queued and not self.draining and queue < self.queue_low_ms():
             self._raise(now)
@@ -396,7 +401,10 @@ class FlowControl:
         # what the link carries.
         if self.sent_kbps(now) < USED_SHARE * self.target_kbps:
             return
-        link = self.link_kbps
+        # A rate at which losses forced a cut is a limit too: on a lossy link more bitrate is more packets a frame
+        # and more frames lost. Ramping straight back at the fast step after each loss cut swung the target from 500
+        # to 5600 and restarted the encoder 15 times in two minutes (3% loss, in order).
+        link = min((r for r in (self.link_kbps, self.loss_kbps) if r is not None), default=None)
         if link is None or self.target_kbps >= NEAR_TO * link:
             step = FAST_STEP     # past the old limit with no queue: the link got faster, or the cap lifted
         elif self.target_kbps >= NEAR_FROM * link:
