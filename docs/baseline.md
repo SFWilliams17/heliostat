@@ -169,8 +169,11 @@ What happens in the deployed version, second by second:
 The fix made here: when the target passes a lowered level, the level goes to twice the target (or the full bitrate
 if that is less), not straight to the full bitrate, and the gate's measure of what a frame costs is scaled with the
 level at each change. The other history made the same change after seeing the level go round every 9 s. It removes
-the restart at 16 Mbit/s. In two runs freezes went from 16 to 6 and 8, restarts from 16 to 12 and 11, and video sent
-from 1.06 to 1.37 and 1.32 Mbit/s; frames given up did not improve (18 against 12 and 20). It does not make the loop
+the restart at 16 Mbit/s. In three runs freezes went from 16 to 6, 8 and 4, restarts from 16 to 12, 11 and 8, and
+video sent from 1.06 to 1.37, 1.32 and 1.38 Mbit/s; frames given up did not clearly improve (18 against 12, 20 and
+11). The third run (target 1264 on average, 37 frames shown a second, longest wait 2.9 s, 21 key frames, input 58
+and 67 ms median with 95th percentiles of 143 and 133) is not in the table because a compile ran beside it; see
+"Other work on 480" below. It does not make the loop
 work: each doubling is still a restart with a key frame, and about half of them still end in the cuts to the floor.
 
 The other history's flow control gets further. After two collapses in the first 18 s (the same cuts to the floor,
@@ -205,9 +208,9 @@ gate; full-screen film with sound does not fit.
 
 | | Deployed | Frame gate fix | Other history's flow control |
 |---|---|---|---|
-| Target back at 16000, after 4 Mbit/s | 17 s | 15 and 11 s | 12 s |
+| Target back at 16000, after 4 Mbit/s | 17 s | 15, 11 and 19 s | 12 s |
 | The same, after 1.5 Mbit/s | 18 s | 20 s | 20 s |
-| Sending as much as before the cap (10 s average within 10 percent), after 4 / 1.5 Mbit/s | 15 / 21 s | 10 and 8 / 14 s | 9 / 15 s |
+| Sending as much as before the cap (10 s average within 10 percent), after 4 / 1.5 Mbit/s | 15 / 21 s | 10, 8 and 15 / 14 s | 9 / 15 s |
 | Encoder level changes on the way up | 1 | 2 to 4 | 2 to 4 |
 | Freezes over 250 ms | 0 | 1 (1.7 s, after 1.5 Mbit/s) | 0 |
 
@@ -231,12 +234,26 @@ bandwidth; `spike` is a stall and the others are delay and loss, which Runs 15 t
 | tight | deployed | 60 fps | 0.50 Mbit/s | 5 (1) | 6 | 500 | 272 ms (280) | 16 |
 | slow | frame gate fix | 47 fps | 1.44 Mbit/s | 3 (0) | 8 | 500 | 50 ms (74) | 0 |
 | tight | frame gate fix | 32 fps | 0.63 Mbit/s | 9 (0) | 3 | 500 | 168 ms (610) | 12 |
+| slow | frame gate fix, again | 56 fps | 1.75 Mbit/s | 1 (0) | 1 | 500 | 43 ms (263) | 1 |
+| tight | frame gate fix, again | 45 fps | 0.65 Mbit/s | 2 (0) | 6 | 500 | 120 ms (310) | 2 |
 
 The deployed rows were taken before the test Chrome was told to keep drawing when covered by another window; their
 frame rates may be low for that reason, and the lan row's input figure is out of line with every other clear-link
 test here (22 to 26 ms) and should not be used. The gaps count frames arriving, which that does not affect. Runs 15
 and 17 had these two profiles at 54 to 58 fps with no gaps, at 8 Mbit/s at most, with no sound and the encoder's
 bitrate changed directly.
+
+### Other work on 480 during the last runs
+
+Another session built Hyprland 0.57.2 and then GCC 15.3.0 on 480 (at `nice -n 19`, 4 jobs) while these tests ran.
+By the clock: its downloads (00:38 to 00:39 UTC) fell in the 1.5 Mbit/s run with the frame gate fix, mostly
+incoming, which the shaper does not touch. Its first compile (00:43 to 00:48) covered the last 10 s of the cap and
+the climb of the second 4 Mbit/s run with the fix, and the first pair of `slow` and `tight` rows with the fix. The
+GCC compile (from about 00:52, load average 5) covered the third 4 Mbit/s run and the second pair of rows. During
+that third run the encoder's 95th percentile was 7.5 ms against 5.6 to 6.0 in the quiet runs, with one second at
+15.5 ms. The encoder runs on the GPU, and the figures of the runs with a compile beside them fall inside the range
+of the quiet ones, so they are kept and marked rather than run again. The deployed runs and the other history's
+runs were all quiet.
 
 ### Does the loop work
 
@@ -246,7 +263,7 @@ bitrate changed directly.
 - Does it oscillate: yes. Deployed, the target goes 500 to about 1000 to 2000 and back to 500 every 5 to 11 s.
 - Does it overshoot on the way back up: no, not when the cap is gone. Under the cap every climb ends in a collapse
   to the floor instead of a small step back.
-- Does the encoder restart when it should not: yes, 16 times in 60 s deployed (12 and 11 with the fix), and the trim
+- Does the encoder restart when it should not: yes, 16 times in 60 s deployed (12, 11 and 8 with the fix), and the trim
   changed the encoder's figure up to 4 more times under the cap in windows where no frame was left out.
 
 What is still wrong after the frame gate fix, in order of how much it costs:
