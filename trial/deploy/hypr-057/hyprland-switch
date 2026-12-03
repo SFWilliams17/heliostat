@@ -1,0 +1,28 @@
+#!/bin/bash
+# Switch the live desktop between Hyprland builds, then restart it. Run as user dev on container 480:
+#   ~/.local/bin/hyprland-switch 057   # Hyprland 0.57.2 from /opt/hypr-057, portal 1.5.0
+#   ~/.local/bin/hyprland-switch 055   # back to Hyprland 0.55.2 from /opt/aq-rn, Debian's portal 1.4.1
+# The unit for each is kept in ~/.config/systemd/user/ as hyprland-headless.service.057 and .055; this copies one
+# over hyprland-headless.service and adds or removes the portal drop-in. Anything open on the desktop is lost.
+set -e
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+U=$HOME/.config/systemd/user
+VER=${1:?usage: hyprland-switch 057|055}
+[ -f "$U/hyprland-headless.service.$VER" ] || { echo "no $U/hyprland-headless.service.$VER" >&2; exit 1; }
+cp "$U/hyprland-headless.service.$VER" "$U/hyprland-headless.service"
+D=$U/xdg-desktop-portal-hyprland.service.d
+if [ "$VER" = 057 ]; then
+  mkdir -p "$D" && cp "$U/xdg-desktop-portal-hyprland-057.conf" "$D/hypr-057.conf"
+else
+  rm -f "$D/hypr-057.conf"; rmdir "$D" 2>/dev/null || true
+fi
+systemctl --user daemon-reload
+systemctl --user stop xdg-desktop-portal-hyprland.service 2>/dev/null || true
+systemctl --user restart hyprland-headless.service
+sleep 3
+systemctl --user is-active hyprland-headless.service
+hyprctl_bin=/usr/bin/hyprctl; [ "$VER" = 057 ] && hyprctl_bin=/opt/hypr-057/bin/hyprctl
+sig=$(for l in "$XDG_RUNTIME_DIR"/hypr/*/hyprland.lock; do grep -qx wayland-1 "$l" && basename "$(dirname "$l")"; done | tail -1)
+HYPRLAND_INSTANCE_SIGNATURE=$sig "$hyprctl_bin" version | head -1
+HYPRLAND_INSTANCE_SIGNATURE=$sig "$hyprctl_bin" monitors | grep -E "^Monitor|@"

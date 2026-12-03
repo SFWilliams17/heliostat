@@ -1,0 +1,27 @@
+[Unit]
+Description=Headless Hyprland 0.57.2 on the GPU render node (/opt/hypr-057, patched aquamarine), for Heliostat
+After=pipewire.service
+Conflicts=gnome-headless.service
+
+[Service]
+Environment=XDG_CURRENT_DESKTOP=Hyprland
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_SESSION_DESKTOP=Hyprland
+Environment=AQ_HEADLESS_RENDER_NODE=/dev/dri/renderD128
+# 1 gives the headless output a cursor plane (needed for the sender's --cursor local); 0 paints the cursor into
+# every frame, as 0.55.2 with /opt/aq-rn did.
+Environment=AQ_HEADLESS_CURSOR_PLANE=0
+# hyprctl must match the running Hyprland: the output script, the portal's picker and exec-once commands find it here.
+Environment=PATH=/opt/hypr-057/bin:/usr/local/bin:/usr/bin:/bin
+UnsetEnvironment=WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE LD_LIBRARY_PATH
+ExecStart=/opt/hypr-057/bin/Hyprland -c %h/.config/hypr/hyprland-057.conf
+ExecStartPost=%h/.local/bin/hyprland-add-headless-output HEADLESS-2
+ExecStartPost=-/usr/bin/systemctl --user reset-failed xdg-desktop-portal-hyprland.service
+ExecStartPost=-/usr/bin/systemctl --user restart xdg-desktop-portal.service
+Restart=on-failure
+RestartSec=2
+# A forked Hyprland child can hang in a futex after the main process exits; do not wait 90 s for it.
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target
