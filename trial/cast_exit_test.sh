@@ -8,6 +8,9 @@
 # restart, certificate renewal), KILL is the sender dying. With "watching" the sender ends while a viewer is still
 # connected. Prints how many rounds changed the desktop's main process (a crash; the unit restarts it).
 # CONFIG (default ~/.config/heliostat-crash) holds the test sender's password hash and its test-password file.
+# For a desktop other than the live one: DESKTOP_UNIT (default hyprland-headless), WAYLAND (default wayland-1), PORT
+# (default 8085) and ENVFILE, a file of VAR=value lines (DBUS_SESSION_BUS_ADDRESS, HYPRLAND_INSTANCE_SIGNATURE) the
+# test sender gets, such as the one trial/deploy/hypr-057/private-start.sh writes.
 count=${1:?count} signal=${2:?TERM or KILL} watching=${3:-}
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 CONFIG=${CONFIG:-$HOME/.config/heliostat-crash}
@@ -26,7 +29,7 @@ for round in $(seq 1 "$count"); do
   sleep 3
   if [ -n "$watching" ]; then
     # Still watching when the sender ends; the timeout stops the viewer's retries afterwards.
-    timeout 12 python3 "$here/cast_cycles.py" --password-file "$CONFIG/test-password" --cycles 1 \
+    timeout 12 python3 "$here/cast_cycles.py" --url "ws://127.0.0.1:$PORT/ws" --unit "$DESKTOP_UNIT" --password-file "$CONFIG/test-password" --cycles 1 \
       --hold-min 30 --hold-max 30 >/dev/null 2>&1 &
     sleep 4
   else
@@ -39,7 +42,8 @@ for round in $(seq 1 "$count"); do
   if [ "$(desktop)" != "$before" ]; then
     crashes=$((crashes + 1))
     echo "round $round: desktop crashed"
-    until [ "$(systemctl --user show hyprland-headless -p ActiveState --value)" = active ]; do sleep 5; done
+    [ "$DESKTOP_UNIT" = hyprland-headless ] || break   # a private desktop is not restarted
+    until [ "$(systemctl --user show "$DESKTOP_UNIT" -p ActiveState --value)" = active ]; do sleep 5; done
     sleep 5
   fi
 done
