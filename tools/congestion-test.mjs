@@ -2,7 +2,8 @@
 //
 //   node tools/congestion-test.mjs <url> cookie:<file> <profile-dir> <seconds> [input test times, e.g. 12,50,110] [page query]
 //
-// Uses a session cookie (value in the file), so no password is typed. Each line is JSON with this PC's clock (t,
+// Uses a session cookie (value in the file), so no password is typed. CHROME_ARGS adds Chrome flags (a certificate to
+// trust, for example). Each line is JSON with this PC's clock (t,
 // seconds): frames really put on screen in that second and the longest wait between two of them (counted with the
 // video element's own frame callback, so frames that arrive but cannot be decoded do not count), the longest wait
 // between two arriving frames, and the page's running totals (frames given up, packets rebuilt, reconnects).
@@ -21,7 +22,7 @@ const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe
   // A window that another covers must go on showing frames, or the run measures nothing (CLAUDE.md).
   '--disable-features=CalculateNativeWinOcclusion', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
   '--disable-background-timer-throttling', '--window-position=32,94',
-  '--window-size=1157,1048', 'about:blank'], { stdio: 'ignore' });
+  '--window-size=1157,1048', ...(process.env.CHROME_ARGS || '').split(' ').filter(Boolean), 'about:blank'], { stdio: 'ignore' });
 
 let target;
 for (let i = 0; i < 50 && !target; i++) {
@@ -50,7 +51,7 @@ const SAMPLE = `JSON.stringify((() => { const h = window.heliostat, n = h.net, w
     gaps250: w.gaps250, arriveGapMax: Math.round(Math.max(0, ...arrive, n.lastArrival ? now - n.lastArrival : 0)),
     drops: n.drops, reconnects: n.reconnects, transport: h.host && h.host.transport,
     r2p: h.frames && h.frames.receiveToPresent && h.frames.receiveToPresent.avg,
-    decodeQueueDrops: h.frames && h.frames.decodeQueueDrops, dg: h.datagram && { ...h.datagram },
+    decodeQueueDrops: h.frames && h.frames.decodeQueueDrops, dg: h.datagram && { ...h.datagram }, dgError: h.datagramError,
     audio: h.audio && { underruns: h.audio.underruns, bufferedMs: h.audio.bufferedMs } };
   w.shown = 0; w.gapMax = 0; w.gaps250 = 0; return out; })())`;
 
