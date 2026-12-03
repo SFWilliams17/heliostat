@@ -67,7 +67,8 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/cursor.js` | The page's side: the picture becomes the video's CSS cursor; with the mouse locked it is drawn over the video at a predicted position; the cursor measurements |
 | `tools/cursor-test.mjs` | Checks the local cursor in a test Chrome: shapes, scaling, distance from the host's pointer, shape change time, locked mouse, and the old mode |
 | `trial/deploy/cursor-desktop/` | Scripts for a second, private Hyprland on 480 (own socket, own D-Bus session, cursor plane on), to test without touching the live desktop |
-| `patches/` | Patches we carry for other projects (aquamarine: Hyprland headless on a render device, and a cursor plane for the headless output) |
+| `patches/` | Patches we carry for other projects (aquamarine: Hyprland headless on a render device, and a cursor plane for the headless output); `aquamarine-0.16-*` for the live 0.57.2, the unnumbered ones for 0.11.0 (0.55.2) |
+| `trial/deploy/hypr-057/` | Hyprland 0.57.2 for container 480: `build.sh` (every component from source into `/opt/hypr-057`), the live unit, Lua config and portal drop-in, `hyprland-switch`, and the scripts for a private test desktop and its benchmarks |
 | `trial/motion_bench.py` | Host cost and frame rate while the pointer moves all the time (`host_bench.py` measures a still screen) |
 | `trial/signed_in.py` | Signs the host test tools in (`--password-file`) |
 | `trial/sender_ws.py` | Host program, WebCodecs version: capture, encode, frames over a WebSocket, host-side timing |
@@ -146,8 +147,8 @@ delay. With "Lock mouse (raw)" the page draws the picture itself at the host's r
 since. It needs Hyprland started with `AQ_HEADLESS_CURSOR_PLANE=1` and the aquamarine build with
 `patches/aquamarine-headless-cursor-plane.patch`; without those the cursor stays in the video and the page gets
 "hidden". A screen cast has one cursor mode for its whole life, so local-cursor viewers share a second kept
-cast beside the usual one (`capture_keeper.py`); it opens when the first of them comes. The live desktop does not
-have the patch yet. `window.heliostat.measureCursorDistance()` and
+cast beside the usual one (`capture_keeper.py`); it opens when the first of them comes. The live desktop (0.57.2) has the
+patch but starts with `AQ_HEADLESS_CURSOR_PLANE=0`, so the cursor stays in the video there. `window.heliostat.measureCursorDistance()` and
 `measureShapeChange()` are the measurements (Run 29); "Measure input delay" only works with the cursor in the video.
 
 Datagrams: video goes over WebTransport datagrams by default (`--no-datagrams` turns it off), on UDP at the web
@@ -221,8 +222,13 @@ what else was running.
 - Connect: `ssh -F C:/Hyper-V/heliostat-dev/ssh_config heliostat-gpu` (root, same key as the dev VM). Run the trial
   as user `dev`: `sudo -u dev ~/trial/serve.sh --encoder va` (or `--encoder x264`), then forward port 8082 to
   `localhost` on this PC as for the VM and open it in Chrome.
-- The desktop is Hyprland: `hyprland-headless`, a `systemctl --user` service of `dev`, enabled, starting the patched
-  build in `/opt/aq-rn` (see the Hyprland notes below). `gnome-headless` is still installed but disabled; the two
+- The desktop is Hyprland 0.57.2 (since 3 Dec 2026): `hyprland-headless`, a `systemctl --user` service of `dev`,
+  enabled, starting the patched build in `/opt/hypr-057` with the Lua config `~/.config/hypr/hyprland-057.lua` and the
+  0.57 portal (drop-in `xdg-desktop-portal-hyprland.service.d/hypr-057.conf`). Built by
+  `trial/deploy/hypr-057/build.sh` with GCC 16 from `/opt/gcc-16` (build only); copies of the unit, config and drop-in
+  are beside it. The way back to 0.55.2 (`/opt/aq-rn`, `hyprland-rn.conf`) is one command, as `dev`:
+  `~/.local/bin/hyprland-switch 055` (`057` switches forward again); both units are kept as
+  `hyprland-headless.service.055` and `.057` in `~dev/.config/systemd/user/`. A snapshot `pre-hypr057` of 480 exists. `gnome-headless` is still installed but disabled; the two
   services conflict, so start one or the other. Both draw on the GPU. `vainfo --display drm` shows the encoders:
   H.264, HEVC and AV1.
 
@@ -234,7 +240,7 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 - `heliostat` (a `systemctl --user` service of `dev`, enabled) runs `sender_ws.py --bind 127.0.0.1` with the tailnet
   certificate. Since 30 Nov 2026 (owner's choice after Run 13) it uses the GPU encoder (`--encoder va`) at up to 16
   Mbit/s (`--bitrate 16000`, so a frame at 120 fps gets the data it had at 8 Mbit/s and 60 fps), and Hyprland's output
-  and the portal's cap run at 120 Hz (`hyprland-rn.conf` monitor lines, `max_fps` in `xdph.conf`). The 60 Hz and x264
+  and the portal's cap run at 120 Hz (`hyprland-057.lua` monitor lines, `max_fps` in `xdph.conf`). The 60 Hz and x264
   versions are kept beside them as `.60hz` and `.x264`. Listening on 127.0.0.1 keeps it off the LAN; Tailscale still
   reaches it.
 - Since 30 Nov 2026 (owner's choice after Run 22) it sends HEVC (`--codec hevc`) to any Chrome that can decode it and
@@ -368,11 +374,13 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   patched aquamarine 0.11.0 built into `/opt/aq-rn`: a 1920x1080 headless output drawn by radeonsi, `grim` working, and
   a portal screen cast delivering DMA-BUF frames to `vah264enc` at about 58 fps. The full setup (unit
   `hyprland-headless.service`, `~/.config/hypr/hyprland-rn.conf`, `xdph.conf` with a picker script that chooses the
-  first screen, `~/.local/bin/hyprland-add-headless-output`) is in the container. Details that matter:
+  first screen, `~/.local/bin/hyprland-add-headless-output`) is in the container. Since 3 Dec 2026 the live desktop
+  is 0.57.2 with the same patch ported to aquamarine 0.16 (`patches/aquamarine-0.16-*`); `/opt/aq-rn` is the way
+  back. Details that matter:
   - Run a copy of the binary (`/opt/aq-rn/bin/Hyprland`): `/usr/bin/Hyprland` has `cap_sys_nice`, so the loader
     ignores `LD_LIBRARY_PATH`.
-  - The headless output must be created after start (`hyprctl output create headless`); `exec-once` does not run
-    until an output exists.
+  - The headless output must be created after start (`hyprctl output create headless`); `exec-once` (0.57:
+    `hl.on("hyprland.start", ...)`) does not run until an output exists.
   - The unit needs `TimeoutStopSec=5`: a forked Hyprland child hangs on exit.
   - `pipewiresrc` needs `stream-properties="props,media.type=Video"` for WirePlumber 0.5.8 to find the target, and a
     `vapostproc` after it so the DMA-BUF format negotiates as linear.
@@ -382,7 +390,9 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   uses a null pointer (`~CGLRenderbuffer`). It is a race, about 1 in 50 viewer disconnects here. Hyprland 0.56.0 and
   later have the fix (PR 15167, a null check); no 0.55.x has it, and 0.53 and 0.54 never had the bug. Debian 13
   backports still ships 0.55.2; Debian testing and Arch have 0.57.2 (2 Dec 2026). The portal 1.5.0 cancels the
-  waiting request when a cast ends, but not when buffers are freed by a reconnect or a suspend.
+  waiting request when a cast ends, but not when buffers are freed by a reconnect or a suspend. The live desktop is
+  0.57.2 since 3 Dec 2026, which has the fix (0 crashes in 100 cast-per-viewer cycles); the rules below stay, since
+  they cost nothing and the way back is 0.55.2.
 - So the sender never ends a cast because a viewer left. `capture_keeper.py` opens one cast when the first viewer
   comes and keeps it until the sender exits; a viewer only adds and removes its own encoder behind a tee. Rules that
   keep this safe:
@@ -489,6 +499,19 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   against 45 ms from the PC to the container. Cause not established (`docs/baseline.md`, Run 28).
 - A fault that shows only now and then may be the garbage collector. The clipboard one appeared only on a sender
   that had just generated its bindings (more memory churn); forcing `gc.collect()` made it happen every time.
+- Hyprland 0.57 reads its config only as Lua (`hl.monitor`, `hl.config`, `hl.on("hyprland.start", ...)` in place of
+  `exec-once`); a `.conf` file is parsed as Lua and fails. `Hyprland --verify-config -c <file>` checks one. It also
+  draws a warning on screen when not started through `start-hyprland`, unless `misc.disable_watchdog_warning = true`.
+- Hyprland 0.57.2 and its libraries need GCC 16 to build (`append_range`, `std::ranges::starts_with`); Debian 13 has
+  14. `build.sh` builds GCC 16.2.0 into `/opt/gcc-16` and copies its `libstdc++` into `/opt/hypr-057/lib`; every
+  binary there has a run path to that folder, so nothing needs `LD_LIBRARY_PATH`.
+- Debian's `libseat.pc` adds `-L/usr/lib/x86_64-linux-gnu`, so a CMake build in a private prefix links Debian's older
+  libinput and xkbcommon instead of the prefix's. `build.sh` names the libraries outright (`pkgcfg_lib_deps_*`).
+- Hyprland's lock files in `$XDG_RUNTIME_DIR/hypr/*/hyprland.lock` stay behind after a crash, so several can name
+  `wayland-1`. The live instance is the one whose process (line 1 of the lock) is alive; `hyprland-switch` checks that.
+- Git Bash rewrites `/home/...` in environment variables passed to Windows programs such as Node; run Node tools that
+  take a host path in a variable (`HOST_TRIAL`) from PowerShell. A test Chrome profile keeps its session cookie, so a
+  fresh profile per `browser-check.mjs` run avoids a stale sign-in.
 
 ## Rules
 

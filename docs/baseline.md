@@ -91,6 +91,124 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Hyprland 0.57.2 against 0.55.2 (proxmini, a private Hyprland, test Chrome on this PC), 3 Dec 2026
+
+The change measured here: the desktop on container 480 moves from Hyprland 0.55.2 (Debian 13 backports, aquamarine
+0.11.0) to 0.57.2 built from source into `/opt/hypr-057` (`trial/deploy/hypr-057/build.sh`: aquamarine 0.16 with
+both patches ported, `xdg-desktop-portal-hyprland` 1.5.0, GCC 16 to build). Reason: 0.55.0 to 0.55.4 crash when a
+screen cast's buffers are freed (Run 27); 0.56.0 and later have the fix.
+
+Setup: a second Hyprland beside the live one (`trial/deploy/hypr-057/private-start.sh 057|055`: own socket and D-Bus
+session, 1920x1080 at 120 Hz on the render node). Both versions carry the same two aquamarine patches; 0.55.2 runs
+with portal 1.4.1, 0.57.2 with 1.5.0. The same merged sender (`--encoder va --codec hevc --bitrate 16000
+--insecure-http --cursor local`) on port 8088. The screen is a terminal clock unless it says YouTube (Firefox full
+screen). Runs alternate between the two versions; the live desktop kept running beside them on the same GPU.
+
+### Does everything work on 0.57.2
+
+| Check | Result |
+|---|---|
+| Headless output on the GPU | 1920x1080 at 120 Hz, drawn by radeonsi, GBM allocator on `renderD128` |
+| `grim` | 1920x1080 picture |
+| Portal screen cast into `vah265enc` | yes, Chrome decodes `hvc1`, 57 fps shown on the clock |
+| Input (virtual pointer and keyboard) | input delay test 125 of 125 found, none missed |
+| Clipboard (`tools/clipboard-test.mjs`, 20 rounds) | every check passes, 0 failures (numbers below) |
+| Local cursor with the cursor plane (`tools/cursor-test.mjs`) | shapes exact, scaling right, 40 of 40 shape changes, old mode 20 of 20 |
+| A local-cursor page and a cursor-in-video viewer at once (two kept casts) | both work; the second viewer kept 58 captured fps for 100 s, no crash |
+| Locked mouse in the cursor test | Chrome did not grant pointer lock; the same on 0.55.2, so it is the test Chrome, not Hyprland |
+
+0.57.2 needs a Lua config (it no longer reads the old format) and draws a warning on screen unless
+`misc.disable_watchdog_warning` is set, because Heliostat starts it through systemd, not `start-hyprland`.
+
+### Frame rate and host cost
+
+`host_bench.py` (pointer still) and `motion_bench.py` (pointer circling), 15 s each. CPU is percent of one core.
+
+| Case | Figure | 0.55.2 | 0.57.2 |
+|---|---|---|---|
+| Clock, no cursor plane, pointer still | captured fps | 84.2, 83.7 | 83.8, 84.9 |
+| | encode, ms | 5.97, 6.00 | 5.97, 5.94 |
+| Clock, no cursor plane, pointer moving | captured fps | 119.9, 119.6 | 120.0, 119.8 |
+| | Hyprland CPU / sender CPU / GPU busy | 6 / 12 / 30, 7 / 14 / 29 | 6 / 12 / 26, 6 / 14 / 28 |
+| Clock, cursor plane, local cursor, pointer moving | captured fps | 57.1 | 56.9 |
+| | Hyprland CPU / sender CPU / GPU busy | 4 / 11 / 20 | 5 / 11 / 20 |
+| YouTube, no cursor plane, pointer still | captured fps / encode ms | 117.5 / 4.22 | 116.0 / 4.28 |
+| YouTube, no cursor plane, pointer moving | captured fps | 115.0 | 116.3 |
+| | Hyprland CPU / sender CPU / GPU busy | 8 / 16 / 40 | 8 / 15 / 39 |
+
+No difference beyond run-to-run noise.
+
+### Input to display
+
+`tools/browser-check.mjs` ("Measure input delay", 25 inputs a run, cursor in the video, clock, no cursor plane),
+five runs per version, alternating. Input to presented, median of each run:
+
+| Version | Runs (ms) | Median of the runs |
+|---|---|---|
+| 0.55.2 | 13.7, 10.5, 10.6, 13.1, 15.5 | 13.1 ms |
+| 0.57.2 | 17.0, 12.8, 11.8, 14.0, 15.0 | 14.0 ms |
+
+The runs of one version spread over 5 to 6 ms, so the 1 ms between the medians is not a difference. Input to display
+on this PC moved between 20 and 140 ms from run to run on both versions (it depends on this PC's own screen timing
+for a test window that is not in front) and is left out.
+
+### Clipboard on 0.57.2
+
+Medians over 20 copies (10 for 1 MB), on the LAN through an SSH forward:
+
+| Direction | Short text | 100 kB | 1 MB |
+|---|---|---|---|
+| PC to host: page gets focus to the desktop holding it | 30.5 ms | 40.6 ms | 91.0 ms |
+| Host to PC: app copies to the text on the PC's clipboard | 56.2 ms | 58.8 ms | 90.5 ms |
+
+About 53 ms of the host-to-PC time is the test's own `wl-copy` starting up and Hyprland announcing the new selection
+(`appToAnnounced`); from the announcement to the PC's clipboard takes 1.8 ms for short text.
+
+### Crashes on 0.57.2
+
+YouTube playing full screen throughout; a crash is a change of the private Hyprland's main process.
+
+| Test | 0.55.2 (Run 27) | 0.57.2 |
+|---|---|---|
+| Viewer connects and disconnects, old sender (a new cast for every viewer, so every disconnect frees the buffers) | 1 crash in 50 | 0 in 100 |
+| Viewer cycles, merged sender (one cast kept) | 0 in 160 | not repeated: no cast ends |
+| Sender stopped (TERM) while a viewer watches | 0 in 50 (stops and kills) | 0 in 25 |
+| Sender killed (KILL) while a viewer watches | | 0 in 25 |
+
+The same Hyprland process ran from the first of the 100 cycles to the last exit round (about 40 minutes).
+### Rebuilt with the newest release of every component
+
+After the runs above the prefix was rebuilt with the newest release of each Hyprland library and tool (owner's rule,
+3 Dec 2026): hyprutils 0.14.4, hyprcursor 0.1.14, hyprgraphics 0.7.0, aquamarine 9887f39574 (0.16.0 plus fixes),
+`xdg-desktop-portal-hyprland` 85450448ea (1.5.0 plus one fix), libinput 1.32.0, xkbcommon 1.13.2, wayland-protocols
+1.50 (revisions in `build.sh`). Hyprland itself stays 0.57.2, the newest release. Checks on the rebuilt prefix:
+
+| Check | Result |
+|---|---|
+| `tools/browser-check.mjs` | 56 fps shown, input to presented p50 21.2 ms, 0 missed |
+| Clipboard, 10 rounds | 0 failures |
+| Local cursor | shapes exact; shape changes 1 missed in 40, then 0 in 3 runs of 40 (1 in 160); old mode 20 of 20 |
+
+Frame rate, back to back on a loaded GPU: containers 9801 to 9803 were encoding for other tests, the GPU was 43
+percent busy before the first run and CPU figures roughly doubled, so only the frame rate is comparable. Captured
+fps, pointer still / pointer moving, 15 s each:
+
+| Case | 0.57.2 | 0.55.2 |
+|---|---|---|
+| Clock, no cursor plane, first pair | 69.1 / 102.3 | 76.3 / 82.5 |
+| Clock, no cursor plane, second pair | 70.6 / 108.6 | 77.3 / 117.3 |
+| Cursor plane, local cursor | 68.1 / 56.4 | 80.9 / 56.3 |
+| YouTube | 63.9 / 61.7 | 60.3 / 60.8 |
+
+The order flips between cases and pairs: no consistent difference, as on the quiet machine.
+
+### On the live desktop
+
+The live `hyprland-headless` was switched to 0.57.2 at 04:37 UTC on 3 Dec (`~dev/.local/bin/hyprland-switch 057`),
+with the live sender (`~dev/trial`) unchanged and only restarted by the switch. `tools/browser-check.mjs` over the
+tailnet (`https://heliostat-gpu.example.ts.net:8082/`): HEVC, 56.8 fps shown, round trip p50 2.9 ms, input to
+presented p50 19.1 ms (25 inputs, 0 missed), receive to display 42.8 ms. The output runs at 1920x1080 at 120 Hz.
+
 ## Run 31: flow control on a link that is too small (tailnet, proxmini, Hyprland), 3 Dec 2026
 
 The whole loop (the page's acknowledgements, `flow_control.py` choosing a target, `frame_gate.py` holding the VA

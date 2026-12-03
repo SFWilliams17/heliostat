@@ -87,8 +87,12 @@ async def run(args):
         if crashed:
             crashes.append(cycle)
             print(json.dumps({"cycle": cycle, "crash": True, "frames": frames, "hold": round(hold, 1)}), flush=True)
+            waited = 0
             while unit_state(args.unit).get("ActiveState") != "active":  # the unit restarts the desktop
                 await asyncio.sleep(5)
+                waited += 5
+                if waited > 300:  # a desktop that is not restarted (a private test one): stop here
+                    raise SystemExit(json.dumps({"label": args.label, "stoppedAtCycle": cycle, "crashes": len(crashes)}))
             before = unit_state(args.unit)
         elif args.verbose:
             print(json.dumps({"cycle": cycle, "frames": frames, "hold": round(hold, 1)}), flush=True)
