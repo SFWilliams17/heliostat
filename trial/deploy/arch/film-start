@@ -1,0 +1,12 @@
+#!/bin/sh
+# Show the full-screen YouTube film used as test content (the same page and Firefox settings as on 480): serve
+# ~/.cache/heliostat-yt on 127.0.0.1:8090 and open it in Firefox in kiosk mode on the live desktop. Run as dev.
+# Installed by setup.sh step "film" as ~/.local/bin/film-start. Stop with: film-start stop
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+systemctl --user stop heliostat-film heliostat-film-page 2>/dev/null
+systemctl --user reset-failed heliostat-film heliostat-film-page 2>/dev/null
+[ "$1" = stop ] && exit 0
+sig=$(for l in "$XDG_RUNTIME_DIR"/hypr/*/hyprland.lock; do grep -qx wayland-1 "$l" && basename "$(dirname "$l")"; done | tail -1)
+systemd-run --user --unit=heliostat-film-page --collect python3 -m http.server 8090 --bind 127.0.0.1 --directory "$HOME/.cache/heliostat-yt" >/dev/null
+systemd-run --user --unit=heliostat-film --collect -E WAYLAND_DISPLAY=wayland-1 -E HYPRLAND_INSTANCE_SIGNATURE="$sig" \
+    -E MOZ_ENABLE_WAYLAND=1 firefox --profile "$HOME/.cache/heliostat-ff" --kiosk http://127.0.0.1:8090/ >/dev/null

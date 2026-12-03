@@ -1,0 +1,12 @@
+[Unit]
+Description=Heliostat sender (trial), on Python 3.15 from /opt/heliostat
+After=hyprland-headless.service
+
+[Service]
+Environment=WAYLAND_DISPLAY=wayland-1
+WorkingDirectory=%h/trial
+ExecStart=/opt/heliostat/bin/python3 %h/trial/sender_ws.py --port 8082 --bind 127.0.0.1 --insecure-http --encoder va --codec hevc --bitrate 16000 --wayland-display wayland-1 --cursor local --config-dir %h/.config/heliostat-arch
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

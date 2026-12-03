@@ -1,0 +1,4 @@
+#!/bin/sh
+# Non-interactive picker for xdg-desktop-portal-hyprland: share the first monitor.
+out=$(hyprctl monitors | awk '/^Monitor /{print $2; exit}')
+printf '[SELECTION]/screen:%s\n' "$out"
