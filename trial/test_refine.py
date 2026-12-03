@@ -37,7 +37,7 @@ class Desktop:
                 size = BUDGET * SMALL_SHARE / 2
             else:   # spends a varying part of its budget, never in a cycle
                 size = BUDGET * (0.3 + 0.7 * (self.repeats_since_change * 0.618034 % 1))
-        self.refiner.on_encoded(kind, size, BUDGET)
+        self.refiner.on_encoded(kind, size, BUDGET, key=kind == "key")
         self.refiner.on_sent(self.next_id, now)
         self.next_id += 1
 
@@ -161,6 +161,24 @@ class RefinerTest(unittest.TestCase):
         asked[0] = True
         d.push(10.0, False)
         self.assertEqual(d.passed[-1], (10.0, "key"))
+
+    def test_a_key_frame_on_a_still_screen_is_refined_again(self):
+        r = Refiner()
+        asked = [False]
+        d = Desktop(r, small_after=1, key_wanted=lambda now: asked[0])
+        d.run([0.0], 10.0)
+        asked[0] = True
+        d.push(10.0, False)
+        asked[0] = False
+        self.assertEqual(r.state, "live")
+        d.passed.clear()
+        last = 10.0
+        while last < 12.0:   # the capture's repeats from here on
+            last += r.keepalive_ms / 1000
+            d.push(last, False)
+        refines = [t for t, k in d.passed if k == "refine"]
+        self.assertAlmostEqual(refines[0] - 10.0, STILL_SECONDS, delta=0.01)
+        self.assertEqual(r.state, QUIET)
 
     def test_a_last_frame_never_acknowledged_is_sent_once_more(self):
         r = Refiner()

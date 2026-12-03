@@ -417,7 +417,7 @@ class Session:
             # A refinement frame is a correction to a still picture, not what a live frame costs: the trim and the
             # gate learn nothing from it. The trim compares what the encoder spent with its budget, filler
             # included; the gate and refine.py go by what is sent.
-            refine_kind = self.encoded_kind(size)
+            refine_kind = self.encoded_kind(size, key)
             if self.trim and refine_kind != "refine":
                 self.trim.on_frame(encoded, self.given_kbps)
             if self.gate and refine_kind != "refine":
@@ -562,7 +562,7 @@ class Session:
             self.set_keepalive(keepalive)
         return Gst.PadProbeReturn.OK if kind is not None else Gst.PadProbeReturn.DROP
 
-    def encoded_kind(self, size):
+    def encoded_kind(self, size, key):
         """What refine.py made of the frame now leaving the encoder (frames leave in the order they went in: no
         B-frames). Called with the lock held."""
         if not self.refiner:
@@ -572,7 +572,7 @@ class Session:
             self.frame_fps = (self.trim.nominal_fps if self.trim else
                               fps_from_caps(self.enc.get_static_pad("sink").get_current_caps().to_string()
                                             if self.enc else "") or 60)
-        self.refiner.on_encoded(kind, size, self.level_kbps * 125 / self.frame_fps)
+        self.refiner.on_encoded(kind, size, self.level_kbps * 125 / self.frame_fps, key)
         return kind
 
     def set_keepalive(self, keepalive):

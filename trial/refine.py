@@ -23,12 +23,14 @@ So each frame offered to the encoder is one of:
   give: on a grainy natural picture it sends a frame of its full budget, then an empty one, and the picture gets no
   sharper (its rate control keeps the quantizer while each frame spends its budget); after a restart it can
   alternate two sizes on text. Frames of the same size one after another are not a cycle: a slow refinement at a
-  low bitrate spends the whole budget on every frame and still gains a little each time. The first one
-  also carries the newest picture if the frame gate left the last live frame out.
+  low bitrate spends the whole budget on every frame and still gains a little each time. The first
+  refinement frame also carries the newest picture if the frame gate left the last live frame out.
 - then quiet: every repeat is dropped, except one when a key frame has been asked for (the encoder makes one only
   when it gets a frame), and one when the last frame sent has not been acknowledged after ACK_WAIT_SECONDS (lost
   whole on the way: the page notices a loss only when a later frame arrives, and then asks for a key frame), once
   per still spell.
+A key frame that comes out on a still screen (asked for after a loss, or the encoder's own every 1024 frames) is
+coded afresh at one frame's budget, so it counts as a change: refinement starts again STILL_SECONDS later.
 
 A live picture ends a refinement at once; nothing waits for it. The capture's keepalive follows the state
 (keepalive_ms): STILL_SECONDS after a change, so the first repeat arrives when the screen counts as still; the
@@ -68,6 +70,7 @@ class Refiner:
         self.small = 0
         self.sizes = []
         self.cycling = 0
+        self.last_offer_at = None
         self.last_sent_id = None    # the last frame sent, and whether the page has it
         self.last_sent_at = None
         self.acked = True
@@ -80,6 +83,7 @@ class Refiner:
     def offer(self, fresh, now, key_wanted=False):
         """A frame on its way to the encoder. fresh: a new picture, not a repeat of the last one. Returns what to do
         with it: "live", "refine", "key" or "resend" to pass it, None to leave it out."""
+        self.last_offer_at = now
         if fresh:
             self.state = LIVE
             self.changed_at = now
@@ -109,8 +113,16 @@ class Refiner:
         self.dropped += 1
         return None
 
-    def on_encoded(self, kind, size, budget_bytes):
+    def on_encoded(self, kind, size, budget_bytes, key=False):
         """A frame came out of the encoder. kind: what offer() said when it went in."""
+        if key and kind != "live":
+            # A key frame on a still screen (asked for after a loss, or the encoder's own) is coded afresh at a
+            # frame's budget, so what the refinement gained is gone: count the screen as just changed and refine
+            # again from STILL_SECONDS on.
+            self.state = LIVE
+            self.changed_at = self.last_offer_at
+            self.resent = False
+            return
         if kind != "refine" or self.state != REFINING:
             return
         self.small = self.small + 1 if budget_bytes and size < SMALL_SHARE * budget_bytes else 0
