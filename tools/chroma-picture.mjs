@@ -5,12 +5,12 @@
 //   node tools/chroma-picture.mjs <out.png> <profile-dir> [photo.jpg]
 //
 // The photo is any local picture; it is served to the page and is not copied into the repo.
-import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { startChrome } from './test-chrome.mjs';
 
 const [out, profile, photo = ''] = process.argv.slice(2);
 if (!out || !profile) throw new Error('usage: chroma-picture.mjs <out.png> <profile-dir> [photo.jpg]');
@@ -25,16 +25,12 @@ const server = createServer((req, res) => {
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const url = `http://127.0.0.1:${server.address().port}/${photo ? '?photo=/photo' : ''}`;
 
-const port = 9336;
-const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [`--user-data-dir=${profile}`,
-  `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--mute-audio',
-  '--force-device-scale-factor=1', '--window-position=0,0', '--window-size=1000,700', 'about:blank'], { stdio: 'ignore' });
-let target;
-for (let i = 0; i < 50 && !target; i++) {
-  await sleep(200);
-  try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); } catch { /* starting */ }
-}
-if (!target) { chrome.kill(); server.close(); throw new Error('Chrome did not start'); }
+const port = Number(process.env.CDP_PORT || 9350);
+let chrome, target;
+try {
+  ({ chrome, target } = await startChrome({ profile, port,
+    args: ['--force-device-scale-factor=1', '--window-position=0,0', '--window-size=1000,700'] }));
+} catch (error) { server.close(); throw error; }
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
 let nextId = 1;

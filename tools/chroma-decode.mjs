@@ -13,11 +13,12 @@
 // canvas, and the same frame shown through a MediaStreamTrackGenerator and a <video> as webcodecs.html shows it,
 // then drawn from the video. The check reads the picture's strip of one-pixel red and blue columns
 // (tools/chroma-page.html): full colour keeps neighbouring columns apart, 4:2:0 blends them to purple.
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { startChrome } from './test-chrome.mjs';
 
 const [mode, ...rest] = process.argv.slice(2);
 
@@ -178,18 +179,11 @@ async function run(dir, profile, filter = '') {
     res.writeHead(200); res.end(body);
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const port = 9337;
-  const chrome = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', [`--user-data-dir=${profile}`,
-    `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--mute-audio',
-    '--disable-features=CalculateNativeWinOcclusion', '--disable-backgrounding-occluded-windows',
-    '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
-    '--window-position=32,94', '--window-size=900,600', 'about:blank'], { stdio: 'ignore' });
-  let target;
-  for (let i = 0; i < 50 && !target; i++) {
-    await sleep(200);
-    try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); } catch { /* starting */ }
-  }
-  if (!target) { chrome.kill(); server.close(); throw new Error('Chrome did not start'); }
+  const port = Number(process.env.CDP_PORT || 9351);
+  let chrome, target;
+  try {
+    ({ chrome, target } = await startChrome({ profile, port, args: ['--window-position=32,94', '--window-size=900,600'] }));
+  } catch (error) { server.close(); throw error; }
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
   let nextId = 1;
