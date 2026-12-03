@@ -73,6 +73,8 @@ USED_SHARE = 0.3           # the bitrate only goes up while the stream sends at 
 LINK_FORGET_SECONDS = 60.0  # a link rate this old is forgotten
 SKIP_MS = 250              # a backlog longer than this starts a skip
 SKIP_KEY_TIMES = 2.0       # and longer than this many times what the key frame that ends it would take to send
+BRAKE_SECONDS = 0.2        # sent more than BRAKE_TIMES what was acknowledged over this long, with the oldest frame out
+BRAKE_TIMES = 2.0          # waiting past the queue threshold: the link is far smaller than the stream; skip at once
 STALL_SECONDS = 1.0        # frames out, nothing acknowledged or reported done for this long: given up
 LOSS_CUT = 0.7             # two or more frames lost in a tick: smaller frames lose fewer packets each
 EARLY = 0.05               # ticks come every TICK_SECONDS give or take a little; a wait of n ticks allows for this
@@ -107,6 +109,7 @@ class FlowControl:
         self.last_increase = -1e9
         self.moved_at = None                       # when a frame was last sent, acknowledged or reported done
         self.skipping = False
+        self.braked = False                        # braking() stopped a frame since the last tick
         self.asked_since_clear = False
         self.losses = 0
         self.bytes_acked = 0
@@ -165,7 +168,11 @@ class FlowControl:
         if paused or self.recent_ms is None:
             self.recent_ms = sample
         else:
-            self.spread_ms = (1 - SMOOTH) * self.spread_ms + SMOOTH * abs(sample - self.recent_ms)
+            # The spread is the link's jitter; a queue building makes each sample far from the average too, and
+            # counted in, it raised the threshold as fast as the queue grew, so the queue was never seen.
+            floor = self.floor_ms()
+            if floor is None or sample - floor <= self.queue_cut_ms():
+                self.spread_ms = (1 - SMOOTH) * self.spread_ms + SMOOTH * abs(sample - self.recent_ms)
             self.recent_ms = (1 - SMOOTH) * self.recent_ms + SMOOTH * sample
         self.smooth_history.append((now, self.recent_ms))
         while self.smooth_history and now - self.smooth_history[0][0] > FLOOR_SECONDS:
@@ -225,12 +232,11 @@ class FlowControl:
         at its old rate); otherwise the age of the oldest frame not yet acknowledged, less its own send time."""
         if not self.unacked:
             return 0.0
-        sent, _size, send_ms, _key = next(iter(self.unacked.values()))
-        age = max(0.0, (_clock(now) - sent) * 1000 - send_ms)
+        age = self.waited_ms(now)
         if self.link_kbps is None:
             return age
         rate = max(self.link_kbps, self.delivered_kbps(now) or 0.0)
-        return self.unacked_bytes * 8 / rate
+        return max(age, self.unacked_bytes * 8 / rate)
 
     def delivered_kbps(self, now=None):
         """Video kbit/s acknowledged over the last RATE_SECONDS, or None with too little to go on."""
@@ -263,6 +269,27 @@ class FlowControl:
         it was sent at, scaled to the target now (the frame gate keeps the encoder's level near twice the target)."""
         return self.send_seconds(self.key_target_s * self.target_kbps * 125) * 1000
 
+    def waited_ms(self, now=None):
+        """How long the oldest frame out has waited beyond its own send time and the delay with nothing waiting."""
+        if not self.unacked:
+            return 0.0
+        sent, _size, send_ms, _key = next(iter(self.unacked.values()))
+        return max(0.0, (_clock(now) - sent) * 1000 - send_ms - (self.floor_ms() or 0.0))
+
+    def braking(self, now=None):
+        """When a link far smaller than the stream appears (a cap at a tenth of the bitrate), the backlog limit is
+        reached only after its own length of waiting, and by then ten times that is in the queue: 3 s at a
+        1.5 Mbit/s cap, enough for the WebSocket's heartbeat to give up. This sees it within a queue threshold. Not
+        with a key frame out: braking on its burst made a skip, a key frame asked for, and another brake on that."""
+        now = _clock(now)
+        if self.waited_ms(now) <= self.queue_cut_ms():
+            return False
+        if any(key for _sent, _size, _send, key in self.unacked.values()):
+            return False   # a key frame on its way is a burst the backlog limit allows for, not a smaller link
+        sent = sum(b for at, b in self.sent if now - at <= BRAKE_SECONDS)
+        acked = sum(b for at, b in self.delivered if now - at <= BRAKE_SECONDS)
+        return sent > BRAKE_TIMES * acked
+
     def skip_limit_ms(self):
         floor = self.floor_ms() or 0.0
         return max(SKIP_MS, 3 * floor, SKIP_KEY_TIMES * self.next_key_ms())
@@ -274,7 +301,9 @@ class FlowControl:
         now = _clock(now)
         self._give_up_stalled(now)
         backlog = self.backlog_ms(now)
-        if backlog > self.skip_limit_ms():
+        brake = backlog <= self.skip_limit_ms() and self.braking(now)
+        self.braked = self.braked or brake
+        if brake or backlog > self.skip_limit_ms():
             self.skipping = True
             self.asked_since_clear = False
             return True, False
@@ -312,7 +341,9 @@ class FlowControl:
         delivered = self.delivered_kbps(now)
         lossy = self.losses >= 2
         self.losses = 0
-        queued = queue > self.queue_cut_ms() or backlog > self.skip_limit_ms()
+        # A brake stops the queue before the acknowledgements show it, and is as sure a sign.
+        queued = queue > self.queue_cut_ms() or backlog > self.skip_limit_ms() or self.braked
+        self.braked = False
         if queued and delivered is not None:
             # With a queue standing, frames arrive at the link's pace: that is what it carries.
             self.link_kbps, self.link_at = delivered, now

@@ -21,18 +21,20 @@ class Link:
 
 def run(flow, link, seconds, fps=60, start=0.0):
     """Send frames sized for the current target rate; return (worst backlog ms, frames skipped, end time)."""
-    now, frame_id, pending, worst, skipped = start, 0, [], 0.0, 0
+    now, frame_id, pending, worst, skipped = start, flow.last_id, [], 0.0, 0   # ids go on from an earlier run
     end = start + seconds
-    next_tick = start
+    next_tick, asked = start, False
     while now < end:
         size = int(flow.target_kbps * 1000 / 8 / fps)
-        key = frame_id % 120 == 0
-        skip, _ = flow.should_skip(key, now)
+        key = frame_id % 120 == 0 or asked
+        skip, ask = flow.should_skip(key, now)
+        asked = asked or ask
         if skip:
             skipped += 1
         else:
             frame_id += 1
-            flow.on_send(frame_id, size, now)
+            asked = False
+            flow.on_send(frame_id, size, now, key=key)
             pending.append((link.deliver(now, size), frame_id))
         for at, fid in [p for p in pending if p[0] <= now]:
             flow.on_ack(fid, at)
@@ -57,7 +59,7 @@ class FlowControlTest(unittest.TestCase):
         flow = FlowControl(8000)
         link = Link(15, 3000)
         _, _, t = run(flow, link, 15)
-        self.assertLessEqual(flow.target_kbps, 3000)
+        self.assertLessEqual(flow.target_kbps, 1.05 * 3000)   # the ramp probes a little past the link before it cuts
         # After settling, the backlog stays short.
         worst, _, _ = run(flow, link, 10, start=t)
         self.assertLess(worst, 300)
@@ -104,12 +106,14 @@ class FlowControlTest(unittest.TestCase):
 
 def stream_into(flow, link_kbps, seconds, start=0.0, fps=60, delay=0.015, first_id=1, tick=True):
     """Frames at the flow's target into a link of link_kbps with a queue; returns (end time, next id)."""
-    now, fid, free_at, acks, next_tick = start, first_id, start, [], start
+    now, fid, free_at, acks, next_tick, key = start, first_id, start, [], start, False
     while now < start + seconds:
         size = int(flow.target_kbps * 125 / fps)
-        skip, _ = flow.should_skip(False, now)
+        skip, ask = flow.should_skip(key, now)
+        key = key or ask
         if not skip:
-            flow.on_send(fid, size, now)
+            flow.on_send(fid, size, now, key=key)
+            key = False
             free_at = max(now, free_at) + size * 8 / (link_kbps * 1000)
             acks.append((free_at + 2 * delay, fid))
             fid += 1

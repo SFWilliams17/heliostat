@@ -70,8 +70,12 @@ class Run:
         self.level_changes = []
 
     def count(self, now, name, amount=1):
-        row = self.second.setdefault(int(now), {"sent": 0, "skips": 0, "keys": 0, "lost": 0, "target": 0, "shown": 0})
-        row[name] += amount
+        row = self.second.setdefault(int(now), {"sent": 0, "skips": 0, "keys": 0, "lost": 0, "target": 0, "shown": 0,
+                                                "queue": 0.0})
+        if name == "queue":
+            row[name] = max(row[name], amount)
+        else:
+            row[name] += amount
 
     def encode(self, now):
         key = self.force_key or self.encoded % 1024 == 0
@@ -94,6 +98,7 @@ class Run:
         self.count(now, "sent", size * 8 / 1000)
         self.count(now, "keys", int(key))
         arrived, lost = self.link.send(now, size)
+        self.count(now, "queue", self.link.free_at - now)
         self.events.append((arrived, "arrive", self.frame_id, key, lost))
 
     def page(self, now):
@@ -165,13 +170,13 @@ class Run:
             for s in sorted(self.second):
                 r = self.second[s]
                 print(f"{s:4d} target {r['target']:6.0f} sent {r['sent']:6.0f} skips {r['skips']:3d} "
-                      f"keys {r['keys']:2d} lost {r['lost']:2d} shown {r['shown']:3d}", file=sys.stderr)
+                      f"keys {r['keys']:2d} lost {r['lost']:2d} shown {r['shown']:3d} queue {r['queue'] * 1000:5.0f}", file=sys.stderr)
         return self
 
     # Figures over [start, end) seconds
 
     def rows(self, start, end):
-        return [self.second.get(s, {"sent": 0, "skips": 0, "keys": 0, "lost": 0, "target": 0, "shown": 0})
+        return [self.second.get(s, {"sent": 0, "skips": 0, "keys": 0, "lost": 0, "target": 0, "shown": 0, "queue": 0.0})
                 for s in range(start, end)]
 
     def sent_kbps(self, start, end):
@@ -203,7 +208,8 @@ class SmallLinkTest(unittest.TestCase):
         if VERBOSE:
             print(f"cap {cap}: room {room:.0f}, sent {sent:.0f}, freezes {run.freezes(start, end)}, "
                   f"skips {run.total('skips', start, end)}, keys {run.total('keys', start, end)}, "
-                  f"lost {run.total('lost', start, end)}, level changes {run.level_changes_in(start, end)}",
+                  f"lost {run.total('lost', start, end)}, level changes {run.level_changes_in(start, end)}, "
+                  f"queue most {max(r['queue'] for r in run.rows(start, end)) * 1000:.0f} ms",
                   file=sys.stderr)
         self.assertLess(sent, room)                       # under the link
         self.assertGreater(sent, 0.6 * room)              # and using most of it
