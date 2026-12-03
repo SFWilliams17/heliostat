@@ -23,6 +23,8 @@ systemctl --user restart hyprland-headless.service
 sleep 3
 systemctl --user is-active hyprland-headless.service
 hyprctl_bin=/usr/bin/hyprctl; [ "$VER" = 057 ] && hyprctl_bin=/opt/hypr-057/bin/hyprctl
-sig=$(for l in "$XDG_RUNTIME_DIR"/hypr/*/hyprland.lock; do grep -qx wayland-1 "$l" && basename "$(dirname "$l")"; done | tail -1)
+# The live instance: its lock file names wayland-1 and its process is alive (crashed ones leave their folder behind).
+sig=$(for l in "$XDG_RUNTIME_DIR"/hypr/*/hyprland.lock; do
+  grep -qx wayland-1 "$l" && kill -0 "$(head -1 "$l")" 2>/dev/null && basename "$(dirname "$l")"; done | tail -1)
 HYPRLAND_INSTANCE_SIGNATURE=$sig "$hyprctl_bin" version | head -1
 HYPRLAND_INSTANCE_SIGNATURE=$sig "$hyprctl_bin" monitors | grep -E "^Monitor|@"
