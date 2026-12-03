@@ -37,12 +37,18 @@ Set by the owner on 29 Nov 2026, "for now":
 
 ## Where the code lives
 
-- `origin` is the private repo `sfwilliams/Heliostat` on the owner's Forgejo, reached over the tailnet at
-  `https://forgejo.example.ts.net/owner/Heliostat.git`. It is the only place we push. Never change its
-  visibility. Git signs in through Windows' credential manager; no token is kept in the repo.
-- Our branch is `main`. It has no Sunshine history.
-- Forgejo Actions is turned off for this repo.
-- Never push, fork or open anything on GitHub.
+- `origin` is the public GitHub repo `SFWilliams17/heliostat` (owner, 3 Dec 2026). The GitHub CLI (`gh`) is
+  signed in; no token is kept in the repo.
+- The repo is public, so no personal data goes into it: no personal email address, real tailnet name or address,
+  LAN address or Windows user path, in files or in commit messages. Commits use the GitHub no-reply address (set in
+  this repo's `git config user.email`). Docs and scripts use stand-ins (`example.ts.net`, `100.64.0.10`,
+  `192.0.2.x`); the real values are in `CLAUDE.local.md`, which git ignores. On 3 Dec 2026 the history was
+  rewritten to take them out and the GitHub repo deleted and recreated.
+- Two branches: `docs/readme` has the full working history (every feature merge); `main` is a separate, shorter
+  history with no common commits. Which one becomes the line of work is the owner's call.
+- The owner's private Forgejo copy is no longer where we push.
+
+@CLAUDE.local.md
 
 ## Layout
 
@@ -746,4 +752,5 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
 - Any decision that is hard to undo: stop, give options and a recommendation.
 - Every optimization shows a before and after number from the latency test, recorded in `docs/baseline.md`.
 - Never print a token or password.
+- Never commit personal data (see "Where the code lives"): the repo is public.
 - If code is ever copied from Sunshine or another GPL project, say so first: it would put Heliostat under the GPL.

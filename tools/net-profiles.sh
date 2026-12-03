@@ -9,7 +9,7 @@
 S=${S:?set S to a scratch folder with creds/session}
 G=/c/Hyper-V/heliostat-dev/ssh_config
 TRIAL=${TRIAL:-/home/dev/trial}; UNIT=${UNIT:-heliostat-test}; PORT=${PORT:-8084}
-U=https://heliostat-gpu.example.ts.net:$PORT
+U=${URL:-https://heliostat-gpu.example.ts.net:$PORT}
 N="node"
 OUT=${OUT:-$S/net-results.jsonl}
 cd "$(dirname "$0")/.."
