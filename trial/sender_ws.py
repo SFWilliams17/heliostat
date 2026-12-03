@@ -19,6 +19,7 @@ that lists hevc gets HEVC; any other page gets H.264. The page reads which one f
 """
 import argparse
 import asyncio
+import collections
 import json
 import pathlib
 import re
@@ -41,6 +42,7 @@ from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
 from frame_gate import KEEPALIVE_GATED_MS, KEEPALIVE_MS, FrameGate  # noqa: E402
 from key_frames import KeyFrames  # noqa: E402
 from rate_trim import WINDOW_SECONDS, RateTrim  # noqa: E402
+from refine import Refiner, fps_from_caps  # noqa: E402
 
 try:
     from datagram_transport import DatagramServer  # needs aioquic
@@ -71,6 +73,7 @@ HERE = pathlib.Path(__file__).parent
 HEADER = struct.Struct("<BBHId")   # WebSocket binary messages: type (1 video, 2 audio), flags, 0, id, timestamp us
 FLAG_KEY = 1
 MAX_PENDING_SENDS = 4
+KEY_WAIT_SECONDS = 2.0   # a key frame asked for this long ago and not seen is no longer waited for
 
 # A viewer's part of the pipeline. The capture part (pipewiresrc, the converter, a tee) is shared and kept between
 # viewers: capture_keeper.py.
@@ -100,7 +103,7 @@ CAPS = {"va": "video/x-raw(memory:VAMemory),format=NV12"}
 class Session:
     """One viewer: an encoder behind the shared capture, and a WebSocket."""
 
-    def __init__(self, ws, loop, args, keeper, datagrams=None, viewer_codecs=(), local_cursor=False):
+    def __init__(self, ws, loop, args, keeper, datagrams=None, viewer_codecs=(), local_cursor=False, refine=True):
         self.ws = ws
         self.keeper = keeper
         self.branch = None
@@ -166,6 +169,13 @@ class Session:
         self.audio_recent = {}
         self.clicker = None
         self.clipboard = None   # text clipboard both ways (clipboard.py)
+        # Still screen (refine.py): repeats of an unchanged screen are left out, except the few that sharpen it.
+        self.refiner = Refiner() if refine else None
+        self.last_offset = None        # the PipeWire sequence number of the last captured frame
+        self.captured = (None, True)   # (timestamp, fresh) of the frame on its way from the capture to the encoder
+        self.offered_kinds = collections.deque()  # what refine.py made of each frame now in the encoder
+        self.frame_fps = None          # the frame rate a frame's budget is worked out from (the encoder's caps)
+        self.refine_bytes = 0
 
     def start(self):
         args = self.args
@@ -230,7 +240,7 @@ class Session:
         probe(conv, "sink", both, self.stage_probe, "toConvert")
         probe(conv, "src", both, self.stage_probe, "converted")
         probe(self.enc, "src", both, self.stage_probe, "encoded")
-        if self.trim_wanted or self.gate:
+        if self.trim_wanted or self.gate or self.refiner:
             probe(self.enc, "sink", Gst.PadProbeType.BUFFER, self.on_offered)
         self.silent_seconds = 0
         self.keeper.start(self.branch)
@@ -253,6 +263,8 @@ class Session:
             with self.lock:
                 self.trim = None
                 self.last_pts = {}
+                self.last_offset = None
+                self.offered_kinds.clear()
             try:
                 self.attach_capture()
             except Exception as error:  # the desktop or its portal is not back yet
@@ -315,9 +327,11 @@ class Session:
             self.ask_key_frame(int(lost) if isinstance(lost, (int, float)) else None)
             return
         if kind == "ack":
-            if self.flow:
-                with self.lock:
+            with self.lock:
+                if self.flow:
                     self.flow.on_ack(int(message["id"]))
+                if self.refiner:
+                    self.refiner.on_ack(int(message["id"]))
             return
         if kind == "audioprobe":  # the audio delay test: play a click into the desktop's sound output
             GLib.idle_add(self.click)
@@ -386,9 +400,12 @@ class Session:
             self.encoded_bytes += buffer.get_size()
             if self.trim_wanted and self.trim is None:
                 self.make_trim()
-            if self.trim:
+            # A refinement frame is a correction to a still picture, not what a live frame costs: the trim and the
+            # gate learn nothing from it.
+            refine_kind = self.encoded_kind(buffer.get_size())
+            if self.trim and refine_kind != "refine":
                 self.trim.on_frame(buffer.get_size(), self.given_kbps)
-            if self.gate:
+            if self.gate and refine_kind != "refine":
                 self.gate.on_encoded(buffer.get_size(), key)
 
         # TCP delivers everything in order, so a slow link builds a queue. When it does, skip frames until the
@@ -419,6 +436,10 @@ class Session:
             self.sent_bytes += buffer.get_size()
             self.key_frames += key
             now = time.monotonic()
+            if self.refiner:
+                self.refiner.on_sent(frame_id, now)
+                if refine_kind == "refine":
+                    self.refine_bytes += buffer.get_size()
             self.keys.on_sent(frame_id, key, now, self.flow.send_seconds(buffer.get_size()) if self.flow else 0.0)
             if self.keys.due(now):
                 GLib.idle_add(self.request_key_frame)
@@ -460,19 +481,25 @@ class Session:
             GLib.idle_add(self.request_key_frame)
 
     def on_datagram_ack(self, frame_id):
-        if self.flow:
-            with self.lock:
+        with self.lock:
+            if self.flow:
                 self.flow.on_ack(frame_id)
+            if self.refiner:
+                self.refiner.on_ack(frame_id)
 
     def on_datagram_done(self, frame_id):
-        if self.flow:
-            with self.lock:
+        with self.lock:
+            if self.flow:
                 self.flow.on_done(frame_id)
+            if self.refiner:
+                self.refiner.on_ack(frame_id)
 
     def on_datagram_lost(self, frame_id):
         """The page gave up on a frame it could not rebuild: it needs a key frame to carry on."""
         with self.lock:
             self.lost_frames += 1
+            if self.refiner:  # the page asks for a key frame for it; no need to send the picture again
+                self.refiner.on_ack(frame_id)
             if self.flow:
                 # Not an acknowledgement: the time it took to give the frame up says nothing about the link.
                 self.flow.on_done(frame_id)
@@ -504,14 +531,48 @@ class Session:
             self.trim_wanted = False
             print(f"bitrate: the encoder's caps give no frame rate, no bitrate correction: {text}", flush=True)
 
-    def on_offered(self, _pad, _info):
-        """Every converted frame, before the encoder: count it for the trim, and let the frame gate leave it out."""
+    def on_offered(self, _pad, info):
+        """Every converted frame, before the encoder: count it for the trim, let refine.py leave out repeats of a
+        still screen, and let the frame gate leave it out."""
+        pts, fresh = self.captured
+        fresh = fresh or pts != info.get_buffer().pts   # not the frame the capture probe saw: count it as new
+        now = time.monotonic()
         with self.lock:
-            if self.trim:
+            if self.trim and (fresh or not self.refiner):
                 self.trim.on_offered()
-            if self.gate and not self.gate.offer(time.monotonic()):
-                return Gst.PadProbeReturn.DROP
-        return Gst.PadProbeReturn.OK
+            kind = "live"
+            if self.refiner:
+                asked = self.keys.asked_at
+                kind = self.refiner.offer(fresh, now, asked is not None and now - asked < KEY_WAIT_SECONDS)
+                keepalive = self.refiner.keepalive_ms
+            if kind is not None and self.gate and not self.gate.offer(now):
+                kind = None
+            if kind is not None and self.refiner:
+                self.offered_kinds.append(kind)
+        if self.refiner:
+            self.set_keepalive(keepalive)
+        return Gst.PadProbeReturn.OK if kind is not None else Gst.PadProbeReturn.DROP
+
+    def encoded_kind(self, size):
+        """What refine.py made of the frame now leaving the encoder (frames leave in the order they went in: no
+        B-frames). Called with the lock held."""
+        if not self.refiner:
+            return "live"
+        kind = self.offered_kinds.popleft() if self.offered_kinds else "live"
+        if self.frame_fps is None:
+            self.frame_fps = (self.trim.nominal_fps if self.trim else
+                              fps_from_caps(self.enc.get_static_pad("sink").get_current_caps().to_string()
+                                            if self.enc else "") or 60)
+        self.refiner.on_encoded(kind, size, self.level_kbps * 125 / self.frame_fps)
+        return kind
+
+    def set_keepalive(self, keepalive):
+        """How often the capture repeats a still screen. The capture is shared by every viewer; the last to ask
+        wins, which is right for the usual single viewer."""
+        pipe = self.pipe
+        if keepalive != self.keepalive_ms and pipe:
+            self.keepalive_ms = keepalive
+            pipe.get_by_name("src").set_property("keepalive-time", keepalive)
 
     def set_encoder_bitrate(self):
         """Give the encoder the corrected figure for its level. Called with the lock held."""
@@ -540,10 +601,10 @@ class Session:
             GLib.idle_add(self.request_key_frame)
         if self.gate:
             # While frames are left out, the last frame of a burst may be one of them: repeat the screen sooner.
-            pipe = self.pipe
-            if keepalive != self.keepalive_ms and pipe:
-                self.keepalive_ms = keepalive
-                pipe.get_by_name("src").set_property("keepalive-time", keepalive)
+            # With refine.py the repeats follow its state instead, and its first refinement frame carries that
+            # last picture.
+            if not self.refiner:
+                self.set_keepalive(keepalive)
             if level and self.args.log_bitrate:
                 print(f"bitrate: encoder level {level} kbit/s for a target of {self.target_kbps}", flush=True)
         return True
@@ -575,6 +636,13 @@ class Session:
     # Host-side timing: how long after capture a frame reaches each stage.
 
     def on_captured(self, pad, info):
+        if self.refiner and info.type & Gst.PadProbeType.BUFFER:
+            # pipewiresrc's keepalive pushes its last buffer again, with the desktop's sequence number unchanged.
+            buffer = info.get_buffer()
+            offset = buffer.offset
+            fresh = offset == Gst.BUFFER_OFFSET_NONE or offset != self.last_offset
+            self.last_offset = offset
+            self.captured = (buffer.pts, fresh)
         with self.lock:
             self.frames += 1
             probe = self.probe
@@ -676,6 +744,10 @@ class Session:
             except Exception as error:  # a reading of aioquic internals; never let it break the report
                 stats["datagrams"] = {"error": str(error)}
         stats["lostFrames"] = self.lost_frames
+        if self.refiner:
+            with self.lock:
+                stats["refine"] = {**self.refiner.stats(), "kbps": round(self.refine_bytes * 8 / 1000)}
+                self.refine_bytes = 0
         with self.lock:
             stats["keyRequests"] = self.keys.stats()
         if self.audio:
@@ -712,7 +784,8 @@ async def websocket(request):
     local_cursor = (args.cursor == "local" and request.query.get("cursor") == "local"
                     and "capture_hidden" in request.app and CursorWatcher is not None)
     keeper = request.app["capture_hidden"] if local_cursor else request.app["capture"]
-    session = Session(ws, asyncio.get_running_loop(), args, keeper, datagrams, viewer_codecs, local_cursor)
+    refine = args.refine and request.query.get("refine") != "0"   # ?refine=0 on the page turns it off
+    session = Session(ws, asyncio.get_running_loop(), args, keeper, datagrams, viewer_codecs, local_cursor, refine)
     try:
         session.start()
         if datagrams is not None:
@@ -773,6 +846,8 @@ def main():
     parser.add_argument("--frame-gate", action=argparse.BooleanOptionalAction, default=True,
                         help="with a VA encoder, lower the output by leaving frames out rather than by changing the "
                              "encoder's bitrate, which starves the picture for about 1.5 s (frame_gate.py)")
+    parser.add_argument("--refine", action=argparse.BooleanOptionalAction, default=True,
+                        help="send nothing while the screen is still, and sharpen the still picture (refine.py)")
     parser.add_argument("--log-bitrate", action="store_true", help="print every change of the encoder's figure")
     parser.add_argument("--stats-log", default="",
                         help="append each second's host figures to this file, one JSON object a line, for tests")
