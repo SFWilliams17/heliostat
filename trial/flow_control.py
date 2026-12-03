@@ -366,9 +366,11 @@ class FlowControl:
             self.loss_times.popleft()
         lossy = len(self.loss_times) >= LOSS_COUNT
         self.losses = 0
-        # A brake skips at once, but a frame lost on its way stalls the acknowledgements just the same, so for the
-        # target it takes the backlog limit (or the delay) to show a queue.
-        queued = queue > self.queue_cut_ms() or backlog > self.skip_limit_ms()
+        # A brake stops the queue before the acknowledgements show it, so it counts as one, except just after a loss:
+        # a frame lost on its way stalls the acknowledgements just the same. Without it the first cut at a
+        # 1.5 Mbit/s cap came late, the queue reached 2.9 s again and the viewer reconnected.
+        queued = (queue > self.queue_cut_ms() or backlog > self.skip_limit_ms()
+                  or (self.braked and not self._held(now)))
         self.braked = False
         if queued and delivered is not None and not self._held(now):
             # With a queue standing, frames arrive at the link's pace: that is what it carries.
