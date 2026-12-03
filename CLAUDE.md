@@ -360,11 +360,11 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
     target from 16000 to the 500 floor in 5 s.
   - The ramp back up goes 4% a step below 0.9 of the last link rate, 2% up to 1.1 of it, and 25% beyond (the cap
     lifted). 4% near the link overshot it every few seconds and the queue swung to 100 to 400 ms.
-    The target at which losses last forced a cut counts as such a limit too: on a lossy link more bitrate is more
-    packets a frame and more frames lost, and ramping straight back swung the target and restarted the encoder.
-  - Losses: two frames given up within 2 s cut the target by 30% (at most once a second) and stop it rising. Two
-    within one quarter-second tick, the old rule, almost never happened at 1 to 2 a second, and the target stayed
-    high with many packets a frame. `test_flow_sim.py` loses packets, not whole frames, so it shows this.
+  - Losses: two frames given up within 2 s, with no queue or draining cut to explain them, cut the target by 30%
+    (at most once a second) and stop it rising; from 0.9 of the target at that cut up, the ramp is 2% a step with no
+    fast step, for 60 s. On a lossy link more bitrate is more packets a frame and more frames lost: the old rule (two
+    in one quarter-second tick) almost never fired, and the fast ramp between loss cuts swung the target from 500 to
+    12000. `test_flow_sim.py` loses packets, not whole frames, so it shows this.
   - The jitter allowance on the queue threshold takes no samples above the threshold while a cut drains or frames
     are skipped: a queue building inflated it as fast as the queue grew, and no recut came. Left out at all times,
     a jittery link's allowance stayed too small and its jitter read as a queue.
@@ -377,7 +377,8 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
     kbit/s measured on a link with room). For 0.5 s after a reported loss, acknowledgements give no delay sample and
     no link rate. Acknowledging each frame on arrival would remove the stall, but changes the page's protocol.
   - Key frames: `key_frames.py` drops requests for a frame a later key frame already covers and requests made while
-    one is on its way, and spaces key frames by at least their own send time. Skipping asks again every 0.5 s until a
+    one is on its way, and spaces key frames by their own send time, between 0.2 and 1 s (uncapped, a send time
+    from a link rate a stall made tiny kept a viewer waiting for good). Skipping asks again every 0.5 s until a
     key frame comes; asking once, with that key frame itself skipped, stopped a stream for good.
   - The frame gate drops its level at once while flow control skips, so frames get smaller as well as fewer.
 - aiohttp closes a WebSocket when a pong takes more than half the heartbeat. At `heartbeat=5` a 2.9 s queue at the
