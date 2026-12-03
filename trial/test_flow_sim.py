@@ -87,6 +87,7 @@ class Run:
         skip, ask = self.flow.should_skip(key, now)
         if skip:
             self.count(now, "skips")
+            self.keys.on_skipped(key)
             if ask and self.keys.want(now):
                 self.force_key = True
             return

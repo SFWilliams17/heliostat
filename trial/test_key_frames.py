@@ -38,6 +38,12 @@ class KeyFramesTest(unittest.TestCase):
         keys.on_sent(3, True, MIN_GAP_SECONDS)          # a restart's key frame
         self.assertFalse(keys.due(1.0))
 
+    def test_a_key_frame_skipped_does_not_block_the_next_request(self):
+        keys = KeyFrames()
+        self.assertTrue(keys.want(0.0))
+        keys.on_skipped(True)                      # the key frame asked for was left out by flow control
+        self.assertTrue(keys.want(0.1))            # not "already on its way"
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

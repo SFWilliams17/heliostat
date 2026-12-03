@@ -398,6 +398,7 @@ class Session:
             if self.flow:
                 skip, ask = self.flow.should_skip(key)
                 if skip:
+                    self.keys.on_skipped(key)
                     if ask and self.keys.want(time.monotonic()):
                         GLib.idle_add(self.request_key_frame)
                     self.dropped += 1

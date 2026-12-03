@@ -75,6 +75,7 @@ SKIP_MS = 250              # a backlog longer than this starts a skip
 SKIP_KEY_TIMES = 2.0       # and longer than this many times what the key frame that ends it would take to send
 BRAKE_SECONDS = 0.2        # sent more than BRAKE_TIMES what was acknowledged over this long, with the oldest frame out
 BRAKE_TIMES = 2.0          # waiting past the queue threshold: the link is far smaller than the stream; skip at once
+ASK_AGAIN_SECONDS = 0.5    # skipping and waiting for a key frame: ask again this often until one comes
 STALL_SECONDS = 1.0        # frames out, nothing acknowledged or reported done for this long: given up
 LOSS_CUT = 0.7             # two or more frames lost in a tick: smaller frames lose fewer packets each
 EARLY = 0.05               # ticks come every TICK_SECONDS give or take a little; a wait of n ticks allows for this
@@ -110,7 +111,7 @@ class FlowControl:
         self.moved_at = None                       # when a frame was last sent, acknowledged or reported done
         self.skipping = False
         self.braked = False                        # braking() stopped a frame since the last tick
-        self.asked_since_clear = False
+        self.asked_at = None                       # when this skip last asked for a key frame
         self.losses = 0
         self.bytes_acked = 0
         self.decreases = 0
@@ -305,14 +306,17 @@ class FlowControl:
         self.braked = self.braked or brake
         if brake or backlog > self.skip_limit_ms():
             self.skipping = True
-            self.asked_since_clear = False
+            self.asked_at = None
             return True, False
         if self.skipping:
             if not key:
                 # Backlog cleared, but a delta frame cannot be decoded after skipped ones: ask for a key frame now
-                # (one asked for earlier may itself have been skipped) and skip until it comes.
-                ask = not self.asked_since_clear
-                self.asked_since_clear = True
+                # (one asked for earlier may itself have been skipped) and skip until it comes. Asked only once,
+                # a request that the key frame rules dropped (one was already on its way, then skipped) left the
+                # stream skipping for good: 15 s until the run ended.
+                ask = self.asked_at is None or now - self.asked_at >= ASK_AGAIN_SECONDS - EARLY
+                if ask:
+                    self.asked_at = now
                 return True, ask
             self.skipping = False
         return False, False
