@@ -386,7 +386,9 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
     no link rate. Acknowledging each frame on arrival would remove the stall, but changes the page's protocol.
   - Key frames: `key_frames.py` drops requests for a frame a later key frame already covers and requests made while
     one is on its way, and spaces key frames by their own send time, between 0.2 and 1 s (uncapped, a send time
-    from a link rate a stall made tiny kept a viewer waiting for good). Skipping asks again every 0.5 s until a
+    from a link rate a stall made tiny kept a viewer waiting for good). The send time is at the measured link rate,
+    or the stream's top rate when no limit is measured: at the target, a key frame at the 500 floor counted as 1.4 s
+    and each lost key frame on a lossy link with room cost a 1 s freeze. Skipping asks again every 0.5 s until a
     key frame comes; asking once, with that key frame itself skipped, stopped a stream for good.
   - The frame gate drops its level at once while flow control skips, so frames get smaller as well as fewer.
 - aiohttp closes a WebSocket when a pong takes more than half the heartbeat. At `heartbeat=5` a 2.9 s queue at the

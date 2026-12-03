@@ -91,6 +91,184 @@ Four 5 second windows:
 The Chrome side went from about 30 ms to under 10 ms and now matches Selkies. The host side did not change, as
 expected, and is now the larger part: about 9 ms behind Selkies, 6 to 7 ms of it in colour conversion.
 
+## Flow control on a link that is too small (container 9801, Hyprland, full-screen YouTube), 2 to 3 Dec 2026
+
+Run 31 found that flow control does not hold a link that is too small for the stream: at a 4 Mbit/s cap the target
+fell from 16000 to the 500 floor in 5 s and then cycled, with storms of key frames. This is the rework, measured
+before and after on the same container.
+
+In short: on a 4 Mbit/s cap the stream now settles at about 2.4 Mbit/s of video with no frames lost, no skipping and
+no encoder restarts, where it sent 1.8 Mbit/s with 5 to 8 frames lost, 140 to 220 frames skipped and 5 to 6 restarts
+a minute; it is back at full 8 to 11 s after the cap lifts instead of 20 to 21 s. On a 1.5 Mbit/s cap no frames are
+lost and the picture is smoother (57 to 68 fps against 47 to 49), but a key frame there makes a queue of up to 2 s
+that takes 10 to 15 s to drain (below). The loss profiles without reordering are as good or better, except more
+short freezes at 3% loss. Reordering profiles are about the same, still poor.
+
+Setup:
+
+- Host: test container 9801 `heliostat-test-1` (a clone of 480: Hyprland 0.55.2 patched, Radeon 780M shared with the
+  other guests), a test sender on port 8085 (`--encoder va --codec hevc --bitrate 16000`, datagrams), full-screen
+  YouTube (a film, 1080p) in Firefox on the desktop.
+- Viewer: a test Chrome on the Windows PC over the LAN (not the tailnet), started by `tools/congestion-test.mjs`.
+- Code: before is commit `9489c012` (`docs/readme` when this started); first rework `aab203bd`; near final
+  `cf7a40af`; final `0d6ee0c9`. Before and after copies sat side by side on 9801 (`~dev/trial-before`,
+  `~dev/trial-flow`).
+- Shaping: `netem.sh` on 9801's eth0 (the video direction). Cap runs: 30 s open, 60 s capped, 60 s open, 15 ms delay
+  throughout (`netem.sh squeeze`). Profile runs: the profile for 2 minutes. `lossonly` is 4 ms of delay and 0.2%
+  loss with nothing else (a temporary profile, not in `netem.sh`).
+- Other load on proxmini: 130, 420 (`llm`) and 480 always, and other sessions' test containers (9802 to 9804, 9806)
+  at different times. The load average was 2 to 7 during the before runs and about 2 during the final ones; the GPU
+  was shared. The before cap runs ran about three hours before the final ones; the profile runs were closer.
+
+Columns: "onset" is the first 10 s of the cap, everything else in the cap tables the remaining 50 s. Sent and wire in
+kbit/s (video, and all that left the interface). fps: frames put on screen per second. Freezes: gaps of over 250 ms
+between frames shown. Lost: frames the page gave up. Keys: key frames sent. Restarts: encoder level changes (each a
+key frame and rate control starting over). Queue: the shaper's queue in ms, average (largest). Input:
+input-to-display delay in ms, median of the input tests (worst single). Full: seconds from the cap lifting until the
+target is back at 16000.
+
+4 Mbit/s cap (settled: the last 50 s of the cap):
+
+| Run | onset queue max | onset gap max | reconnects | sent | wire | fps | freezes | gap max | lost | skipped | keys | restarts | queue avg (max) | input median (max) | full after lift, s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| before, 1 | 265 | 139 | 0 | 1776 | 2640 | 41 | 1 | 2507 | 8 | 217 | 17 | 5 | 50 (662) | 57 (761) | 20 |
+| before, 2 | 67 | 271 | 0 | 1796 | 2770 | 45 | 2 | 3229 | 5 | 141 | 14 | 6 | 39 (398) | 25 (79) | 21 |
+| first rework | 595 | 486 | 0 | 2386 | 3408 | 36 | 0 | 208 | 0 | 0 | 2 | 1 | 41 (229) | 104 (221) | 8 |
+| near final | 1091 | 646 | 0 | 2101 | 3248 | 73 | 2 | 542 | 0 | 8 | 6 | 0 | 52 (677) | 17 (681) | 8 |
+| final | 100 | 160 | 0 | 2415 | 3528 | 51 | 2 | 271 | 0 | 0 | 4 | 0 | 74 (417) | 40 (286) | 11 |
+
+1.5 Mbit/s cap:
+
+| Run | onset queue max | onset gap max | reconnects | sent | wire | fps | freezes | gap max | lost | skipped | keys | restarts | queue avg (max) | input median (max) | full after lift, s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| before, 1 | 1224 | 6861 | 0 | 698 | 1346 | 47 | 4 | 2431 | 8 | 268 | 18 | 1 | 62 (610) | 77 (122) | 21 |
+| before, 2 | 2288 | 4139 | 0 | 654 | 1330 | 49 | 5 | 3736 | 11 | 441 | 19 | 2 | 96 (990) | 51 (112) | 20 |
+| first rework | 914 | 555 | 0 | 711 | 1391 | 55 | 3 | 1083 | 2 | 0 | 4 | 0 | 192 (1100) | 56 (122) | 6 |
+| near final, 1 | 2915 | 1111 | 0 | 697 | 1408 | 56 | 1 | 299 | 0 | 0 | 3 | 0 | 94 (506) | 68 (444) | 7 |
+| near final, 2 | 1701 | 792 | 0 | 705 | 1373 | 47 | 5 | 799 | 0 | 79 | 8 | 2 | 220 (1760) | 40 (364) | 11 |
+| final, 1 | 1626 | 778 | 0 | 592 | 1447 | 68 | 3 | 1069 | 0 | 7 | 4 | 0 | 468 (2132) | 44 (926) | 10 |
+| final, 2 | 957 | 493 | 0 | 689 | 1416 | 57 | 6 | 938 | 0 | 44 | 7 | 4 | 469 (2011) | 40 (942) | 10 |
+
+Whole profiles (2 minutes each):
+
+| Run | sent | wire | target avg | fps | freezes | gap max | lost | keys | restarts | input median (max) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| lossonly, before | 14717 | 19743 | 15893 | 81 | 1 | 278 | 7 | 16 | 0 | 30 (78) |
+| lossonly, final | 13496 | 18225 | 14936 | 100 | 0 | 181 | 3 | 15 | 0 | 20 (44) |
+| wifi-inorder, before | 13183 | 17643 | 14279 | 71 | 1 | 333 | 19 | 28 | 2 | 35 (319) |
+| wifi-inorder, final | 15133 | 20371 | 15855 | 98 | 0 | 236 | 8 | 24 | 1 | 31 (58) |
+| bad-inorder, before 1 | 957 | 1808 | 656 | 39 | 18 | 764 | 74 | 74 | 2 | 90 (776) |
+| bad-inorder, before 2 | 934 | 1542 | 731 | 36 | 14 | 507 | 40 | 44 | 2 | 123 (232) |
+| bad-inorder, final 1 | 1327 | 2307 | 982 | 38 | 45 | 736 | 104 | 89 | 4 | 115 (527) |
+| bad-inorder, final 2 | 1225 | 2173 | 930 | 36 | 45 | 1528 | 97 | 78 | 3 | 114 (513) |
+| wifi, before | 3309 | 4622 | 2235 | 35 | 29 | 1854 | 176 | 163 | 13 | 51 (531) |
+| wifi, near final | 1231 | 2246 | 789 | 47 | 21 | 5007 | 81 | 68 | 4 | 27 (949) |
+| bad, before | 4264 | 6057 | 672 | 11 | 99 | 10403 | 1461 | 1025 | 4 | 206 (897) |
+| bad, near final | 4456 | 6442 | 2375 | 3 | 37 | 28201 | 2045 | 413 | 5 | 595 (967) |
+
+What changed, in the order it was tried, and what each did:
+
+1. The first rework (`aab203bd`, rows "first rework"). A cut aims at 0.85 of what the acknowledgements show the
+   link delivering while a queue stands, then waits for the old queue to drain instead of cutting again; the ramp
+   goes 4% a step below that link rate and 25% past it; `key_frames.py` drops requests for a loss a key frame already
+   covers and spaces key frames by their own send time; the frame gate drops its level at once while skipping; the
+   page gives a frame up 200 ms after its last packet instead of its first. On the 4 Mbit/s cap: freezes 1 to 2 → 0,
+   frames given up 5 to 8 → 0, key frames 14 to 17 → 2, encoder restarts 5 to 6 → 1, sent 1.8 → 2.4 Mbit/s, back at
+   full 20 s → 8 s after the lift. On 1.5 Mbit/s: key frames 18 → 4, full 20 s → 6 s, the first 10 s queue 1.2 to 2.3 s
+   → 0.9 s.
+2. Ramp at 2% a step from 0.9 to 1.1 of the last link rate (`ea3a21c7`). With 4% the target overshot the link every
+   few seconds and the shaper's queue swung between 100 and 400 ms.
+3. A brake (`77b1ece9`): skip at once when the oldest frame has waited past the threshold and less than half of
+   what went out in 0.2 s came back. At 1.5 Mbit/s, 16 Mbit/s had put 3 s in the queue before the backlog limit was
+   reached; the first 10 s still queue 0.3 to 1.8 s, because the queue already built has to drain at 1.5 Mbit/s.
+4. The page keeps up to 4096 unread datagrams (Chrome's default is 1) and the WebSocket heartbeat went from 5 to
+   10 s (`e8f38c05`). The heartbeat closed a working viewer during a 2.9 s queue at the start of a 1.5 Mbit/s cap.
+5. The page waits for a frame whose packets are still arriving (`c36a97e0`). On `bad` every key frame finished more
+   than 60 ms after the small frame behind it, so the page gave up every one and showed nothing for 37 s.
+6. While skipping, flow control asks for a key frame again every 0.5 s, and a key frame that was skipped no longer
+   counts as on its way (`0f409f20`). Before, the loss-only profile stopped for good after 15 s.
+7. Losses (`b8e0a318`, `e246cce5`, `48e9a5b2`, `c39f3d52`): two frames given up within 2 s, with no queue to explain
+   them, cut 30% (at most once a second) and set a loss limit; above 0.9 of it the ramp goes 2% a step for 60 s. For
+   0.5 s after a reported loss, acknowledgements give no delay sample and no link rate: the page acknowledges in
+   order, so one lost frame holds every later acknowledgement for 60 to 200 ms, which looked like a queue and like
+   a link of 200 to 500 kbit/s.
+8. Key frames at most 1 s apart (`74b0351b`). A send time measured during a stall made the gap after a key frame
+   several seconds long.
+9. The brake counts as a queue for the cut again, except just after a reported loss (`e26a18e2`). Without it the
+   first cut at 1.5 Mbit/s came late: 2.9 s of queue and one reconnect in that run.
+10. The fast step needs proof (`36550bf0`, `5186bcba`): past 1.1 of the last link rate the ramp goes 25% a step only
+    once the rate delivered over 1.5 s is also past it. With the target alone, the target at a 1.5 Mbit/s cap went from 790 to
+    1270 kbit/s in a second and queued 1.6 s; over 0.5 s, one key frame going through at the link's full pace was
+    enough to trigger it.
+11. The loss limit is a ceiling (`0b058b17`, `cf7a40af`): the target at a loss cut is a ceiling, lowered by each later
+    loss cut and forgotten after 10 s with no frame lost. Ramping slowly past it kept `bad-inorder` at 700 to 1000
+    kbit/s with 26 to 48 freezes; a fixed 60 s ceiling held one capped run at 740 kbit/s after the cap lifted.
+12. The delay floor rises slowly (`cf7a40af`): at most 5 ms a second. A viewer that reconnected inside the 3 s queue at
+    the start of a 1.5 Mbit/s cap took its floor from inside it, the floor rose with the queue, and a 3 s queue
+    stood unseen for 50 s (target never back to full).
+13. Key frames are spaced by their send time at the measured link rate, or at the stream's top rate when no limit is
+    measured (`0d6ee0c9`). At the target instead, a 90 KB key frame at the 500 kbit/s floor counted as 1.4 s, so on
+    a lossy link with room each lost key frame was followed by a full 1 s wait: the longest freeze on `bad-inorder`
+    went from 2 to 5 s to 0.7 to 1.5 s.
+
+The three ideas in the brief against key frame storms, separately:
+
+- Limits on requests (`key_frames.py`): the main cure. Most requests on a capped link were for losses a key frame
+  already on its way would fix; dropping those took key frames in a minute's cap from 14 to 19 to 2 to 8.
+- The page waiting longer: needed, but as "since the last packet", not as a longer fixed wait. A frame bigger than
+  200 ms of the link could never arrive under the old rule, which made every key frame on a 1.5 Mbit/s link a loss.
+- Smaller key frames at low targets: the gate lowers the encoder's level at once while skipping, so the key frame
+  that ends a skip is sized for the new rate. A key frame at the 500 kbit/s floor is still about 0.8 s of a
+  1.5 Mbit/s link; making it smaller than that would need a lower quality floor for key frames only, which the VA
+  encoder does not offer per frame (one level for the whole stream, and a level change is a restart).
+
+What is still not good:
+
+- A key frame at the 1.5 Mbit/s cap queues for seconds. At the 500 kbit/s floor the stream (video, error
+  correction, sound with its copy) still fills about 1.2 of the 1.5 Mbit/s, so a key frame of about 100 KB builds a
+  queue of up to 2 s that drains at the 0.3 Mbit/s left over: 10 to 15 s. That is most of the final runs' average
+  queue of 0.47 s (before: 0.06 to 0.1 s, because the old code skipped 270 to 440 frames a minute instead and
+  showed 47 to 49 fps against 57 to 68 now). The skip limit allows twice a key frame's send time, about 2 s here,
+  because skipping for less ended in skip loops. Options, all easy to undo: a lower floor (250 kbit/s), less
+  sound overhead on a small link (no copy of the earlier packet, or a lower Opus rate), or a smaller skip
+  allowance at the floor only. Recommendation: the lower floor first, measured the same way.
+- The first seconds of a cap far below the stream. 16 Mbit/s into 1.5 Mbit/s builds 1 to 3 s of queue before the
+  acknowledgements show it; the brake and the aimed cut stop it growing, but what is queued drains at the cap's
+  spare rate. Before and after are alike here (before 1.2 and 2.3 s, final 1.0 and 1.6 s), and one 1.5 Mbit/s run of
+  an intermediate version had a viewer reconnect.
+- 3% loss in order (`bad-inorder`) has more short freezes than before: 45 against 14 to 18, nearly all 250 to 350
+  ms, with the same fps and a similar longest freeze. The final code lets the target sit at about 950 kbit/s where
+  the old code stayed near the 500 floor (a side effect of in-order acknowledgements stalling behind each loss, which
+  it read as a queue); bigger frames lose more packets, so 1.1% of frames were lost against 0.6 to 0.9%. It is a
+  trade of picture for stutter. A longer quiet time before the loss ceiling is forgotten (`LOSS_QUIET_SECONDS`, 10 s)
+  moves it back toward the floor.
+- Profiles that reorder packets (`wifi`, `bad`). netem's jitter without a rate reorders heavily, and about a tenth
+  of the datagrams then never reach the page, with no receive errors on the PC: jitter alone gave up 284 frames in
+  2 minutes, loss alone 4 (temporary `jitonly` and `lossonly` profiles). `wifi` is better than before (47 fps against
+  35, 21 freezes against 29) but still poor; `bad` loses nearly every key frame either way (before 11 fps, after 3).
+  Flow control is not what stalls there: the page gives up 5 to 8 frames a second. Real links rarely reorder like
+  that, which is why the in-order profiles exist.
+- The encoder's regular key frame (every 1024 frames) is one of those 2 s queues at 1.5 Mbit/s every 17 s or so.
+- Filler (found by the still-screen work): the 780M's VA encoders pad frames that come out under their share with
+  filler data, and every bitrate here includes it. Stripping it (branch `claude/sharp-text-55b52a`) leaves more of a
+  small link for picture.
+- The runs vary a lot (two before runs at 1.5 Mbit/s: 1.2 and 2.3 s of queue at the start; two final runs: 3 and 6
+  freezes). One run of each is a rough guide, not a verdict.
+
+Two transport changes would help the loss problems. The first is hard to undo once viewers depend on it, so both are
+left for a decision:
+
+1. Acknowledge each frame as it arrives instead of in order. A frame lost on its way then no longer holds every later
+   acknowledgement for 60 to 200 ms, which reads as a queue and as a very slow link; flow control now ignores
+   acknowledgements for 0.5 s after a loss to cope. Changes the page's protocol and flow control's bookkeeping.
+2. Stronger error correction for key frames. One parity packet per two data packets instead of five needs only the
+   sender (the page reads the group count from each packet) and makes key frames about 30% larger; at 3% loss it
+   roughly halves how often a 90-packet key frame is lost (about 20% to 11%). A code with two parity packets per
+   group would do far better but needs the page to change.
+
+Recommendation: try 2 in its sender-only form next, since it is easy to take back, and measure `bad-inorder` again;
+do 1 when the transport is next reworked, because it removes a source of false signals instead of working around it.
+
 ## Run 31: flow control on a link that is too small (tailnet, proxmini, Hyprland), 3 Dec 2026
 
 The whole loop (the page's acknowledgements, `flow_control.py` choosing a target, `frame_gate.py` holding the VA
