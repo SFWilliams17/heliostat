@@ -2397,3 +2397,86 @@ in the VM instead of GNOME).
 - No real network. Internet delay, loss and jitter are absent.
 - Easy screen content. Scrolling or video will cost more.
 - Short runs. Enough to see the averages agree, not enough to know the spread.
+
+## Gaming baseline, 3 Dec 2026 (container 9804)
+
+The "before" for the gaming work: today's `trial/` (commit `3eab8511`), measured end to end so later changes and a
+future Wolf measurement have something to compare with.
+
+Setup. Container 9804 `heliostat-test-4`, Hyprland 0.55.2 with the patched aquamarine, Radeon 780M, 4 cores. Sender:
+`sender_ws.py --encoder va --codec hevc --bitrate 16000`, HTTPS with a self-signed certificate, datagrams on (every
+run's `transport` was `datagram`), local cursor off (the cursor is in the video), resize off (stock pipewiresrc 1.4.2,
+so a fixed 1920x1080), sound on. Viewer: a test Chrome on the Windows PC (RX 5700 XT, 2560x1440 at 144 Hz; Chrome's
+own frame clock measured 143 to 144 Hz) over the LAN, started with `startChrome`, `--webtransport-developer-mode` and
+the certificate's SPKI hash. The viewer reached the container directly, not through the SSH forward: that carries no
+UDP, so it would have forced the WebSocket. Every number is three runs of 20 s (frames) or 40 moves (input); the
+first column group is 120 Hz, the second 60 Hz. Hyprland's output and the portal's `max_fps` were both set to the
+rate (the container was already at 120 Hz; the 60 Hz case is `hyprctl keyword monitor ...@60` and `max_fps = 60`,
+portal restarted, sender restarted). Containers 9801 to 9803 and 9806 and 480 were running other work at the same
+time and share this GPU, so the host-side times may be a little high; nothing was run on 9804 besides this.
+
+Two scenes on the desktop: the terminal clock (the container's usual test screen: a full-screen foot window with a
+clock that redraws every 16 ms plus the time `date` takes, so the screen changes about 57 times a second) and
+`tools/pan-page.html` in full-screen Firefox (a photo-like picture panning at 60 fps, Firefox on 120 Hz).
+Input-to-display was measured on the clock scene only: the test looks for a bright patch under the pointer, and the
+film would make it find the picture instead.
+
+Numbers are per run (r1 / r2 / r3). "Shown" is frames the video element presented per second; "late" counts gaps
+over 34 ms (four 120 Hz frames) between two presented frames in the 20 s; "browser dropped" is
+`getVideoPlaybackQuality().droppedVideoFrames`; "given up" is frames the page gave up on; "r2d" is the page's
+receive-to-display for ordinary frames (median and p95 of its 5 s windows, median of the 20 s; the maximum is the
+worst single frame); "capture to sent" is the host's `sent` stage: from the capture's timestamp to the frame leaving
+for the socket; "video sent" is after the filler is stripped; "wire" is eth0's transmit rate (everything on the
+interface: video, sound with its copies, headers, SSH).
+
+| | 120 Hz clock | 120 Hz film | 60 Hz clock | 60 Hz film |
+|---|---|---|---|---|
+| Input to display, median (ms) | 19.1 / 22.0 / 24.4 | | 38.2 / 35.3 / 35.3 | |
+| Input to display, p95 (ms) | 27.4 / 32.7 / 33.8 | | 47.0 / 46.2 / 44.4 | |
+| Missed (of 40) | 0 / 0 / 0 | | 0 / 0 / 0 | |
+| Frames shown per second | 56.1 / 56.6 / 56.8 | 94.3 / 66.4 / 86.0 | 55.8 / 55.8 / 56.3 | 56.0 / 60.3 / 60.4 |
+| Host captured per second | 56.1 / 56.3 / 56.4 | 99.3 / 66.3 / 85.8 | 55.9 / 55.5 / 55.7 | 60 / 60 / 60 |
+| Late gaps (>34 ms), per 20 s | 6 / 0 / 1 | 8 / 4 / 1 | 2 / 2 / 2 | 31 / 3 / 4 |
+| Longest gap between shown frames (ms) | 160 / 28 / 35 | 56 / 49 / 35 | 201 / 35 / 35 | 611 / 70 / 42 |
+| Browser dropped / frames given up | 0 / 0 | 55, 1, 1 / 0 | 0 / 0 | 0, 1, 0 / 0 |
+| Receive to display r2d, median (ms) | 7.2 / 6.9 / 7.0 | 9.8 / 9.7 / 9.2 | 7.1 / 7.1 / 7.0 | 7.3 / 7.2 / 7.2 |
+| r2d p95 (ms) | 10.2 / 10.1 / 10.1 | 23.0 / 12.7 / 11.9 | 10.3 / 10.2 / 10.2 | 10.2 / 10.1 / 10.2 |
+| r2d worst frame (ms) | 18.0 / 14.6 / 10.8 | 50.4 / 42.8 / 24.3 | 11.1 / 13.9 / 11.0 | 15.6 / 11.8 / 12.9 |
+| Decode, average (ms) | 0.52 / 0.45 / 0.44 | 2.09 / 0.60 / 0.49 | 0.53 / 0.49 / 0.49 | 0.58 / 0.51 / 0.54 |
+| Video sent (kbit/s) | 295 / 268 / 325 | 9713 / 9615 / 9834 | 468 / 466 / 497 | 11120 / 11421 / 11159 |
+| Wire, eth0 (kbit/s) | 930 / 919 / 977 | 13206 / 13399 / 13318 | 1130 / 1136 / 1159 | 14922 / 14960 / 14927 |
+| Capture to sent, average (ms) | 4.06 / 4.03 / 3.83 | 3.75 / 4.32 / 4.12 | 3.90 / 3.87 / 3.77 | 4.28 / 4.53 / 4.17 |
+| Capture to sent, p95 / worst (ms) | 5.4 / 8.5, 5.4 / 8.6, 4.6 / 7.0 | 4.2 / 8.2, 5.7 / 8.9, 5.1 / 8.6 | 5.3 / 8.3, 5.0 / 8.6, 4.9 / 7.6 | 5.8 / 8.5, 6.4 / 9.7, 5.5 / 8.5 |
+| Host only, move to captured frame (x264 sender), median / p95 (ms) | 9.1 / 15.5, 8.9 / 16.9, 7.9 / 15.6 | | 11.1 / 16.9, 9.8 / 16.1, 10.5 / 17.9 | |
+
+Input to presented (the browser handing the frame to the compositor), median / p95 in ms: 120 Hz 12.6 / 21.2,
+12.8 / 25.4, 11.4 / 20.8; 60 Hz 23.7 / 34.9, 21.5 / 31.2, 20.9 / 29.5.
+
+Where the time goes (120 Hz, clock scene, about 22 ms input to display):
+- Host: about 8 to 9 ms from the move to a captured frame (median; up to 16 ms in the worst runs: the move waits for
+  the next 8.3 ms desktop frame and sometimes the one after), then about 4 ms from the capture to the socket (0.6
+  conversion, 3.3 to 3.9 encoding on the 780M). That is the whole host: about 13 ms.
+- Network on the LAN: about 1 to 2 ms (the QUIC round trip read 1 to 2 ms).
+- Viewer: decode 0.5 ms, then about 7 ms from receiving to expected display. That is nearly one frame of the PC's
+  144 Hz screen (6.9 ms): the frame waits for the next vsync. Presented-to-display is 6 to 7 ms of the 7.
+- At 60 Hz the same chain takes 35 ms, 13 ms more. The x264 probe moves only 1 to 2 ms (8.9 to 11 ms median), so the
+  rest sits where that probe cannot see it (the VA path, or the page's input and 60 Hz frame timing); not explained
+  here. The 120 Hz output is worth about 13 ms of input delay.
+
+Notes and oddities:
+- The film scene is not a steady 60: with the output at 120 Hz the capture delivered 66 to 99 frames a second in
+  three runs one after another (Firefox at 120 Hz repeats frames Hyprland redraws), so its frame rate, bitrate and
+  late-gap counts differ from run to run. At 60 Hz the capture was exactly 60 each run. Treat the film rows as ranges.
+- Film at 120 Hz run 1: 55 frames dropped by the browser's video element and decode at 2.1 ms on average (0.5 to 0.6
+  in the other runs): the first run after switching scenes, and the only one with such a stall; not repeated. At 60 Hz
+  film run 1 had one 611 ms gap in the picture (31 late gaps), also the first run of that scene.
+- The clock scene shows 17 to 22 gaps a second over 25 ms. That is the clock's own timing (its loop's `date` call
+  makes the frames uneven) on a 144 Hz display, not the stream; the 34 ms count above is the one to use.
+- HEVC video on the film is held near the 16 Mbit/s target before stripping (15 to 16 Mbit/s encoded) and 9.6 to
+  11.4 Mbit/s after the filler is taken out; the wire figure of 13 to 15 Mbit/s adds sound and headers. On the clock
+  nearly everything the encoder makes is filler, so the wire sits at about 1 Mbit/s, most of it sound and packet
+  overhead around 0.3 Mbit/s of picture.
+- `host_probe.py` needs frames in system memory, so it ran against a second sender on x264 (plain HTTP on
+  127.0.0.1); the VA sender cannot give the host-only move-to-captured number. The page's own `hostInjectToCapture`
+  is empty on the VA sender for the same reason.
+- Wolf has not been measured; these are the Heliostat figures it has to beat.
