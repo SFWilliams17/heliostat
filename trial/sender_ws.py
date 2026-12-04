@@ -75,6 +75,11 @@ except ImportError:
     CursorWatcher = None
 
 HERE = pathlib.Path(__file__).parent
+# A page that sends "alive" every half second and then goes quiet this long with a key or button down has lost
+# its link: let go, rather than leave the key repeating until the WebSocket's heartbeat notices (10 to 15 s).
+QUIET_RELEASE_SECONDS = 2.5
+# The largest message a page may send: a 1 MiB clipboard text, JSON-escaped (clipboard.py caps the text).
+MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 HEADER = struct.Struct("<BBHId")   # WebSocket binary messages: type (1 video, 2 audio), flags, 0, id, timestamp us
 FLAG_KEY = 1
 MAX_PENDING_SENDS = 4
@@ -126,6 +131,9 @@ class Session:
         self.silent_seconds = 0
         self.capture_lock = threading.Lock()
         self.stopped = False
+        self.recapturing = False
+        self.heard_at = time.monotonic()   # anything from the page, on the WebSocket or as a datagram
+        self.alive_seen = False            # the page sends "alive" (older pages do not: no quiet release for them)
         # Local cursor (cursor.py): the capture leaves the cursor out and the page draws it from what we send.
         self.local_cursor = local_cursor and args.capture == "portal" and CursorWatcher is not None
         self.cursor = None
@@ -194,10 +202,16 @@ class Session:
         self.refine_bytes = 0
         self.filler_bytes = 0          # encoder padding taken out before sending (filler.py)
 
-    def start(self):
-        args = self.args
+    def start_capture(self):
+        """Get on the screen cast. Can wait for the portal (seconds; a minute while the desktop restarts), so the
+        WebSocket handler runs it in an executor, not on the event loop every viewer shares."""
         with self.capture_lock:
-            self.attach_capture()
+            if not self.stopped:
+                self.attach_capture()
+
+    def start(self):
+        """Everything else; on the event loop, after start_capture."""
+        args = self.args
         self.stats_timer = GLib.timeout_add(1000, self.report)
         if self.flow:
             self.adapt_timer = GLib.timeout_add(int(TICK_SECONDS * 1000), self.adapt)
@@ -248,7 +262,12 @@ class Session:
     def attach_capture(self):
         """Put this viewer's encoder behind the shared capture. Called with capture_lock held."""
         args = self.args
-        encoder = ENCODERS[self.encoder].format(preset=args.preset, bitrate=self.encoder_kbps(args.bitrate),
+        # A new encoder after a recapture starts where flow control is, not at the top rate: the frame gate only
+        # passes on a level when it changes, so it would have stayed at --bitrate.
+        with self.lock:
+            self.given_kbps = self.encoder_kbps(self.level_kbps)
+            bitrate = self.given_kbps
+        encoder = ENCODERS[self.encoder].format(preset=args.preset, bitrate=bitrate,
                                                 extra=args.x264,
                                                 va=VA_ELEMENTS.get(self.codec, ""))
         description = BRANCH.format(encoder=encoder, encoded_caps=ENCODED_CAPS[self.codec].format(profile=args.profile))
@@ -272,6 +291,7 @@ class Session:
             probe(self.enc, "sink", Gst.PadProbeType.BUFFER, self.on_offered)
         self.keeper.size_listeners.append(self.on_screen_size)
         self.silent_seconds = 0
+        self.keepalive_ms = KEEPALIVE_MS   # a new branch starts at the keeper's default
         self.keeper.start(self.branch)
 
     def detach_capture(self):
@@ -284,6 +304,14 @@ class Session:
         if self.branch is not None:
             self.keeper.detach(self.branch)
         self.pipe = self.branch = self.enc = self.sink = None
+
+    def _recapture_thread(self):
+        try:
+            self.recapture()
+        except Exception as error:
+            print(f"capture: recapture failed: {error!r}", flush=True)
+        finally:
+            self.recapturing = False
 
     def recapture(self):
         """The screen cast is gone (the desktop restarted): get on a new one. report() tries each second."""
@@ -355,9 +383,7 @@ class Session:
         if self.trim_timer:
             GLib.source_remove(self.trim_timer)
             self.trim_timer = None
-        with self.capture_lock:
-            self.stopped = True
-            self.detach_capture()
+        self.stopped = True   # recapture() and reopen_input() check it; the capture goes in stop_capture()
         if self.resizer:
             self.resizer.forget(self)
         if self.audio:
@@ -372,13 +398,23 @@ class Session:
         if self.clipboard:
             self.clipboard.stop()
             self.clipboard = None
-        if self.cursor:
-            self.cursor.stop()
-            self.cursor = None
+        if self.dt:   # its WebTransport session belongs to this connection
+            self.dt.close()
+            self.dt = None
 
         if self.stats_log:
             self.stats_log.close()
             self.stats_log = None
+
+    def stop_capture(self):
+        """The slow half of stopping (unlinking the encoder waits for it to go idle, up to 2 s; the cursor watcher's
+        thread up to 2 s): run in an executor after stop()."""
+        with self.capture_lock:
+            self.stopped = True
+            self.detach_capture()
+            cursor, self.cursor = self.cursor, None
+        if cursor:
+            cursor.stop()
 
     def send_json(self, message):
         """Send a text message to the page from any thread."""
@@ -396,8 +432,24 @@ class Session:
             event = GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0)
             self.sink.send_event(event)
 
+    def heard(self):
+        self.heard_at = time.monotonic()
+
+    def release_if_quiet(self):
+        """Let go of held keys and buttons when the page has gone quiet (its link dropped). On the event loop."""
+        if not self.input or not self.alive_seen:
+            return
+        if time.monotonic() - self.heard_at < QUIET_RELEASE_SECONDS:
+            return
+        if self.input.pressed_keys or self.input.pressed_buttons:
+            print(f"input: nothing from the page for {QUIET_RELEASE_SECONDS} s, letting go of held keys", flush=True)
+            self.input.release_all()
+
     def handle(self, message):
         kind = message.get("type")
+        if kind == "alive":
+            self.alive_seen = True
+            return
         if kind == "keyframe":
             lost = message.get("id")
             self.ask_key_frame(int(lost) if isinstance(lost, (int, float)) else None)
@@ -517,6 +569,8 @@ class Session:
             elif self.pending >= MAX_PENDING_SENDS and not key:
                 if not self.waiting_for_key:
                     self.waiting_for_key = True
+                    # Marked as asked, so refine.py lets a repeat of a still screen through to become it.
+                    self.keys.asked_at = time.monotonic()
                     GLib.idle_add(self.request_key_frame)
                 self.dropped += 1
                 return Gst.FlowReturn.OK
@@ -567,6 +621,9 @@ class Session:
             self.dt = None
             print("datagrams: session closed, video back on the WebSocket", flush=True)
             GLib.idle_add(self.request_key_frame)
+            # The page drops the input events this session had not acknowledged, a key-up among them perhaps.
+            if self.input:
+                self.input.release_all()
 
     def on_datagram_ack(self, frame_id):
         with self.lock:
@@ -655,12 +712,12 @@ class Session:
         return kind
 
     def set_keepalive(self, keepalive):
-        """How often the capture repeats a still screen. The capture is shared by every viewer; the last to ask
-        wins, which is right for the usual single viewer."""
-        pipe = self.pipe
-        if keepalive != self.keepalive_ms and pipe:
+        """How often the capture repeats a still screen for this viewer. The capture is shared: the keeper repeats
+        as often as the most demanding viewer wants (capture_keeper.py)."""
+        branch = self.branch
+        if keepalive != self.keepalive_ms and branch is not None:
             self.keepalive_ms = keepalive
-            pipe.get_by_name("src").set_property("keepalive-time", keepalive)
+            self.keeper.set_keepalive(branch, keepalive)
 
     def set_encoder_bitrate(self):
         """Give the encoder the corrected figure for its level. Called with the lock held."""
@@ -672,8 +729,11 @@ class Session:
         """Every quarter second: let flow control pick the bitrate."""
         level = None
         with self.lock:
+            now = time.monotonic()
             new = self.flow.tick() if self.flow else None
-            due = self.keys.due(time.monotonic())
+            due = self.keys.due(now)
+            if self.flow and self.flow.key_frame_due(now) and self.keys.want(now):
+                due = True   # a skip on a still screen: nothing reaches should_skip to ask (flow_control.py)
             if new:
                 self.target_kbps = new
             if self.gate:
@@ -739,7 +799,10 @@ class Session:
             self.frames += 1
             probe = self.probe
         if probe is not None and info.type & Gst.PadProbeType.BUFFER:
-            self.check_probe(pad, info.get_buffer(), probe)
+            try:
+                self.check_probe(pad, info.get_buffer(), probe)
+            except Exception as error:   # this probe sits on the shared capture: an error would drop the frame
+                print(f"latency probe: {error!r}", flush=True)   # for every viewer of the cast
         return Gst.PadProbeReturn.OK
 
     def check_probe(self, pad, buffer, probe):
@@ -762,7 +825,8 @@ class Session:
                 row = y * stride
                 start = row + max(0, probe["x"] - box) * 4
                 end = row + min(video_info.width, probe["x"] + box) * 4
-                peak = max(peak, max(data[start:end]))
+                if end > start:   # a probe outside the picture (the screen changed size) finds nothing
+                    peak = max(peak, max(data[start:end]))
         finally:
             buffer.unmap(mapped)
         if peak > 150:
@@ -807,8 +871,11 @@ class Session:
         self.silent_seconds = 0 if frames else self.silent_seconds + 1
         if self.silent_seconds >= 3 and self.branch is not None:
             self.keeper.give_up(self.generation)
-        if self.branch is None or self.keeper.stale(self.generation):
-            self.recapture()
+        if (self.branch is None or self.keeper.stale(self.generation)) and not self.recapturing:
+            # On a thread of its own: it waits on the portal, and on GLib's thread it held up every viewer's
+            # reports and timers meanwhile (a page drops a socket that is silent for 3 s).
+            self.recapturing = True
+            threading.Thread(target=self._recapture_thread, name="recapture", daemon=True).start()
         with self.lock:
             dropped, self.dropped = self.dropped, 0
             encoded, self.encoded_bytes = self.encoded_bytes, 0
@@ -864,7 +931,7 @@ async def websocket(request):
     # so its session stops and any held keys are released. aiohttp closes the socket when a pong takes more than
     # half the heartbeat; at 5 s that was 2.5 s, and a slow link's queue at the start of a cap (2.9 s at 1.5 Mbit/s)
     # held the pong longer and dropped a viewer whose link was working.
-    ws = web.WebSocketResponse(compress=False, max_msg_size=0, heartbeat=10)
+    ws = web.WebSocketResponse(compress=False, max_msg_size=MAX_MESSAGE_BYTES, heartbeat=10)
     await ws.prepare(request)
     transport = request.transport
     sock = transport.get_extra_info("socket") if transport else None
@@ -881,21 +948,61 @@ async def websocket(request):
     # A 4:4:4 viewer needs the cast converted to 4:4:4, so those viewers share a kept cast of their own (the cursor
     # in the picture: with the local cursor too it would take a fourth).
     chroma444 = "capture_444" in request.app and "h264-444" in viewer_codecs and not local_cursor
+    if chroma444 and request.app["capture_444"].fatal:   # it cannot be built here: the usual stream instead
+        print(f"chroma: 4:4:4 not available ({request.app['capture_444'].fatal}); this viewer gets 4:2:0", flush=True)
+        chroma444 = False
     if chroma444:
         keeper = request.app["capture_444"]
     session = Session(ws, asyncio.get_running_loop(), args, keeper, datagrams, viewer_codecs, local_cursor,
                       resizer=request.app.get("resizer"), chroma444=chroma444,
                       refine=args.refine and request.query.get("refine") != "0")   # ?refine=0 turns it off
+    auth = request.app["auth"]
+    signed_in = auth.session_key(request)
+
+    async def watch():
+        """Every half second: let go of held keys if the page went quiet. Every 3 s: close the stream if its
+        sign-in has ended (a new password, signed out, expired)."""
+        ticks = 0
+        while not ws.closed:
+            await asyncio.sleep(0.5)
+            session.release_if_quiet()
+            ticks += 1
+            if ticks % 6 == 0 and signed_in is not None and not auth.live(signed_in):
+                print("auth: this stream's sign-in has ended, closing it", flush=True)
+                await ws.close(code=4001, message=b"signed out")
+                return
+
+    watcher = asyncio.ensure_future(watch())
+    loop = asyncio.get_running_loop()
     try:
+        await loop.run_in_executor(None, session.start_capture)
         session.start()
         if datagrams is not None:
             await ws.send_str(json.dumps({"type": "datagrams", "token": datagrams.issue_token(session)}))
         async for message in ws:
             if message.type == web.WSMsgType.TEXT:
-                session.handle(json.loads(message.data))
+                session.heard()
+                try:
+                    session.handle(json.loads(message.data))
+                except Exception as error:   # one bad message must not end the viewer's session
+                    print(f"bad message from the page: {error!r}", flush=True)
     finally:
-        session.stop()
+        watcher.cancel()
+        try:
+            session.stop()
+        finally:
+            await loop.run_in_executor(None, session.stop_capture)
     return ws
+
+
+def is_loopback(address):
+    import ipaddress
+    if address == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return False
 
 
 async def index(_request):
@@ -1003,6 +1110,9 @@ def main():
     args = parser.parse_args()
     if args.codec == "hevc" and args.encoder != "va":
         parser.error("--codec hevc needs --encoder va")
+    if args.insecure_http and not is_loopback(args.bind):
+        parser.error(f"--insecure-http sends the password and the session cookie unencrypted; it needs --bind "
+                     f"127.0.0.1 (reached through an SSH forward), not {args.bind}")
     config_dir = pathlib.Path(args.config_dir)
     if args.set_password:
         web_auth.set_password(config_dir)
@@ -1040,7 +1150,9 @@ def main():
             if name in _app:
                 _app[name].close()
     app.on_cleanup.append(close_capture)
-    web_auth.install(app, auth, tls=ssl_context is not None)
+    page = (HERE / "webcodecs.html").read_text(encoding="utf-8")
+    web_auth.install(app, auth, tls=ssl_context is not None,
+                     inline_scripts=re.findall(r"<script[^>]*>(.*?)</script>", page, re.S))
     if ssl_context is not None and args.datagrams:
         if DatagramServer is None:
             print("datagrams: aioquic not installed, video stays on the WebSocket", flush=True)

@@ -275,9 +275,10 @@ What this shows:
   compositor, which leaves that out, is 6 to 19 ms on both. The display figure is not usable for comparing hosts
   until that is understood.
 - Everything in the trial works on the newer stack (picture, HEVC, input, sound, clipboard, local cursor, unit
-  tests) after one fix: aioquic 1.9 needs `on_persistent_congestion` in the steady congestion window. Datagrams
-  could not be measured on 9806: without Tailscale it has a self-signed certificate, which Chrome refuses for
-  WebTransport, so this whole comparison is on the WebSocket.
+  tests) after one fix: aioquic 1.9 needs `on_persistent_congestion` in the steady congestion window. This whole
+  comparison is on the WebSocket: `compare.sh` starts both senders with `--insecure-http`, and the sender offers
+  datagrams only with TLS. (Without Tailscale 9806 has only a self-signed certificate; a test Chrome accepts one
+  for WebTransport only with `--webtransport-developer-mode`, as the LAN runs on 9801 and 9804 did.)
 
 ## Screen size follows the window (proxmini 9802, Hyprland 0.55.2, test Chrome on this PC), 3 Dec 2026
 
@@ -292,7 +293,9 @@ Setup:
   are noisy.
 - Sender: `sender_ws.py --encoder va --codec hevc --bitrate 16000 --insecure-http`, port 8090, PipeWire 1.4.2 with
   pipewiresrc rebuilt from `patches/pipewire-1.4-gst-renegotiation.patch` (`trial/deploy/pipewire-gst/build.sh`).
-- Viewer: a test Chrome on this PC through an SSH forward, devicePixelRatio 1, video as datagrams.
+- Viewer: a test Chrome on this PC through an SSH forward, devicePixelRatio 1. Video on the WebSocket: with
+  `--insecure-http` the sender offers no datagrams (it does only with TLS). An earlier version of this note said
+  datagrams, which cannot have been so.
 - `tools/resize-test.mjs` changes the Chrome window's size through the DevTools protocol and reads
   `window.heliostat.resize`. The desktop shows a terminal of still text and one that records typed keys.
 
@@ -379,8 +382,12 @@ renegotiation it did whenever it ran out of buffers, which is what kept 1.4.1 go
 portal 1.5.0, and the feature needs that fixed (in the portal, or by the sender reopening the cast after a change)
 before it works on current Arch.
 
-Not tried: a display scale other than 1, and the live desktop on 480. 480 now runs Hyprland 0.57.2 with portal 1.5.0,
-so `--resize auto` stays off there too.
+Not tried: a display scale other than 1, and the live desktop on 480. When this was written `--resize auto` was off on
+480 because its pipewiresrc (Debian's 1.4.2) is not patched, not because of the portal: the portal check read
+Debian's installed 1.4.1 in `/usr/libexec`, not the 1.5.0 that 480 runs from `/opt/hypr-057`, so with the patched
+plugin it would have turned the feature on and stalled the cast. Fixed on 3 Dec 2026: `resize.py` now asks the
+running portal for its version, then the one its user unit starts. With portal 1.5.0, `--resize auto` stays off on 480
+even once its pipewiresrc is patched.
 
 ## 4:4:4 chroma: full colour resolution for coloured text (proxmini container 9803, test Chrome on this PC), 3 Dec 2026
 
@@ -543,8 +550,8 @@ is barely readable in the usual stream and sharp in 4:4:4.
 Live, the 4:4:4 text is 7 dB better but short of the bench's 40 dB, and the photo is a little worse than HEVC's.
 The reason: on a still screen the cast repeats the picture only once a second, so x264 has few frames to refine its
 first key frame, and it sends well under its target (5.8 of 16 Mbit/s). Building a still screen up to lossless
-(roadmap item 5) would fix both streams; tuning x264's rate control for 4:4:4 is the smaller step. The host's
-conversion costs 4.5 ms more than the usual path: the cast's GPU buffer is copied to memory as BGRx, uploaded to GL,
+(roadmap, "Encode only on change") would fix both streams; tuning x264's rate control for 4:4:4 is the smaller
+step. The host's conversion costs 4.5 ms more than the usual path: the cast's GPU buffer is copied to memory as BGRx, uploaded to GL,
 converted and copied back (glupload cannot take the cast's buffer directly). The `superfast` run had less CPU to
 itself (proxmini's load rose to 8) and is the noisier one.
 
@@ -562,7 +569,7 @@ WebGL or WebGPU each frame, a new display path whose delay is unmeasured, where 
 about as large as the first, so at the same bitrate each gets half. True 4:4:4 from x264 needed two small hooks and
 no change to how the page shows frames. Recommendation: keep true 4:4:4 as the option; revisit the second picture
 only if a host must do 1440p at 120 fps with no spare CPU and no NVIDIA or Intel GPU, and then as part of
-building a still screen up to lossless (roadmap item 5), which needs a page-side compositor anyway.
+building a still screen up to lossless (roadmap, "Encode only on change"), which needs a page-side compositor anyway.
 
 ## Flow control on a link that is too small (container 9801, Hyprland, full-screen YouTube), 2 to 3 Dec 2026
 
@@ -575,7 +582,9 @@ no encoder restarts, where it sent 1.8 Mbit/s with 5 to 8 frames lost, 140 to 22
 a minute; it is back at full 8 to 11 s after the cap lifts instead of 20 to 21 s. On a 1.5 Mbit/s cap no frames are
 lost and the picture is smoother (57 to 68 fps against 47 to 49), but a key frame there makes a queue of up to 2 s
 that takes 10 to 15 s to drain (below). The loss profiles without reordering are as good or better, except more
-short freezes at 3% loss. Reordering profiles are about the same, still poor.
+short freezes at 3% loss. Of the profiles that reorder, `wifi` is better (47 fps against 35) and `bad` is worse
+(3 fps against 11, longest gap 28 s against 10 s); both are still poor, and both were run with the near-final code,
+not the final.
 
 Setup:
 
@@ -744,8 +753,8 @@ do 1 when the transport is next reworked, because it removes a source of false s
 
 ## Still screen: send nothing, then sharpen (proxmini 9804, Hyprland 0.55.2, test Chrome on this PC), 3 Dec 2026
 
-Roadmap item 5. A still screen should cost nearly nothing and end up as close to the host's pixels as the encoder
-allows. Built: `refine.py` (repeats of a still screen are dropped, then passed for a short while as refinement
+Roadmap, "Encode only on change". A still screen should cost nearly nothing and end up as close to the host's
+pixels as the encoder allows. Built: `refine.py` (repeats of a still screen are dropped, then passed for a short while as refinement
 frames, then dropped again), `filler.py` (the encoder's padding taken out before sending), and a hold in the rate
 trim. On by default; `--no-refine` on the sender or `?refine=0` on the page gives the old behaviour,
 `--no-strip-filler` keeps the padding.
@@ -1670,6 +1679,8 @@ What it means:
   two extra lines rule it out on this hardware for now.
 - If the stream stays on H.264, High profile is free: same encode and decode time, 0.6 to 4.6 dB better.
 - Separately, the bitrate setting is off by a third on this driver. Asking for 1.5 times the wanted rate gets it.
+  (Superseded: Run 23 found this is the encoders' first 2 seconds at half rate over 3 s clips, and Run 24 that the
+  real frame rate against the 120 the encoder budgets for sets what it sends. `rate_trim.py` corrects for both.)
 
 Not covered: natural video (film, games), other GPUs and drivers, and how the codecs behave under the flow
 control's bitrate changes.

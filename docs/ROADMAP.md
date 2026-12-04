@@ -1,8 +1,7 @@
 # Heliostat roadmap
 
-What is left, in the order we mean to do it: the thing that makes daily use unsafe first, then features by payoff
-against effort. Brought up to date on 2 Dec 2026. Paths marked (new) do not exist yet and are proposed names.
-Numbers are in `docs/baseline.md`.
+What is left, in the order we mean to do it: defects first, then features by payoff against effort. Brought up to
+date on 3 Dec 2026. Paths marked (new) do not exist yet and are proposed names. Numbers are in `docs/baseline.md`.
 
 Where the delay is now: on the tailnet with the GPU encoder at 120 Hz, a pointer move takes about 20 to 27 ms from
 the page sending it to the moved cursor being displayed (Run 26). The host's pipeline takes 3 to 5 ms a frame and is
@@ -15,63 +14,66 @@ a clipboard is mandatory.
 
 - WebCodecs decode in Chrome instead of WebRTC's media path (29 Nov 2026, Run 4): Chrome's part fell from about
   30 ms to under 10 ms. The WebRTC sender is kept for comparison only.
-- A fast host pipeline (Runs 6, 9, 13, 26): on real hardware it is level with Selkies, and with the GPU encoder a
-  120 Hz output costs 8% of a core.
+- A fast host pipeline (Runs 6, 9, 13, 26). Run 6 measured about 15 ms from capture to on screen on proxmini, against
+  14 to 15 ms for Selkies (Run 3) in the Hyper-V VM: different machines, so a rough match, not a like-for-like
+  comparison. With the GPU encoder a 120 Hz output cost the sender 8% of a core with the pointer moving over a
+  terminal clock (Run 13); later runs of the current sender measured 12 to 21% on the same clock and 15 to 22% with
+  a film playing, some of them on a GPU other containers were using (`baseline.md`, "Hyprland 0.57.2 against 0.55.2"
+  and "Newest components on Arch").
 - Capture through the desktop portal on Hyprland, headless on a render device with our aquamarine patch (Run 7).
 - Mouse and keyboard, Pointer Lock with raw movement, Keyboard Lock, and the input-to-display test (Run 8).
 - HTTPS and a password sign-in, and the service on the owner's tailnet with a real certificate (Runs 11 and 12).
 - Coping with unreliable connections (Runs 15 to 20): flow control from per-frame acknowledgements, automatic
-  reconnect, video and input as WebTransport datagrams with our own error correction. On 3% loss with jitter: no
-  freezes over 250 ms, where the WebSocket had 15.
+  reconnect, video and input as WebTransport datagrams with our own error correction. In Runs 18 and 19 the `bad`
+  profile (3% loss with jitter) had no freezes over 250 ms on datagrams, where the WebSocket had 15 and 26. Later
+  runs on `bad` (container 9801 over the LAN, 2 to 3 Dec) did much worse: 3 to 11 fps and 37 to 99 freezes in 2
+  minutes, the longest 10 to 28 s, because netem's jitter reorders packets and about a tenth of the datagrams never
+  reach the page. Loss without reordering does better (0.2% loss: no freezes; 3% loss: 36 to 38 fps and 45 freezes
+  in 2 minutes, nearly all under 350 ms). See items 4 and 5.
 - Desktop sound (Run 21).
 - HEVC for viewers whose Chrome decodes it, H.264 for the rest (Run 22).
 - The VA encoder kept at its target bitrate, and flow control that leaves frames out instead of restarting the
   encoder (Runs 23 to 25).
+- Hyprland no longer crashes when a viewer disconnects. The crash showed in Runs 16, 24 and 25; Run 27 found the
+  cause. The sender keeps one screen cast for its whole life, so a disconnect never ends one, and since 3 Dec 2026
+  the live desktop runs Hyprland 0.57.2, which has the upstream fix (0 crashes in 100 cycles that ended a cast each
+  time). After a crash from any other cause a connected viewer has a picture again in about 8 s (Run 30).
+- Clipboard, text both ways, up to 1 MiB each way (Run 28, 2 Dec 2026). On by default.
+- Local cursor (Run 29, 2 Dec 2026): the browser draws the pointer, so it moves with no network delay. Built but off
+  by default, and it needs Hyprland started with the cursor plane (`AQ_HEADLESS_CURSOR_PLANE=1`). The live desktop on
+  480 starts with `AQ_HEADLESS_CURSOR_PLANE=0`, so there the cursor stays in the video.
 - The host's screen follows the viewer's window, so the picture is shown pixel for pixel (3 Dec 2026, `baseline.md`,
   "Screen size follows the window"): about 0.47 s from the window's last change to the sharp picture, 0.4 s of it
-  the page waiting for the window to settle. Needs PipeWire 1.5.81 or our patched 1.4 pipewiresrc.
+  the page waiting for the window to settle. Built and measured on a test container, but off on 480: 480's
+  pipewiresrc is not patched yet (it needs PipeWire 1.5.81 or our patched 1.4), and xdg-desktop-portal-hyprland
+  1.5.0, which 480 and the Arch host both run, stops the cast for good at the first size change. Until that is fixed
+  the feature needs portal 1.4.x (item 2).
+- Flow control on a link that is too small (Run 31 and the rework after it, 2 to 3 Dec 2026, `baseline.md`, "Flow
+  control on a link that is too small"): on a 4 Mbit/s cap the stream settles at about 2.4 Mbit/s of video with no
+  frames lost and is back at full 8 to 11 s after the cap lifts. What is left is item 4.
 
-## 1. Hyprland must not crash when a viewer disconnects
+## 1. The capture sometimes leaves out the last picture of a burst
 
-Hyprland 0.55.2 can die when a screen cast ends (Runs 16, 24 and 25). The service brings it back, but everything
-open on the desktop is lost.
+On container 9804 (Hyprland 0.55.2), after a command was typed, the frame with its output reached the screen cast
+only when something else redrew the screen, in 2 of 3 tries with a bare capture and no sender (`baseline.md`, "Still
+screen", "What does not work yet"). The viewer then shows a screen that is not the host's until the next redraw.
+Refinement does not help: it repeats the picture the capture has. Not checked on 0.57.2 or on 480.
 
-- Payoff: high. It is the one defect that makes daily use unsafe, and it has spoiled test runs.
-- Effort: small to medium. Keep one screen cast open for the sender's whole life, so a disconnect never ends one.
-  Also find out whether a newer Hyprland fixed it.
-- Files: `trial/sender_ws.py`, `trial/portal_capture.py`.
+- Payoff: high when it happens, since the viewer sees stale content and has no way to tell.
+- Effort: unknown until the cause is found (Hyprland, the portal or pipewiresrc).
 
-## 2. Local cursor
+## 2. Screen size with the newest portal
 
-The host stops drawing the cursor into the video and sends its shape and position. The browser draws it, so pointer
-movement shows with no network delay.
-
-- Payoff: high. Cursor lag is the most noticeable delay in a remote desktop.
-- Effort: medium. First find out whether Hyprland's portal can deliver the cursor beside the frames. If not, capture
-  with the cursor hidden and get the shape another way; in absolute mode the page already knows the position.
-- Files: `trial/portal_capture.py` (cursor mode), `trial/cursor.py` (new), `trial/cursor.js` (new).
-
-## 3. Clipboard
-
-Text copied on one side can be pasted on the other. Mandatory (owner, 2 Dec 2026).
-
-- Payoff: high. A remote desktop without copy and paste is not usable for work.
-- Effort: medium. On the host, Wayland's data-control protocol through pywayland, as input does. In the page,
-  Chrome's Clipboard API, which asks the user for permission to read.
-- Text first. Images and files later, if wanted.
-- Files: `trial/clipboard.py` (new), `trial/clipboard.js` (new).
-
-## 4. Host resolution follows the browser window
-
-Resizing the Chrome window changes the host screen to match, so the picture is never scaled.
+xdg-desktop-portal-hyprland 1.5.0 stops sending frames at the first size change of its output; 1.4.1 renegotiates
+and keeps going (`baseline.md`, "The newest components: it does not work"). The sender keeps `--resize auto` off
+with 1.5.0, which is what 480 and the Arch host run.
 
 - Payoff: high, since scaled text is blurry.
-- Done on a test container (3 Dec 2026); see Done. Left: build the patched pipewiresrc on 480. On the newest
-  components (Arch: Hyprland 0.57.2, portal 1.5.0) the cast stops at the first size change, so it is off there
-  until the portal is worked around (`baseline.md`).
-- Files: `trial/sender_ws.py` (renegotiate size), `trial/webcodecs.html` (report window size).
+- Effort: unknown. Options: a fix in the portal, or the sender opening a new cast after each change. 480 also needs
+  the patched pipewiresrc (`trial/deploy/pipewire-gst/build.sh`) or PipeWire 1.5.81 or later.
+- Files: `trial/resize.py`, `trial/capture_keeper.py`.
 
-## 5. Encode only on change, and build to lossless
+## 3. Encode only on change, and build to lossless
 
 Send no frames while the screen is still. When it stops changing, sharpen the last frame until it is pixel-exact.
 
@@ -85,31 +87,42 @@ Send no frames while the screen is still. When it stops changing, sharpen the la
   22, and a grainy natural picture does not sharpen at all. The rest needs a second, low-quantizer or lossless
   stream for still pictures, drawn over the live one on the page; not built.
 
-## 6. Flow control under real congestion
+## 4. Flow control: what is left
 
-Run 25 set flow control's target by hand on a clear link. Its whole loop, with the frame gate, has not been run
-against a link that is really too small.
+The rework holds a 4 Mbit/s cap (see Done). Still not good, from `baseline.md`, "Flow control on a link that is too
+small":
 
-- Payoff: medium. It confirms or corrects what Runs 23 to 25 built.
-- Effort: small. The network profiles and scoring exist (`trial/netem.sh`, `tools/net-profiles.sh`). Shaping slows
-  everything to and from container 480, so this runs when nothing else is using it.
+- At a 1.5 Mbit/s cap a key frame builds a queue of up to 2 s that takes 10 to 15 s to drain. Recommendation there:
+  a lower floor (250 kbit/s), measured the same way.
+- At 3% loss in order (`bad-inorder`), more short freezes than before (45 against 14 to 18 in 2 minutes, nearly all
+  250 to 350 ms).
+- The final code was not run on `wifi` or `bad`; those rows are the near-final code.
 
-## 7. Fewer given-up frames on lossy links
+- Payoff: medium. Effort: small per change; `tools/congestion-run.sh` does the runs.
 
-Each frame the page gives up on waits for a key frame. Options: more parity on key frames, or frames that refer back
-only to frames the page has confirmed (needs the encoder's reference control).
+## 5. Fewer given-up frames on lossy links
+
+Each frame the page gives up on waits for a key frame. On `bad` (3% loss with jitter that reorders packets) nearly
+every key frame is lost and the stream falls to 3 to 11 fps. netem reorders more than real links do, but it is the
+case where the stream still freezes. Options: more parity on key frames, or frames that refer back only to frames
+the page has confirmed (needs the encoder's reference control). `baseline.md` recommends one parity packet per two
+data packets on key frames first (sender only, easy to undo), then acknowledging each frame as it arrives (changes
+the page's protocol).
 
 - Payoff: medium on bad links. Effort: medium.
 - Files: `trial/datagram_transport.py`, `trial/datagram.js`, `trial/sender_ws.py`.
 
-## 8. A second GPU vendor
+## 6. A second GPU vendor
 
-"Any GPU" has only ever run on one AMD chip (Radeon 780M). The Intel and NVIDIA paths are untested.
+"Any GPU" has only ever run on one AMD chip (Radeon 780M). Intel would use the same VA-API path, untested. NVIDIA
+needs an NVENC path, and Vulkan Video one of its own: the sender has neither (`ENCODERS` in `trial/sender_ws.py` is
+`x264` and `va`). The frame gate, rate trim and filler stripping were tuned on the 780M and may need changes for
+other encoders.
 
-- Payoff: medium; it is a stated rule of the project. Effort: small once there is a machine. Needs hardware from
-  the owner.
+- Payoff: medium; it is a stated rule of the project. Effort: small to medium once there is a machine. Needs
+  hardware from the owner.
 
-## 9. Measure Wolf
+## 7. Measure Wolf
 
 Gaming waits until Heliostat measures better than Wolf on the same host and link (`README.md`). No Wolf measurement
 exists.
@@ -117,7 +130,7 @@ exists.
 - Payoff: none for desktop work; it unlocks gaming features (gamepads, for one).
 - Effort: medium. Wolf runs in Docker and needs more than container 480 has, so the owner decides where it runs.
 
-## 10. 4:4:4 chroma for text
+## 8. 4:4:4 chroma for text
 
 Full colour resolution, which removes the coloured fringes on small text.
 
@@ -126,7 +139,16 @@ Full colour resolution, which removes the coloured fringes on small text.
   CPU core at 1080p while the screen moves.
 - Left: an NVENC path (`nvh264enc` takes Y444; the page needs no change) once there is an NVIDIA host; the cast's
   GPU buffer straight into GL instead of through memory (about 4 ms a frame); x264's rate control on a still screen
-  (it sends a third of its target and refines slowly), best done with item 5.
+  (it sends a third of its target and refines slowly), best done with item 3.
+
+## 9. Tests and CI
+
+Nothing runs the unit tests automatically, and `trial/sender_ws.py` (about 1,100 lines, where every part is joined
+up) has no tests of its own; a change to it is checked by hand in a test Chrome.
+
+- Payoff: medium, more so while several sessions change the code at once.
+- Effort: small for a CI job that runs the existing unit tests (several need `aioquic` and `python3-gi`, so it needs
+  a Debian or Arch image); medium for tests of the sender itself.
 
 ## Later, for the CPU fallback
 

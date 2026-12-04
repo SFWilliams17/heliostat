@@ -365,6 +365,22 @@ class FlowControl:
             self.skipping = False
         return False, False
 
+    def key_frame_due(self, now=None):
+        """Called every tick. While skipping, should_skip asks for the key frame that ends the skip, but only when a
+        frame comes out of the encoder. On a still screen none may come (refine.py drops the repeats once its
+        refinement frames are done, and those were skipped too), so the skip never ended and the viewer kept a
+        picture from before it until the screen next changed. This asks on the same terms as should_skip."""
+        if not self.skipping:
+            return False
+        now = _clock(now)
+        self._give_up_stalled(now)
+        if self.backlog_ms(now) > self.skip_limit_ms() or self.braking(now):
+            return False
+        if self.asked_at is not None and now - self.asked_at < ASK_AGAIN_SECONDS - EARLY:
+            return False
+        self.asked_at = now
+        return True
+
     def _give_up_stalled(self, now):
         """On the datagram path a frame lost whole is never acknowledged or reported lost, and the page only gives it
         up once a later frame arrives. When the lost frames are the last ones sent (a still screen) and they start a

@@ -171,6 +171,7 @@ class ResizerTest(unittest.TestCase):
 
     def test_falls_back_to_eval_on_hyprland_0_57(self):
         resizer, outputs, _ = self.make("0.57")
+        resizer.add("a", lambda _m: None)
         resizer.request("a", 1280, 720)
         self.assertEqual(outputs.monitor["width"], 1280)
         self.assertTrue(outputs.sent[0].startswith("keyword"))
@@ -184,6 +185,8 @@ class ResizerTest(unittest.TestCase):
 
     def test_owner_leaving_hands_the_screen_over(self):
         resizer, outputs, _ = self.make()
+        resizer.add("a", lambda _m: None)
+        resizer.add("b", lambda _m: None)
         resizer.request("a", 1280, 720)
         resizer.request("b", 1600, 900)
         resizer.forget("b")
@@ -193,10 +196,20 @@ class ResizerTest(unittest.TestCase):
 
     def test_reapply_after_a_desktop_restart(self):
         resizer, outputs, _ = self.make()
+        resizer.add("a", lambda _m: None)
         resizer.request("a", 1280, 720)
         outputs.monitor.update(width=1920, height=1080)  # Hyprland came back at its configured size
         resizer.reapply()
         self.assertEqual(outputs.monitor["width"], 1280)
+
+    def test_a_request_from_a_viewer_that_left_is_ignored(self):
+        # The request runs in an executor; its viewer may have left by then. It must not become the owner.
+        resizer, outputs, _ = self.make()
+        resizer.add("a", lambda _m: None)
+        resizer.forget("a")
+        resizer.request("a", 1280, 720)
+        self.assertEqual(outputs.monitor["width"], 1920)
+        self.assertIsNone(resizer.policy.owner)
 
     def test_refused_mode_is_logged_not_raised(self):
         resizer, outputs, logged = self.make("none")

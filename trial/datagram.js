@@ -22,6 +22,9 @@ const KIND_AUDIO = 9;   // layout in audio_stream.py: this packet plus a copy of
 // handed on or given up is done, so its flow control never waits on an acknowledgement that will not come.
 const DONE_MS = 100;
 const RESEND_MS = 20;
+// Input sent and not acknowledged for this long: the session no longer works for input (the host stopped
+// answering). Close it, so input goes over the WebSocket again instead of queueing here for good.
+const INPUT_STUCK_MS = 3000;
 const INPUT_BYTES = 1000;   // keep each input datagram under Chrome's datagram size limit
 // Jitter delivers frames out of order; wait this long after a later frame completes before giving one up.
 const REORDER_MS = 60;
@@ -53,7 +56,7 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
 
   // Input state: the pointer's latest position and relative totals, and events waiting for the host to apply them.
   const input = { events: [], seq: 0, a: 0, x: 0, y: 0, w: undefined, h: undefined, pr: false, r: 0, rx: 0, ry: 0,
-    ackD: 0, ackA: 0, ackR: 0, lastSent: 0 };
+    ackD: 0, ackA: 0, ackR: 0, lastSent: 0, waitingSince: 0 };
   const encoder = new TextEncoder();
   const pointerState = () => ({ a: input.a, x: input.x, y: input.y, w: input.w, h: input.h, pr: input.pr || undefined, r: input.r,
     rx: input.rx, ry: input.ry });
@@ -79,12 +82,22 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
   function sendInput(m) {
     if (m.type === 'pointer') { input.a++; input.x = m.x; input.y = m.y; input.w = m.w; input.h = m.h; input.pr = !!m.probe; }
     else if (m.type === 'move') { input.r++; input.rx += m.dx; input.ry += m.dy; }
-    else { input.seq++; input.events.push({ s: input.seq, m, p: pointerState() }); }
+    else {
+      if (!input.events.length) input.waitingSince = performance.now();
+      input.seq++;
+      input.events.push({ s: input.seq, m, p: pointerState() });
+    }
     flushInput();
   }
 
   const unacked = () => input.events.length > 0 || input.a > input.ackA || input.r > input.ackR;
   const resendTimer = setInterval(() => {
+    if (input.events.length && performance.now() - input.waitingSince > INPUT_STUCK_MS) {
+      stats.inputStuck = (stats.inputStuck || 0) + 1;
+      stats.open = false;
+      try { transport.close(); } catch { /* closed */ }
+      return;
+    }
     if (unacked() && performance.now() - input.lastSent >= RESEND_MS) { stats.inputResent++; flushInput(); }
   }, RESEND_MS / 2);
 
@@ -170,7 +183,9 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
           input.ackD = Math.max(input.ackD, v.getUint32(1, true));
           input.ackA = Math.max(input.ackA, v.getUint32(5, true));
           input.ackR = Math.max(input.ackR, v.getUint32(9, true));
+          const before = input.events.length;
           input.events = input.events.filter((e) => e.s > input.ackD);
+          if (input.events.length < before) input.waitingSince = performance.now();   // progress
           continue;
         }
         if (kind === KIND_AUDIO && value.byteLength >= 23) {

@@ -13,6 +13,10 @@ until everything is acknowledged, so the last event before the user stops (a key
 """
 
 
+# What a datagram may carry: input only. Anything else (size, clipboard, ...) goes over the signed-in WebSocket.
+INPUT_TYPES = {"pointer", "move", "button", "wheel", "key", "release"}
+
+
 class InputReceiver:
     def __init__(self, apply):
         self.apply = apply          # takes the same messages as the WebSocket: {"type": "pointer", ...}
@@ -30,9 +34,16 @@ class InputReceiver:
                 continue            # already applied (a resend)
             if seq != self.discrete + 1:
                 break               # an earlier event is missing; the page resends it first
-            self._pointer(event.get("p"))
-            self.apply(event["m"])
+            # An event that fails to apply is counted as applied all the same: left unacknowledged, the page
+            # would resend it forever and every later key and click would wait behind it.
             self.discrete = seq
+            try:
+                self._pointer(event.get("p"))
+                message = event["m"]
+                if isinstance(message, dict) and message.get("type") in INPUT_TYPES:
+                    self.apply(message)
+            except Exception as error:
+                print(f"input: event {seq} not applied: {error!r}", flush=True)
         self._pointer(payload.get("p"))
         return self.discrete, self.abs_seq, self.rel_seq
 

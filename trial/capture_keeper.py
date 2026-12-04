@@ -18,6 +18,7 @@ pipeline and the converter and encoders follow them. The keeper tells its size l
 """
 import re
 import threading
+import time
 
 from gi.repository import Gio, GLib, Gst
 
@@ -32,6 +33,12 @@ IDLE_KEEPALIVE_MS = 50
 # Portal names whose owner changes when the desktop or its portal restarts; the cast is gone then.
 WATCHED_NAMES = (PORTAL, "org.freedesktop.impl.portal.desktop.hyprland")
 SETTLE_SECONDS = 0.3  # between pausing the cast and ending it, so the desktop is not in the middle of a frame
+# A cast that breaks this soon after it opened, with no picture through its converter yet (its pipeline cannot
+# negotiate, say), is not opened again at once:
+# every viewer's try opened one a second, and on Hyprland 0.55 ending casts that fast can crash the desktop.
+# The wait doubles with each such cast, up to RETRY_MAX_SECONDS, and starts over once a cast lasts.
+QUICK_BREAK_SECONDS = 10
+RETRY_MAX_SECONDS = 60
 
 
 class CaptureKeeper:
@@ -56,6 +63,13 @@ class CaptureKeeper:
         self.casts_opened = 0
         self.bus = None
         self.watches = []
+        self.error_handler = None
+        self.opened_at = 0.0
+        self.delivered = False # a picture has come through the converter of this cast
+        self.quick_breaks = 0  # casts in a row that broke soon after opening
+        self.retry_at = 0.0    # no new cast before this (time.monotonic)
+        self.fatal = None      # the capture pipeline cannot be built here (an element is missing): never retried
+        self.keepalives = {}   # branch -> how often that viewer wants a still screen repeated (ms)
         # Called as listener(width, height) from a streaming thread when the captured picture changes size.
         self.size_listeners = []
 
@@ -79,6 +93,11 @@ class CaptureKeeper:
         return SOURCE.format(target=target, keepalive=self.keepalive_ms)
 
     def _open(self):
+        if self.fatal:
+            raise RuntimeError(self.fatal)
+        if time.monotonic() < self.retry_at:
+            raise RuntimeError(f"the last {self.quick_breaks} screen casts broke at once; the next opens in "
+                               f"{self.retry_at - time.monotonic():.0f} s")
         try:
             source = self._source()
         except Exception:  # no cast (the desktop or its portal is away): leave nothing half open
@@ -88,7 +107,18 @@ class CaptureKeeper:
             raise
         description = HEAD.format(source=source, convert=self.convert, caps=self.caps)
         print("capture pipeline:", description, flush=True)
-        self.pipe = Gst.parse_launch(description)
+        try:
+            self.pipe = Gst.parse_launch(description)
+        except GLib.Error as error:
+            # A missing element (gstreamer1.0-gl for --chroma 444, say) stays missing: end this cast, which no
+            # pipeline ever read from, and open no more. The cast used to be left open, and each viewer's try
+            # opened another.
+            capture, self.capture = self.capture, None
+            if capture is not None:
+                capture.stop()
+            self.fatal = f"the capture pipeline cannot be built: {error.message}"
+            print(f"capture: {self.fatal}; no screen cast will be opened", flush=True)
+            raise RuntimeError(self.fatal) from error
         self.tee = self.pipe.get_by_name("tee")
         self.gate = self.pipe.get_by_name("gate")
         self.src = self.pipe.get_by_name("src")
@@ -102,11 +132,20 @@ class CaptureKeeper:
         self.src.get_static_pad("src").add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, self._on_caps)
         bus = self.pipe.get_bus()
         bus.add_signal_watch()
-        bus.connect("message::error", self._on_error, self.pipe)
+        # Disconnected in _close: a handler left connected (it held the pipeline) kept every closed cast's
+        # pipeline alive.
+        self.error_handler = bus.connect("message::error", self._on_error)
+        self.opened_at = time.monotonic()
+        self.delivered = False
+        self.tee.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, self._first_picture)
         self.broken = False
         self.generation += 1
         self.casts_opened += 1
         self._watch_portal()
+
+    def _first_picture(self, _pad, _info):
+        self.delivered = True
+        return Gst.PadProbeReturn.REMOVE
 
     @staticmethod
     def _drop_reconfigure(_pad, info):
@@ -140,11 +179,12 @@ class CaptureKeeper:
                   flush=True)
             self.broken = True
 
-    def _on_error(self, _bus, message, pipe):
+    def _on_error(self, _bus, message):
         error, debug = message.parse_error()
         print("pipeline error:", error.message, debug, flush=True)
         # An encoder's error concerns one viewer. An error from the capture half ends the cast for everyone.
-        if pipe == self.pipe and message.src is not None and message.src.get_parent() == pipe:
+        pipe = self.pipe
+        if pipe is not None and message.src is not None and message.src.get_parent() == pipe:
             self.broken = True
 
     def _close(self):
@@ -154,11 +194,24 @@ class CaptureKeeper:
         pipe, capture = self.pipe, self.capture
         self.pipe = self.tee = self.gate = self.src = self.capture = None
         self.branches = {}
+        self.keepalives = {}
         if pipe is not None:
+            if self.broken and not self.delivered and time.monotonic() - self.opened_at < QUICK_BREAK_SECONDS:
+                self.quick_breaks += 1
+                wait = min(RETRY_MAX_SECONDS, 2 ** self.quick_breaks)
+                self.retry_at = time.monotonic() + wait
+                print(f"capture: the screen cast broke {time.monotonic() - self.opened_at:.1f} s after it opened, "
+                      f"before any picture; waiting {wait} s before the next", flush=True)
+            else:
+                self.quick_breaks = 0
             pipe.set_state(Gst.State.PAUSED)
             pipe.get_state(Gst.SECOND)
             GLib.usleep(int(SETTLE_SECONDS * 1e6))
-            pipe.get_bus().remove_signal_watch()
+            bus = pipe.get_bus()
+            if self.error_handler is not None:
+                bus.disconnect(self.error_handler)
+                self.error_handler = None
+            bus.remove_signal_watch()
             pipe.set_state(Gst.State.NULL)
         if capture is not None:
             capture.stop()
@@ -193,7 +246,7 @@ class CaptureKeeper:
     def start(self, branch):
         with self.lock:
             if branch in self.branches:
-                self._keepalive(self.keepalive_ms)
+                self._apply_keepalive()
                 self.gate.set_property("drop", False)
                 # Link only once the encoder is running: a frame pushed into a stopped one comes back as an
                 # error, which stops the capture for everyone.
@@ -205,18 +258,34 @@ class CaptureKeeper:
         """Take a viewer's encoder away. With no viewer left, shut the valve."""
         with self.lock:
             pad = self.branches.pop(branch, None)
+            self.keepalives.pop(branch, None)
             if pad is not None:
                 self._unlink_when_idle(pad)
                 self.tee.release_request_pad(pad)
                 if not self.branches:
                     self.gate.set_property("drop", True)
                     self._keepalive(IDLE_KEEPALIVE_MS)
+                else:
+                    self._apply_keepalive()
             branch.set_state(Gst.State.NULL)
             if pad is not None:
                 self.pipe.remove(branch)
 
+    def set_keepalive(self, branch, ms):
+        """How often one viewer wants a still screen repeated (refine.py, the frame gate). The cast is shared, so it
+        repeats as often as the most demanding viewer asks; the others drop what they do not need. Before, the last
+        viewer to ask won, and a viewer joining reset everyone to the default."""
+        with self.lock:
+            if branch in self.branches:
+                self.keepalives[branch] = ms
+                self._apply_keepalive()
+
+    def _apply_keepalive(self):
+        wanted = [self.keepalives.get(b, self.keepalive_ms) for b in self.branches]
+        self._keepalive(min(wanted) if wanted else IDLE_KEEPALIVE_MS)
+
     def _keepalive(self, ms):
-        if self.src.find_property("keepalive-time"):
+        if self.src is not None and self.src.find_property("keepalive-time"):
             self.src.set_property("keepalive-time", ms)
 
     @staticmethod

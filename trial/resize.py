@@ -191,6 +191,10 @@ class Resizer:
 
     def request(self, viewer, width, height):
         with self.lock:
+            # The request runs in an executor: its viewer may have left meanwhile. Taken in then, a viewer that is
+            # gone became the owner for good, and the screen could later go back to its size.
+            if viewer not in self.listeners:
+                return
             size = self.policy.request(viewer, clamp_size(width, height, self.smallest, self.largest))
             self._apply(size)
 

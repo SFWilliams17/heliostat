@@ -80,6 +80,24 @@ class FlowControlTest(unittest.TestCase):
         skip, _ = flow.should_skip(True, now + 0.63)        # key frame goes out
         self.assertFalse(skip)
 
+    def test_a_skip_on_a_still_screen_asks_for_its_key_frame_from_the_tick(self):
+        # No frame reaches should_skip once the screen is still: the tick must ask, or the skip never ends.
+        flow = FlowControl(8000)
+        flow.on_send(1, 10000, 0.0)
+        skip, _ = flow.should_skip(False, 0.5)
+        self.assertTrue(skip)
+        self.assertFalse(flow.key_frame_due(0.55))          # backlog still standing
+        flow.on_ack(1, 0.6)
+        self.assertTrue(flow.key_frame_due(0.61))
+        self.assertFalse(flow.key_frame_due(0.62))          # asked: not again at once
+        skip, ask = flow.should_skip(False, 0.63)
+        self.assertTrue(skip)
+        self.assertFalse(ask)                               # should_skip shares the request
+        self.assertTrue(flow.key_frame_due(10.0))           # the key frame never came: ask again
+        skip, _ = flow.should_skip(True, 10.1)
+        self.assertFalse(skip)
+        self.assertFalse(flow.key_frame_due(10.2))          # skip over
+
     def test_lost_ack_does_not_stall_the_stream(self):
         flow = FlowControl(8000)
         flow.on_send(1, 10000, 0.0)

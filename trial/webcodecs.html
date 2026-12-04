@@ -57,11 +57,17 @@ const audio = new URLSearchParams(location.search).get('audio') === '0' ? null :
 if (audio) { window.heliostat.audio = audio.stats; window.heliostat.measureAudioDelay = audio.measureAudioDelay; }
 let ws = null;
 let dt = null;   // the WebTransport datagram session, when the host offers one (datagram.js)
-const send = (message) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(message)); };
+// Both return whether the message went out (cursor.js counts only motion that did).
+const send = (message) => {
+  if (!ws || ws.readyState !== 1) return false;
+  ws.send(JSON.stringify(message));
+  return true;
+};
 // Input goes as datagrams while a datagram session is open (datagram.js), else over the WebSocket.
 // ?input=websocket keeps it on the WebSocket, for comparison.
 const sendInput = (message) => {
-  if (dt && dt.stats.open && params.get('input') !== 'websocket') dt.sendInput(message); else send(message);
+  if (dt && dt.stats.open && params.get('input') !== 'websocket') { dt.sendInput(message); return true; }
+  return send(message);
 };
 const hooks = { onDecoded: null, onPresented: null };
 // Round trip of a small message over the stream's own socket: window.heliostat.measureRoundTrip(50).
@@ -170,6 +176,7 @@ function connect() {
     net.lastArrival = 0;
     needKey = true; // the host starts each connection with a key frame
     if (audio) audio.reset();   // the host numbers each connection's sound packets from 0
+    if (cursor) cursor.connected();
     resize.connected();
   };
   sock.onclose = () => { if (sock === ws) dropped(); };
@@ -197,6 +204,8 @@ function dropped() {
     connect();
   }, wait);
 }
+// "alive" every half second: a host that stops hearing anything from the page lets go of held keys (sender_ws.py).
+setInterval(() => send({ type: 'alive' }), 500);
 setInterval(() => {
   if (ws && ws.readyState === 1 && performance.now() - lastMessageAt > 3000) {
     const stale = ws;
@@ -212,12 +221,20 @@ function onMessage(event) {
     if (data.type === 'pong') { (window.heliostat.pongs ||= []).push(performance.now() - data.t); return; }
     if (data.type === 'datagrams' && params.get('transport') !== 'websocket') {
       // The host offers video as datagrams. ?transport=websocket keeps it on the WebSocket, for comparison.
+      const owner = ws;   // the session belongs to this socket; if it drops while the session opens, close it
       openDatagrams({
         url: `https://${location.host}/wt?token=${encodeURIComponent(data.token)}`,
         onFrame: (id, key, timestamp, bytes) => handleFrame(key, timestamp, bytes),
         onLost: (id) => { askForKeyFrame(id); },
         onAudio: (seq, timestamp, bytes, copy) => { if (audio) audio.onPacket(seq, timestamp, bytes, copy); },
-      }).then((session) => { dt = session; window.heliostat.datagram = session.stats; })
+      }).then((session) => {
+        if (ws !== owner) { session.close(); return; }
+        if (dt) dt.close();
+        dt = session;
+        window.heliostat.datagram = session.stats;
+        // Delta frames already on their way over the socket and the first datagrams can cross: start clean.
+        askForKeyFrame();
+      })
         .catch((e) => { window.heliostat.datagramError = String(e); });
       return;
     }

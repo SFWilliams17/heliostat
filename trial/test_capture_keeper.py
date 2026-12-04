@@ -126,6 +126,57 @@ class CaptureKeeperTest(unittest.TestCase):
         self.assertFalse(self.keeper.stale(new.generation))
         new.leave()
 
+    def test_a_pipeline_that_cannot_be_built_ends_its_cast_and_opens_no_more(self):
+        stopped = []
+
+        class Missing(TestKeeper):
+            def __init__(self):
+                CaptureKeeper.__init__(self, types.SimpleNamespace(capture="test"), "no-such-element-here",
+                                       "video/x-raw", 1000)
+
+            def _source(self):
+                self.capture = types.SimpleNamespace(stop=lambda: stopped.append(1))
+                return TestKeeper._source(self)
+
+        keeper = Missing()
+        with self.assertRaises(RuntimeError):
+            keeper.attach(BRANCH)
+        self.assertEqual(stopped, [1], "the cast that no pipeline read from is ended")
+        self.assertIsNone(keeper.capture)
+        with self.assertRaises(RuntimeError):
+            keeper.attach(BRANCH)
+        self.assertEqual(stopped, [1], "and no second cast is opened")
+
+    def test_a_cast_that_breaks_before_any_picture_is_not_reopened_at_once(self):
+        class NoPicture(TestKeeper):
+            def _source(self):   # a cast that never delivers, as one whose converter cannot negotiate
+                return TestKeeper._source(self) + " ! valve drop=true"
+
+        keeper = NoPicture()
+        try:
+            viewer = Viewer(keeper)
+            self.assertEqual(viewer.frames(1, timeout_s=1), [])
+            keeper.give_up(viewer.generation)
+            with self.assertRaises(RuntimeError):   # waits 2 s before the next cast
+                keeper.attach(BRANCH)
+            self.assertEqual(keeper.casts_opened, 1)
+            self.assertEqual(keeper.quick_breaks, 1)
+        finally:
+            keeper.close()
+
+    def test_keepalive_follows_the_most_demanding_viewer(self):
+        one, two = Viewer(self.keeper), Viewer(self.keeper)
+        src = self.keeper.src
+        self.keeper.set_keepalive(one.branch, 16)
+        self.keeper.set_keepalive(two.branch, 1000)
+        self.assertEqual(src.get_property("keepalive-time") if src.find_property("keepalive-time") else 16, 16)
+        three = Viewer(self.keeper)   # a viewer joining no longer resets everyone to the default
+        self.assertEqual(self.keeper.keepalives[one.branch], 16)
+        one.leave()
+        self.assertNotIn(one.branch, self.keeper.keepalives)
+        two.leave()
+        three.leave()
+
     def test_viewers_follow_a_new_size_of_the_same_cast(self):
         """What the portal does when the desktop's screen changes size (resize.py): new caps on the same stream."""
         sizes = []

@@ -106,13 +106,13 @@ def packetize(frame_id, frame, key, timestamp_us, group_size=GROUP_SIZE):
     for i, chunk in enumerate(chunks):
         packets.append(HEADER.pack(KIND_DATA, flags, frame_id, i, data_count, groups, len(frame), timestamp_us) + chunk)
     for g in range(groups):
-        parity = bytearray(PAYLOAD)
+        # XOR as one big integer per packet: a loop over bytes in Python took 44 ms for a 400 KB key frame, on the
+        # event loop that also applies input.
+        parity = 0
         for i in range(g, data_count, groups):
-            chunk = chunks[i]
-            for j in range(len(chunk)):
-                parity[j] ^= chunk[j]
+            parity ^= int.from_bytes(chunks[i], "little")   # a short last chunk is zero-padded at its far end
         packets.append(HEADER.pack(KIND_PARITY, flags, frame_id, g, data_count, groups, len(frame), timestamp_us)
-                       + bytes(parity))
+                       + parity.to_bytes(PAYLOAD, "little"))
     return packets
 
 
@@ -165,8 +165,19 @@ class DatagramSession:
             self.protocol.transmit()
         except Exception as error:  # connection gone between the check and the send
             print(f"datagrams: send failed: {error}", flush=True)
-            self.closed = True
-            self.owner.detach_datagrams(self)
+            self.close()
+
+    def close(self):
+        """End this session and its QUIC connection, so the page sees it close and goes back to the WebSocket
+        (a session marked closed here but left open kept the page sending input that was never acknowledged)."""
+        if self.closed:
+            return
+        self.closed = True
+        self.owner.detach_datagrams(self)
+        try:
+            self.protocol.close()
+        except Exception:
+            pass
 
     def stats(self):
         """QUIC's view of the path, for the sender's report. Reads aioquic internals; any of them may be missing."""
@@ -195,18 +206,20 @@ class DatagramSession:
             self.protocol.transmit()
         except Exception as error:
             print(f"datagrams: send failed: {error}", flush=True)
-            self.closed = True
-            self.owner.detach_datagrams(self)
+            self.close()
 
     def on_datagram(self, data):
         if len(data) < 2:
             return
         kind = data[0]
+        if self.closed:
+            return
+        self.owner.heard()
         if kind == KIND_INPUT:
             try:
                 applied = self.input.receive(json.loads(data[1:].decode()))
-            except (ValueError, KeyError, TypeError) as error:
-                print(f"datagrams: bad input datagram: {error}", flush=True)
+            except Exception as error:   # anything the page sends must not stop this session's input
+                print(f"datagrams: bad input datagram: {error!r}", flush=True)
                 return
             self.input_datagrams += 1
             if not self.closed:
@@ -241,7 +254,7 @@ class _Protocol(QuicConnectionProtocol):
 
     def _h3_event(self, event):
         if isinstance(event, HeadersReceived):
-            headers = {k.decode(): v.decode() for k, v in event.headers}
+            headers = {k.decode("utf-8", "replace"): v.decode("utf-8", "replace") for k, v in event.headers}
             path = headers.get(":path", "")
             ok = (headers.get(":method") == "CONNECT" and headers.get(":protocol") == "webtransport"
                   and path.startswith("/wt?token="))
@@ -290,6 +303,8 @@ class DatagramServer:
         entry = self.tokens.pop(token, None)
         if entry is None or entry[1] < time.monotonic():
             return None
+        if getattr(entry[0], "stopped", False):   # its WebSocket closed before the page used the token
+            return None
         return entry[0]
 
 
@@ -309,6 +324,9 @@ if __name__ == "__main__":
             pass
 
         def handle(self, message):
+            pass
+
+        def heard(self):
             pass
 
         def on_datagram_done(self, frame_id):

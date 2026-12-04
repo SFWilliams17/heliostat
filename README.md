@@ -2,19 +2,25 @@
 
 A remote desktop for Linux in a Chrome tab, over the internet, that should feel local.
 
-The host captures a Wayland desktop through the desktop portal, encodes it on whatever GPU it has (VA-API for AMD and
-Intel, NVENC for NVIDIA, Vulkan Video, or x264 on the CPU as a fallback) and sends video, sound and input as
-WebTransport datagrams with its own error correction, so a lossy link drops a frame instead of freezing. The viewer
-installs nothing: it is a web page behind HTTPS and a password, decoding with WebCodecs.
+The host captures a Wayland desktop through the desktop portal, encodes it with VA-API on the GPU or x264 on the CPU,
+and sends video, sound and input as WebTransport datagrams with its own error correction. The VA-API path has only
+been tested on one GPU, an AMD Radeon 780M, and the parts that keep its bitrate in check (frame gate, rate trim,
+filler stripping) were tuned on it. NVENC for NVIDIA and Vulkan Video are the goal ("any GPU", below), not built. On
+light random loss (0.2%) the datagrams lose a frame now and then instead of freezing; at 3% loss the picture has many
+short freezes, and on links with heavy jitter, which reorders packets, it freezes for seconds (`docs/baseline.md`,
+"Flow control on a link that is too small"). The viewer installs nothing: it is a web page behind HTTPS and a password, decoding with WebCodecs.
 
 It is built on GStreamer. It does not use Sunshine's code and does not talk to Moonlight.
 
 ## In scope
 
-- Hosts: current Debian, Ubuntu and Arch, Wayland only. Hyprland first; GNOME also works.
+- Hosts: current Debian, Ubuntu and Arch, Wayland only. Hyprland first. On GNOME only the picture works (through
+  Mutter's own capture interface): input needs Hyprland's virtual pointer and keyboard protocols, the clipboard needs
+  `ext-data-control-v1`, and the local cursor and screen size need Hyprland's IPC.
 - The main target is a headless GPU server: a machine with no monitor, whose desktop exists only for the viewer
   (owner, 2 Dec 2026). Someone's own desktop with a monitor may work but is not what we test.
-- Any GPU vendor, with a CPU fallback. No feature may depend on one vendor.
+- Any GPU vendor, with a CPU fallback. No feature may depend on one vendor. So far only VA-API exists, and it has
+  only run on AMD.
 - Client: desktop Chrome.
 - Video, desktop sound, keyboard and mouse, including Keyboard Lock (shortcuts like Alt+Tab go to the host) and raw
   mouse movement through Pointer Lock.

@@ -9,6 +9,7 @@
 // once and is corrected when the host's own position differs (screen edges, pointer acceleration).
 
 const MAX_CSS_CURSOR = 128;   // Chrome ignores larger cursor pictures
+const SHAPES_KEPT = 300;      // pictures kept, then all forgotten; cursor.py's SHAPES_KEPT must match
 
 export function setupCursor({ video, send, sendInput }) {
   const shapes = new Map();   // id -> { w, h, hx, hy, image }
@@ -115,7 +116,16 @@ export function setupCursor({ video, send, sendInput }) {
   window.addEventListener('resize', apply);
   video.addEventListener('resize', apply);   // the stream's size changed
 
-  async function onMessage(data) {
+  // Shape messages are handled one after another: one with a new picture waits for it to decode, and a later
+  // one naming a known shape must not be applied before it (the wrong cursor would stay until the next change).
+  let shapeChain = Promise.resolve();
+  function onMessage(data) {
+    if (data.type === 'cursorpos') return handleMessage(data);
+    shapeChain = shapeChain.then(() => handleMessage(data), () => handleMessage(data));
+    return shapeChain;
+  }
+
+  async function handleMessage(data) {
     const now = performance.now();
     if (data.type === 'cursorpos') {
       host.x = data.x; host.y = data.y; host.ax = data.ax; host.ay = data.ay;
@@ -129,7 +139,7 @@ export function setupCursor({ video, send, sendInput }) {
       const image = new Image();
       image.src = `data:image/png;base64,${data.png}`;
       try { await image.decode(); } catch { return; }
-      if (shapes.size > 300) shapes.clear();
+      if (shapes.size > SHAPES_KEPT) shapes.clear();   // the host forgets what it sent at the same point
       // The host numbers shapes per connection (and per cursor watcher), so a known id can bring a new picture:
       // drop what was scaled from the old one.
       for (const key of [...scaled.keys()]) if (key.startsWith(`${data.id}@`)) scaled.delete(key);
@@ -149,10 +159,19 @@ export function setupCursor({ video, send, sendInput }) {
   }
 
   // Everything the page sends as input passes through here, to follow where the pointer is.
+  // Motion counts toward `sent` only when it went out: the host's total (`ax`) counts only what it applied.
   function watchInput(message) {
-    if (message.type === 'move') { sent.x += message.dx; sent.y += message.dy; drawOverlay(); }
+    const went = sendInput(message) !== false;
+    if (message.type === 'move' && went) { sent.x += message.dx; sent.y += message.dy; drawOverlay(); }
     else if (message.type === 'pointer') lastAbsolute = { x: message.x, y: message.y };
-    sendInput(message);
+  }
+
+  // A new connection: the host counts applied motion from 0 again and watches the position only when asked.
+  function connected() {
+    sent.x = 0; sent.y = 0;
+    host.x = null;
+    if (locked() && lastAbsolute) { host.x = lastAbsolute.x; host.y = lastAbsolute.y; host.ax = 0; host.ay = 0; }
+    if (locked() || measuring) send({ type: 'cursorwatch', on: true });
   }
 
   // Measurements (docs/baseline.md). Both move the host's pointer themselves.
@@ -231,5 +250,5 @@ export function setupCursor({ video, send, sendInput }) {
     const s = current ? scaledShape(current) : null;
     return s ? { id: current, w: s.w, h: s.h, hx: s.hx, hy: s.hy, url: s.url, stream: { ...shapes.get(current), image: undefined } } : null;
   };
-  return { onMessage, sendInput: watchInput, stats };
+  return { onMessage, sendInput: watchInput, connected, stats };
 }

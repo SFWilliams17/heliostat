@@ -125,7 +125,11 @@ Set by the owner on 29 Nov 2026, "for now":
 Sign-in: `sender_ws.py` serves HTTPS and needs a password. Set it once on the host with `python3 sender_ws.py
 --set-password` (it asks twice; only a scrypt hash is kept, in `~/.config/heliostat/auth.json`). Without
 `--cert`/`--key` it makes a self-signed certificate in `~/.config/heliostat/tls/` on first start, which browsers warn
-about. `--insecure-http` turns TLS off, only for testing through an SSH forward to `localhost`. The GPU container has a
+about. `--insecure-http` turns TLS off, only for testing through an SSH forward to `localhost`; the sender refuses it
+unless `--bind` is a loopback address. `--set-password` also signs every browser out, and a running sender closes
+their streams within 3 s (it notices both files change); sign-in attempts are checked one at a time, scrypt off the
+event loop. The page's inline script is allowed by its hash in the security policy, computed when the sender starts:
+after changing `webcodecs.html`, restart the sender or the page will not run. The GPU container has a
 generated test password in `~dev/.config/heliostat/test-password`; never print it. `tools/browser-check.mjs` signs in
 and streams in a separate test Chrome. Every tool that opens a test Chrome starts it with `startChrome` from
 `tools/test-chrome.mjs`, never with its own `spawn`: that allows the clipboard in the profile and through DevTools for
@@ -163,7 +167,10 @@ Input: the WebCodecs page sends mouse and keyboard to the host while the video h
 mouse (raw)" sends raw relative motion; "Fullscreen + keyboard lock" passes shortcuts like Alt+Tab to the host.
 "Measure input delay" runs the input-to-display test (`docs/baseline.md`, Run 8). On the host, input needs
 `python3-pywayland` and `python3-xkbcommon`, and `--wayland-display` naming Hyprland's socket when the sender is not
-started from inside the session (`serve.sh --wayland-display wayland-1` on the GPU container).
+started from inside the session (`serve.sh --wayland-display wayland-1` on the GPU container). Held keys and
+buttons are let go when the page has been silent for 2.5 s (it sends `alive` every half second), when its datagram
+session closes, and when the socket closes. A datagram may carry input only; an input event that fails is counted
+as applied, so it cannot hold up the ones after it.
 
 Local cursor: off by default. With `--cursor local` on the sender and `?cursor=local` on the page, the capture leaves
 the cursor out and the browser draws it: `cursor.py` sends the cursor's picture and hotspot when it changes, and the
@@ -383,8 +390,9 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
   `test-password` there; never print it). Reach it with an SSH forward:
   `ssh -F C:/Hyper-V/heliostat-dev/ssh_config -N -L 127.0.0.1:8092:127.0.0.1:8082 heliostat-arch`, then
   `http://localhost:8092/`.
-- Without Tailscale it has no real certificate, so video and input go over the WebSocket: Chrome rejects a
-  self-signed certificate for WebTransport whatever the command line says (see below).
+- Without Tailscale it has no real certificate, and its sender runs plain HTTP, which offers no datagrams, so video
+  and input go over the WebSocket. With HTTPS and a self-signed certificate a test Chrome gets datagrams only when
+  started with `--webtransport-developer-mode` (see below).
 - `setup.sh film` adds Firefox and `~dev/.local/bin/film-start`, which shows the same full-screen YouTube page as
   480 (`film-start stop` ends it). `trial/deploy/arch/compare.sh` measures 480 and 9806 back to back
   (`docs/baseline.md`, "Newest components on Arch"): the two stacks cost the same on the host.
@@ -553,7 +561,9 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
   (`trial/deploy/xdg-desktop-portal-{gtk,hyprland}.service.d/`, installed in `~dev/.config/systemd/user/`), and a
   `--no-block` portal restart in `hyprland-headless.service`. Keep both when the unit changes. The sender rides a
   crash out: it opens a new cast when the portal is back and a connected viewer gets its picture again without
-  reconnecting. `trial/crash_recovery.py` measures it (each run crashes the live desktop).
+  reconnecting. Since 3 Dec 2026 it also opens the virtual keyboard and pointer and the cursor watcher again on the
+  new desktop (before, the picture came back and input did not; requests on the dead connection vanish without an
+  error). `trial/crash_recovery.py` measures it (each run crashes the live desktop; it times only the picture).
 - When the sender exits it still ends the cast: it pauses, waits 0.3 s, then frees the buffers. 50 stops and kills in
   a row did not crash Hyprland (`trial/cast_exit_test.sh`). Restarting the sender is therefore safe; ending a cast in
   any other order is not.
@@ -661,10 +671,11 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
 - aioquic 1.9 made `on_persistent_congestion` an abstract method of its congestion control base. Without it the
   `heliostat-steady` window cannot be created, every WebTransport session fails, and the page silently falls back
   to the WebSocket (`datagram_transport.py` has it now).
-- Chrome accepts a WebTransport server only with a certificate it trusts, or one named by hash in the page's
-  `serverCertificateHashes`. `--ignore-certificate-errors-spki-list` and even `--ignore-certificate-errors` cover
-  HTTPS but not QUIC (`QUIC_TLS_CERTIFICATE_UNKNOWN`). So a host with a self-signed certificate gets no datagrams;
-  `browser-check.mjs` prints `datagramError` when that happens.
+- Chrome accepts a WebTransport server only with a certificate it trusts, one named by hash in the page's
+  `serverCertificateHashes` (our page does not use that), or any certificate when Chrome is started with
+  `--webtransport-developer-mode`. `--ignore-certificate-errors-spki-list` and even `--ignore-certificate-errors`
+  cover HTTPS but not QUIC (`QUIC_TLS_CERTIFICATE_UNKNOWN`). So with a self-signed certificate a normal Chrome gets
+  no datagrams; `browser-check.mjs`, which passes only the SPKI flag, prints `datagramError` when that happens.
 - On Arch, PipeWire's "Dummy Output" (what the sender records when there is no sound card) comes from
   `pipewire-pulse`'s `module-always-sink`, so it exists only once something has connected to the Pulse socket.
   The sender does, so this needs nothing; `wpctl status` before that shows no sink.
@@ -709,8 +720,11 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
   GST_GL_WINDOW=surfaceless` on a headless host. `glupload` cannot take `pipewiresrc`'s DMA-BUFs itself (an
   assertion on the video meta's format, then "Failed to upload buffer"), so `vapostproc` imports them first and
   hands on BGRx: RGB to RGB loses nothing.
-- A capture pipeline that fails to negotiate makes the sender open a new screen cast every second while a viewer
-  waits, and each one ends: the ending that can crash Hyprland 0.55. Try a new converter in a bench first.
+- A capture pipeline that fails to negotiate made the sender open a new screen cast every second while a viewer
+  waited, and each one ended: the ending that can crash Hyprland 0.55. Since 3 Dec 2026 `capture_keeper.py` waits
+  2, 4, 8 ... up to 60 s after a cast that broke within 10 s of opening, and a pipeline that cannot be built at all
+  (a missing element: `--chroma 444` without `gstreamer1.0-gl`, which 480 lacks) ends its one cast and opens no
+  more. Try a new converter in a bench first all the same.
 - `h264parse` with downstream caps that do not name a stream format hands on length-prefixed (`avc`) frames, not
   Annex B; the page decodes only Annex B. Name `stream-format=byte-stream,alignment=au`.
 - ffprobe's packet `pos` in an IVF file is the 12-byte frame header, not the frame.
@@ -748,7 +762,7 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
 
 ## Rules
 
-- Small commits with clear messages: what changed and why.
+- Commits with clear messages: what changed and why. Their size does not matter (owner, 3 Dec 2026).
 - Any decision that is hard to undo: stop, give options and a recommendation.
 - Every optimization shows a before and after number from the latency test, recorded in `docs/baseline.md`.
 - Never print a token or password.

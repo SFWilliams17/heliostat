@@ -252,6 +252,11 @@ def find_cursor(with_cursor, without, width, height, stride, pointer, theme, sla
             "rgba": cut_out(with_cursor, without, stride, box), "exact": False, "name": ""}
 
 
+# The page keeps at most this many pictures and then forgets them all (cursor.js, SHAPES_KEPT); the host forgets
+# what it sent at the same point, so a picture the page dropped is sent again rather than named by number only.
+SHAPES_KEPT = 300
+
+
 class Shapes:
     """Numbers each distinct cursor picture and builds the messages for one page: a picture goes once, after that
     only its number."""
@@ -274,6 +279,8 @@ class Shapes:
         self.current = number
         message = {"type": "cursor", "id": number}
         if number and number not in self.sent:
+            if len(self.sent) > SHAPES_KEPT:
+                self.sent.clear()
             self.sent.add(number)
             message.update(w=shape["w"], h=shape["h"], hx=shape["hx"], hy=shape["hy"], exact=shape["exact"],
                            png=base64.b64encode(png(shape["rgba"], shape["w"], shape["h"])).decode())

@@ -64,8 +64,9 @@ class AudioStream:
         self.on_packet = on_packet
         self.pipe = Gst.parse_launch(PIPELINE.format(device=device, bitrate=bitrate_kbps * 1000))
         self.pipe.get_by_name("asink").connect("new-sample", self._sample)
-        self.pipe.get_bus().add_signal_watch()
-        self.pipe.get_bus().connect("message::error", self._error)
+        bus = self.pipe.get_bus()
+        bus.add_signal_watch()
+        self.error_handler = bus.connect("message::error", self._error)
         self.seq = 0
         self.packets = 0
 
@@ -73,7 +74,15 @@ class AudioStream:
         self.pipe.set_state(Gst.State.PLAYING)
 
     def stop(self):
+        """The bus watch and handler go too: left in place they kept this stream, and through on_packet the whole
+        viewer session, alive after every disconnect."""
         self.pipe.set_state(Gst.State.NULL)
+        bus = self.pipe.get_bus()
+        if self.error_handler is not None:
+            bus.disconnect(self.error_handler)
+            self.error_handler = None
+            bus.remove_signal_watch()
+        self.on_packet = lambda *_: None
 
     def _sample(self, sink):
         sample = sink.emit("pull-sample")
