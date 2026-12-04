@@ -11,7 +11,8 @@
 //   wait:<seconds>
 //   shot:<name>           the page as shown (<out>/<name>.page.png) and the host's screen (grim, <out>/<name>.host.png)
 //   series:<name>:<ms,..> page screenshots that many ms after the step starts, then one from the host at the end
-//   input:<count>         the page's input-to-display test
+//   input:<count>[:<ms>]  the page's input-to-display test; <ms> is the wait before each probe (a long one makes each
+//                         probe the first input after an idle stretch), and each probe's row is logged too
 //   mark:<label>          a line in the log
 // Every second it logs the host's figures (video sent, refinement) and the page's (frames and bytes that arrived)
 // to <out>/log.jsonl. trial/still_compare.py compares the screenshots.
@@ -60,7 +61,7 @@ const SAMPLE = `JSON.stringify((() => { const h = window.heliostat, n = h.net, h
   return { page: { frames: arrived.length, kbps: Math.round(arrived.reduce((a, b) => a + b[1], 0) * 8 / ((now - since) || 1)),
       sizes: arrived.map((b) => [Math.round(b[0]), b[1]]), state: h.state, transport: host.transport, lost: h.datagram && h.datagram.lost },
     host: { sentKbps: host.sentKbps, encodedKbps: host.encodedKbps, capturedFps: host.capturedFps, keyFrames: host.keyFrames,
-      refine: host.refine, target: host.flow && host.flow.targetKbps, level: host.encoderLevelKbps } }; })())`;
+      refine: host.refine, target: host.flow && host.flow.targetKbps, level: host.encoderLevelKbps, boost: host.boost } }; })())`;
 let sampling = true;
 const sampler = (async () => {
   while (sampling) {
@@ -116,8 +117,9 @@ try {
       }
       await hostShot(name);
     } else if (kind === 'input') {
-      const summary = await evaluate(`window.heliostat.measureInputDelay(${Number(arg) || 20}).then((x) => JSON.stringify(x.summary))`, true);
-      log({ input: JSON.parse(summary) });
+      const [count, settle] = arg.split(':').map(Number);
+      const r = JSON.parse(await evaluate(`window.heliostat.measureInputDelay(${count || 20}, ${settle || 0}).then((x) => JSON.stringify(x))`, true));
+      log({ input: r.summary, rows: r.results });
     } else if (kind === 'mark') {
       // nothing to do: the step itself is logged below
     } else {
