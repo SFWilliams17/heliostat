@@ -2480,3 +2480,90 @@ Notes and oddities:
   127.0.0.1); the VA sender cannot give the host-only move-to-captured number. The page's own `hostInjectToCapture`
   is empty on the VA sender for the same reason.
 - Wolf has not been measured; these are the Heliostat figures it has to beat.
+
+## Showing frames: video, canvas or worker (proxmini 9803, Hyprland 0.55.2, test Chrome on this PC), 3 Dec 2026
+
+The question: Moonlight takes about 2 ms from receiving a frame to showing it, and Chrome's own figure for our page
+was 8 ms or more. Is the `<video>` fed by a track generator the slow part, and would drawing on a canvas be faster?
+
+Setup: container 9803 (4 cores, 120 Hz headless output, the foot clock at about 57 frames a second), its own sender
+from this branch (`--encoder va --codec hevc --bitrate 16000 --resize off`, HTTPS self-signed, datagrams). Test
+Chrome 158 on this PC over the LAN, 1920x1080 picture shown pixel for pixel, display 2560x1440 at 144 Hz (6.9 ms a
+refresh), HEVC decoded in hardware (RX 5700 XT). Other agents' containers were using the same GPU. Page options
+(`trial/render.js`): `?render=video` (the default), `?render=canvas` (each decoded frame drawn on a 2D canvas with
+`desynchronized: true` in the decoder's callback), `?render=worker` (decoder and canvas in a worker), and
+`&desync=0`. `tools/render-test.mjs` alternates them in one Chrome, 3 rounds, 25 moves of "Measure input delay" per
+run plus two 5 s windows of ordinary frames.
+
+How the screen side is timed: a second window of the same Chrome captures the viewer window through Windows' window
+capture (144 captures a second) and finds the first captured picture with the cursor at the probe spot.
+`tools/render-calibrate.mjs` shows what that time is: on an idle page a change made through any of the paths, the
+plain canvas included, is captured 0.2 to 0.6 ms after the script made it, with no spread over the refresh. So the
+capture time is when Chrome hands the window's new picture to Windows ("hand-over" below), not when it reaches the
+glass. Windows' composition and the monitor's scan-out come after it, the same for every mode, and are not measured.
+
+### The input-delay test was measuring itself
+
+The test read the probe spot back from the `<video>` on the page's main thread for every frame during a move. That
+read-back costs 7 to 9 ms here (`drawImage` plus `getImageData`; `createImageBitmap` 3 ms, `VideoFrame.copyTo` 7 ms,
+all of it blocking although the last two return promises). A frame arriving meanwhile waits: the first set of runs
+showed input to the frame's arrival 4 ms longer in video mode than in the canvas modes, which the host cannot cause.
+Now each decoded frame is cloned to a worker (`trial/probe-worker.js`) that reads the spot, and the result is matched
+to the presented frame by timestamp (`trial/input.js`). Before and after, same path (`?render=video`), medians of each
+run:
+
+| Input test | Before (main-thread read-back), 6 runs | After (read in a worker), 3 runs |
+|---|---|---|
+| Input to frame arrived | 17.0, 19.1, 16.2, 13.6, 15.9, 18.1 ms | 12.1, 14.1, 11.7 ms |
+| Input to presented, median | 18.5, 20.6, 19.8, 15.0, 19.4, 20.2 ms | 13.3, 16.5, 13.7 ms |
+| Input to presented, p95 | 28.6, 26.9, 35.9, 29.4, 36.7, 26.6 ms | 19.6, 36.2, 27.5 ms |
+| Input to display (Chrome's estimate), median | 26.0, 32.3, 26.2, 23.5, 31.3, 28.7 ms | 23.9, 29.0, 24.6 ms |
+| Input to display, p95 | 36.3, 42.1, 45.3, 36.8, 51.3, 39.1 ms | 28.1, 50.9, 36.3 ms |
+
+About 5 ms of every earlier "input to presented" figure in this file was the test, not the stream. The same
+read-back with a canvas also held the canvas's own hand-over back by about 5 ms (first set: canvas 6.1 ms against
+video 1.0 ms), which made the canvas look worse than it is.
+
+### The modes compared (test read-back in a worker)
+
+Three rounds, alternating, 25 moves each. "Arrived to hand-over" is the client's whole share before Windows: last
+packet in, decode, wait for Chrome's frame, drawing.
+
+| | `video` (default) | `canvas` | `worker` | `canvas&desync=0` |
+|---|---|---|---|---|
+| Arrived to hand-over, median of 75 moves | 1.6 ms | 1.9 ms | 2.9 ms | 5.7 ms |
+| Arrived to hand-over, run medians | 1.3, 3.5, 1.1 | 2.1, 1.7, 1.8 | 2.9, 2.1, 3.7 | 5.7, 5.4, 6.6 |
+| Arrived to hand-over, run p95 | 13.4, 22.8, 14.5 | 14.1, 13.5, 19.0 | 17.0, 12.5, 13.5 | 12.5, 15.1, 9.2 |
+| Input to hand-over, run medians | 15.2, 18.3, 16.3 | 16.2, 15.7, 14.3 | 16.4, 17.0, 20.5 | 20.5, 19.5, 19.6 |
+| Input to presented, run medians (p95) | 13.3, 16.5, 13.7 (19.6, 36.2, 27.5) | 15.1, 15.2, 13.2 (25.5, 24.0, 28.0) | 15.7, 15.9, 14.6 (24.2, 31.8, 21.2) | 14.6, 13.8, 15.3 (25.7, 28.1, 22.9) |
+| Input to display, run medians (p95) | 23.9, 29.0, 24.6 (28.1, 50.9, 36.3) | 26.5, 25.6, 23.7 (36.1, 37.4, 37.2) | 26.4, 26.4, 25.7 (33.7, 40.0, 32.4) | 26.5, 25.2, 25.0 (34.7, 37.7, 34.3) |
+| Ordinary frames: receive to present, average | 0.52 to 0.59 ms | 0.72 to 0.81 ms | 0.80 to 1.04 ms | 0.67 to 0.75 ms |
+| Ordinary frames: receive to display, average | 10.7 to 10.9 ms | 10.9 to 11.3 ms | 10.8 to 11.4 ms | 10.9 to 11.1 ms |
+| Frames shown a second | 56.2 to 56.4 | 55.0 to 56.6 | 55.9 to 56.3 | 55.9 to 56.4 |
+| Frames dropped | 0 to 1 per 5 s (video element) | 0 | 0 | 0 |
+| Page's main thread per frame | 0.085 to 0.123 ms | 0.29 to 0.33 ms | 0.069 to 0.090 ms | 0.28 to 0.32 ms |
+
+For a canvas, "presented" is when the frame was drawn and "display" is `render.js`'s estimate (the refresh after
+the next), so those two rows do not compare a canvas with the video; the hand-over rows do. Input-to-arrival differs
+between runs by the host's frame timing, which is why the arrival-to-hand-over row is the one to read. A few moves in
+every mode wait one or two refreshes longer (the p95 row). In two of the 300 moves the observer matched a capture
+430 ms late (a missed detection); medians and p95 are not affected, which is why no averages are shown.
+
+What this says:
+
+- The `<video>` with a track generator is not the slow part. It hands a frame to Windows about 1.5 ms after its last
+  packet, decode (0.5 ms) included. The desynchronized canvas is the same within the noise, decoding in a worker
+  costs about a millisecond more (one more thread hop each way), and a canvas without `desynchronized` waits for the
+  page's own rendering step, about 4 ms more.
+- The 8 to 11 ms "receive to display" the meter shows is Chrome's estimate (`expectedDisplayTime`, which lands on
+  whole and half refreshes, Run 10), not a measured delay. Everything after the hand-over (Windows composing at the
+  next refresh, then scan-out) is still unmeasured and would need a camera or light sensor. Moonlight's 2 ms
+  (decode plus "render including V-sync") also stops before Windows composes, so for the comparable stage the page
+  is level with it.
+- The main thread does almost nothing per frame in any mode (0.1 to 0.3 ms); the canvas modes cost a little more
+  there because the draw is on it.
+
+Chosen: the `<video>` stays the default. `?render=canvas` and `?render=worker` stay as options for comparing on
+other systems (another GPU, Linux or macOS Chrome), where the compositor may treat them differently. The input-delay
+test now reads its probe in a worker in every mode, so its figures from now on are about 5 ms lower than the earlier
+ones for the same stream.

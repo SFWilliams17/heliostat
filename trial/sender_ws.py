@@ -1037,6 +1037,18 @@ async def input_script(_request):
     return web.FileResponse(HERE / "input.js", headers={"Content-Type": "text/javascript"})
 
 
+async def render_script(_request):
+    return web.FileResponse(HERE / "render.js", headers={"Content-Type": "text/javascript"})
+
+
+async def render_worker_script(_request):
+    return web.FileResponse(HERE / "render-worker.js", headers={"Content-Type": "text/javascript"})
+
+
+async def probe_worker_script(_request):
+    return web.FileResponse(HERE / "probe-worker.js", headers={"Content-Type": "text/javascript"})
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8082)
@@ -1169,6 +1181,8 @@ def main():
                     web.get("/clipboard.js", clipboard_script),
                     web.get("/cursor.js", cursor_script),
                     web.get("/resize.js", resize_script),
+                    web.get("/render.js", render_script), web.get("/render-worker.js", render_worker_script),
+                    web.get("/probe-worker.js", probe_worker_script),
                     web.get("/ws", websocket)])
     scheme = "https" if ssl_context else "http"
     web.run_app(app, host=args.bind, port=args.port, ssl_context=ssl_context,

@@ -5,12 +5,12 @@
 <title>Heliostat trial (WebCodecs)</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #111; color: #ddd; font: 13px/1.5 ui-monospace, Consolas, monospace; }
-  video { display: block; width: 100%; height: 100%; object-fit: contain; background: #000; }
+  video, #screen { display: block; width: 100%; height: 100%; object-fit: contain; background: #000; }
   #meter { position: fixed; top: 8px; left: 8px; padding: 8px 10px; background: rgba(0, 0, 0, .75); white-space: pre; pointer-events: none; }
   #controls { position: fixed; top: 8px; right: 8px; display: flex; gap: 6px; }
   #controls button { font: inherit; padding: 4px 8px; }
   :fullscreen #controls { display: none; }
-  video:focus { outline: none; }
+  video:focus, #screen:focus { outline: none; }
 </style>
 </head>
 <body>
@@ -24,24 +24,46 @@ import { createAudio } from './audio.js';
 import { createClipboard } from './clipboard.js';
 import { setupCursor } from './cursor.js';
 import { setupResize } from './resize.js';
-// Frames arrive over a WebSocket, are decoded here with WebCodecs and handed straight to a <video> element through
-// a track generator. There is no jitter buffer in this path.
-const video = document.getElementById('video');
+import { createScreen } from './render.js';
+// Frames arrive over a WebSocket or as datagrams, are decoded here with WebCodecs and shown at once: by default
+// through a track generator into a <video> element, with ?render=canvas drawn on a canvas, with ?render=worker
+// decoded and drawn in a worker (render.js). There is no jitter buffer in this path.
 const meter = document.getElementById('meter');
-window.heliostat = { state: 'connecting', host: null, frames: null, decoder: null, errors: 0 };
+const renderMode = ['canvas', 'worker'].includes(new URLSearchParams(location.search).get('render'))
+  ? new URLSearchParams(location.search).get('render') : 'video';
+window.heliostat = { state: 'connecting', host: null, frames: null, decoder: null, errors: 0, render: renderMode };
 
-if (!window.isSecureContext || !('VideoDecoder' in window) || !('MediaStreamTrackGenerator' in window)) {
+if (!window.isSecureContext || !('VideoDecoder' in window) ||
+  (renderMode === 'video' && !('MediaStreamTrackGenerator' in window))) {
   meter.textContent = 'Needs a secure page (https or localhost) in Chrome: WebCodecs or the track generator is missing.';
   throw new Error('unsupported');
 }
 
-const generator = new MediaStreamTrackGenerator({ kind: 'video' });
-const writer = generator.writable.getWriter();
-video.srcObject = new MediaStream([generator]);
+// Main-thread time spent on each frame by this page's own code: receiving it, decoding call, showing it and the
+// per-frame callbacks. Nested measurements count once.
+const mainThread = { ms: [], depth: 0, start: 0 };
+const busy = (fn) => function (...args) {
+  if (mainThread.depth++ === 0) mainThread.start = performance.now();
+  try { return fn.apply(this, args); }
+  finally { if (--mainThread.depth === 0) mainThread.ms.push([mainThread.start, performance.now() - mainThread.start]); }
+};
+// The canvas stands in for the <video> everywhere else on the page (render.js gives it the same properties).
+const screenCanvas = renderMode === 'video' ? null : createScreen({ mode: renderMode,
+  desync: new URLSearchParams(location.search).get('desync') !== '0', onEvent: (m) => onWorkerEvent(m), wrap: busy });
+if (screenCanvas) document.getElementById('video').replaceWith(screenCanvas.element);
+const video = screenCanvas ? screenCanvas.element : document.getElementById('video');
+let writer = null;
+if (!screenCanvas) {
+  const generator = new MediaStreamTrackGenerator({ kind: 'video' });
+  writer = generator.writable.getWriter();
+  video.srcObject = new MediaStream([generator]);
+}
+if (screenCanvas) window.heliostat.screen = screenCanvas.stats;
 
 // Per-frame bookkeeping, keyed by the frame's timestamp in microseconds.
 const arrivedAt = new Map();
 const decodedAt = new Map();
+const decodedLog = [];   // decode times over the last window, for the decoded frame rate
 const window_ms = 5000;
 let log = [];
 let decodeQueueDrops = 0;
@@ -69,7 +91,18 @@ const sendInput = (message) => {
   if (dt && dt.stats.open && params.get('input') !== 'websocket') { dt.sendInput(message); return true; }
   return send(message);
 };
-const hooks = { onDecoded: null, onPresented: null };
+const hooks = { onDecoded: null, onPresented: null, onProbe: null, setProbe: null };
+// The input-delay test's spot check (input.js): while a move is under way each decoded frame is copied to a worker
+// that reads the spot, so this thread never waits for a GPU read-back. ?render=worker does it in its own worker.
+let probe = null, probeWorker = null;
+hooks.setProbe = (p) => {
+  if (renderMode === 'worker') { screenCanvas.setProbe(p); return; }
+  probe = p;
+  if (p && !probeWorker) {
+    probeWorker = new Worker(new URL('./probe-worker.js', import.meta.url), { type: 'module' });
+    probeWorker.onmessage = (e) => { if (hooks.onProbe) hooks.onProbe(e.data.timestamp, e.data.peak); };
+  }
+};
 // Round trip of a small message over the stream's own socket: window.heliostat.measureRoundTrip(50).
 window.heliostat.measureRoundTrip = async (count = 50) => {
   window.heliostat.pongs = [];
@@ -86,14 +119,17 @@ const askForKeyFrame = (id) => { needKey = true; send(id === undefined ? { type:
 let decoder = null;
 function makeDecoder() {
   decoder = new VideoDecoder({
-    output: (frame) => {
+    output: busy((frame) => {
       const now = performance.now();
       decodedAt.set(frame.timestamp, now);
+      decodedLog.push(now);
       if (hooks.onDecoded) hooks.onDecoded(frame, now);
+      if (probe) { const copy = frame.clone(); probeWorker.postMessage({ frame: copy, probe }, [copy]); }
+      if (screenCanvas) { screenCanvas.draw(frame); return; }
       // The generator takes ownership of the frame. If it is backed up, drop this one: a newer frame is coming.
       if (writer.desiredSize !== null && writer.desiredSize <= 0) { frame.close(); sinkDrops++; return; }
       writer.write(frame).catch(() => {});
-    },
+    }),
     error: (e) => {
       window.heliostat.errors++;
       window.heliostat.state = 'decoder error: ' + e.message;
@@ -103,7 +139,23 @@ function makeDecoder() {
     },
   });
 }
-makeDecoder();
+// ?render=worker: the worker has the decoder; this page only passes frames on and hears back.
+if (renderMode === 'worker') {
+  decoder = { state: 'configured', decodeQueueSize: 0, configure() {},
+    decode: (key, timestamp, bytes) => screenCanvas.decode(key, timestamp, bytes) };
+} else {
+  makeDecoder();
+}
+const onWorkerEvent = busy((m) => {
+  if (m.type === 'decoded') { decodedAt.set(m.timestamp, m.at); decodedLog.push(m.at); return; }
+  if (m.type === 'probe') { if (hooks.onProbe) hooks.onProbe(m.timestamp, m.peak); return; }
+  if (m.type === 'queueDrop') { decodeQueueDrops++; askForKeyFrame(); return; }
+  if (m.type === 'error') {
+    window.heliostat.errors++;
+    window.heliostat.state = 'decoder error: ' + m.message;
+    askForKeyFrame();
+  }
+});
 
 // The codec string comes from the stream's own sequence parameter set (profile, constraints, level), read from
 // the first key frame, so any H.264 profile or HEVC stream decodes. Annex B input, so no description.
@@ -152,6 +204,7 @@ const codecsChecked = (new URLSearchParams(location.search).get('codec') === 'h2
   .catch(() => {})
   .then(() => { window.heliostat.viewerCodecs = viewerCodecs; });
 function configure() {
+  if (codec && renderMode === 'worker') { screenCanvas.configure(codec); return; }
   if (codec && decoder.state !== 'closed') decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' });
 }
 
@@ -224,7 +277,7 @@ function onMessage(event) {
       const owner = ws;   // the session belongs to this socket; if it drops while the session opens, close it
       openDatagrams({
         url: `https://${location.host}/wt?token=${encodeURIComponent(data.token)}`,
-        onFrame: (id, key, timestamp, bytes) => handleFrame(key, timestamp, bytes),
+        onFrame: busy((id, key, timestamp, bytes) => handleFrame(key, timestamp, bytes)),
         onLost: (id) => { askForKeyFrame(id); },
         onAudio: (seq, timestamp, bytes, copy) => { if (audio) audio.onPacket(seq, timestamp, bytes, copy); },
       }).then((session) => {
@@ -252,10 +305,12 @@ function onMessage(event) {
     if (audio) audio.onPacket(view.getUint32(4, true), view.getFloat64(8, true), new Uint8Array(event.data, 16));
     return;
   }
-  const key = (view.getUint8(1) & 1) === 1;
-  // Acknowledge at once: the host uses these to see how far behind the link is (flow_control.py).
-  send({ type: 'ack', id: view.getUint32(4, true) });
-  handleFrame(key, view.getFloat64(8, true), new Uint8Array(event.data, 16));
+  busy(() => {
+    const key = (view.getUint8(1) & 1) === 1;
+    // Acknowledge at once: the host uses these to see how far behind the link is (flow_control.py).
+    send({ type: 'ack', id: view.getUint32(4, true) });
+    handleFrame(key, view.getFloat64(8, true), new Uint8Array(event.data, 16));
+  })();
 }
 
 // One encoded frame, from either the WebSocket or the datagram session.
@@ -281,15 +336,16 @@ function handleFrame(key, rawTimestamp, bytes) {
   arrivedAt.set(timestamp, now);
   if (arrivedAt.size > 300) arrivedAt.delete(arrivedAt.keys().next().value);
   if (decodedAt.size > 300) decodedAt.delete(decodedAt.keys().next().value);
-  decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data: bytes }));
+  if (renderMode === 'worker') decoder.decode(key, timestamp, bytes);
+  else decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data: bytes }));
 }
 
 // When a frame is handed to the compositor, and when it is expected on screen. The track generator carries the
 // frame's timestamp through as mediaTime, which links each callback to its arrival.
-function onFrame(now, meta) {
-  if (hooks.onPresented) hooks.onPresented(meta);
+const onFrame = busy((now, meta) => {
   const timestamp = Math.round(meta.mediaTime * 1e6);
   const arrived = arrivedAt.get(timestamp);
+  if (hooks.onPresented) hooks.onPresented(meta, arrived);
   const decoded = decodedAt.get(timestamp);
   if (arrived !== undefined) {
     log.push({
@@ -303,7 +359,7 @@ function onFrame(now, meta) {
   }
   while (log.length && log[0].at < now - window_ms) log.shift();
   video.requestVideoFrameCallback(onFrame);
-}
+});
 video.requestVideoFrameCallback(onFrame);
 
 const controls = document.getElementById('controls');
@@ -334,9 +390,19 @@ function summarize(values) {
 
 setInterval(() => {
   const span = log.length > 1 ? (log[log.length - 1].at - log[0].at) / 1000 : 0;
+  const cutoffMain = performance.now() - window_ms;
+  mainThread.ms = mainThread.ms.filter((m) => m[0] >= cutoffMain);
+  const mainTotal = mainThread.ms.reduce((a, m) => a + m[1], 0);
+  while (decodedLog.length && decodedLog[0] < cutoffMain) decodedLog.shift();
+  const decodedCount = decodedLog.length;
   window.heliostat.frames = {
+    render: renderMode,
     count: log.length,
     shownFps: span ? +((log[log.length - 1].shown - log[0].shown) / span).toFixed(1) : 0,
+    decodedFps: +(decodedCount / (window_ms / 1000)).toFixed(1),
+    // this page's main-thread time per decoded frame, and the longest single stretch of it
+    mainMsPerFrame: decodedCount ? +(mainTotal / decodedCount).toFixed(3) : null,
+    mainMsMax: mainThread.ms.length ? +Math.max(...mainThread.ms.map((m) => m[1])).toFixed(2) : null,
     decode: summarize(log.map((f) => f.decode)),
     receiveToPresent: summarize(log.map((f) => f.receiveToPresent)),
     receiveToDisplay: summarize(log.map((f) => f.receiveToDisplay)),
@@ -360,7 +426,7 @@ setInterval(() => {
   const line = (label, s) => s ? `${label} avg ${s.avg}  p95 ${s.p95}  max ${s.max} ms` : `${label} –`;
   const sent = h.host && h.host.sent;
   meter.textContent = [
-    `${h.state}  WebCodecs  ${video.videoWidth}x${video.videoHeight}  ${f.shownFps} fps shown`,
+    `${h.state}  WebCodecs  ${renderMode}  ${video.videoWidth}x${video.videoHeight}  ${f.shownFps} fps shown`,
     line('decode           ', f.decode),
     line('receive → present', f.receiveToPresent),
     line('receive → display', f.receiveToDisplay),

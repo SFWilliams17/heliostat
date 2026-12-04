@@ -129,12 +129,15 @@ export function setupInput({ video, send, controls }) {
     get keyboardLocked() { return !!document.fullscreenElement; } };
 }
 
-// Input-to-display test. Moves the host pointer between two empty spots on the screen and watches the video element
-// for the cursor to appear at the second spot. On every frame the element is about to show, a 24x24 patch is read
-// back from it, so the test sees exactly what reaches the screen and holds no decoded frames (holding them, as an
-// earlier version did, delays the stream it is measuring). Times are all taken in this page; no clock sync needed.
-//   input -> presented: from sending the move to the browser handing that frame to the compositor
-//   input -> display:   to the time the browser expects that frame on screen
+// Input-to-display test. Moves the host pointer between two empty spots on the screen and watches for the cursor to
+// appear at the second spot. While a move is under way, each decoded frame's 24x24 patch at that spot is read in a
+// worker (hooks.setProbe; webcodecs.html and render.js), and the result comes back by the frame's timestamp
+// (hooks.onProbe); the trial ends at the first such frame the page shows. Reading the patch on the page's own thread
+// took 3 to 9 ms a frame (a GPU read-back), which held up the next frame's arrival and skewed the figures (3 Dec
+// 2026, docs/baseline.md). Times are all taken in this page; no clock sync needed.
+//   input -> arrived:   from sending the move to the last packet of the frame that shows it
+//   input -> presented: to the browser handing that frame to the compositor (a canvas: to the frame being drawn)
+//   input -> display:   to the time the browser expects that frame on screen (a canvas: render.js's estimate)
 export function setupLatencyTest({ video, send, controls, hooks }) {
   // The two spots, placed for a 1920x1080 screen and moved with the screen's size (resize.js can change it).
   let A = { x: 500, y: 700 }, B = { x: 1400, y: 700 };
@@ -144,22 +147,28 @@ export function setupLatencyTest({ video, send, controls, hooks }) {
     B = { x: Math.round(1400 * w / 1920), y: Math.round(700 * h / 1080), w, h };
   };
   const BOX = 24;
-  const canvas = new OffscreenCanvas(BOX, BOX);
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   let trial = null;
   const results = [];
 
-  hooks.onPresented = (meta) => {
+  // A frame counts once it is both bright at the spot and shown; the two answers can come in either order.
+  const setProbe = hooks.setProbe;
+  const finish = (meta, arrived) => {
+    trial.found = true;
+    trial.presentedMs = meta.presentationTime - trial.sentAt;
+    trial.arrivedMs = arrived !== undefined ? arrived - trial.sentAt : NaN;
+    trial.displayMs = meta.expectedDisplayTime - trial.sentAt;
+  };
+  hooks.onPresented = (meta, arrived) => {
     if (!trial || trial.found || meta.presentationTime < trial.sentAt) return;
-    ctx.drawImage(video, B.x - BOX / 2, B.y - BOX / 2, BOX, BOX, 0, 0, BOX, BOX);
-    const data = ctx.getImageData(0, 0, BOX, BOX).data;
-    let peak = 0;
-    for (let i = 0; i < data.length; i += 4) peak = Math.max(peak, 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
-    if (peak > 150) {
-      trial.found = true;
-      trial.presentedMs = meta.presentationTime - trial.sentAt;
-      trial.displayMs = meta.expectedDisplayTime - trial.sentAt;
-    }
+    const ts = Math.round(meta.mediaTime * 1e6);
+    if (trial.bright.has(ts)) finish(meta, arrived);
+    else trial.shown.set(ts, [meta, arrived]);
+  };
+  hooks.onProbe = (ts, peak) => {
+    if (!trial || trial.found || peak <= 150) return;
+    const shown = trial.shown.get(ts);
+    if (shown) finish(...shown);
+    else trial.bright.add(ts);
   };
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -171,13 +180,18 @@ export function setupLatencyTest({ video, send, controls, hooks }) {
       place();
       send({ type: 'pointer', x: A.x, y: A.y, w: A.w, h: A.h });
       await sleep(300 + Math.random() * 100); // random phase against the 60 Hz frame clock
-      trial = { sentAt: performance.now(), found: false };
+      setProbe({ x: B.x, y: B.y, box: BOX });
+      trial = { sentAt: performance.now(), found: false, bright: new Set(), shown: new Map() };
       send({ type: 'pointer', x: B.x, y: B.y, w: B.w, h: B.h, probe: true });
       const started = performance.now();
       while (!trial.found && performance.now() - started < 1000) await sleep(5);
       const t = trial;
       trial = null;
-      results.push(t.found ? { presentedMs: +t.presentedMs.toFixed(2), displayMs: +t.displayMs.toFixed(2) } : { missed: true });
+      setProbe(null);
+      // sentAt (this page's clock) and arrivedMs (the frame's last packet) let an outside observer of the screen
+      // (tools/render-test.mjs) line its own times up with each trial.
+      results.push(t.found ? { presentedMs: +t.presentedMs.toFixed(2), displayMs: +t.displayMs.toFixed(2),
+        arrivedMs: +t.arrivedMs.toFixed(2), sentAt: +t.sentAt.toFixed(2) } : { missed: true, sentAt: +t.sentAt.toFixed(2) });
     }
     await sleep(1500); // the host reports its side once a second
     window.heliostat.latency = { running: false, results, summary: summarize(results) };
@@ -194,7 +208,7 @@ export function setupLatencyTest({ video, send, controls, hooks }) {
     };
     const host = window.heliostat.hostProbes || [];
     return { trials: rows.length, missed: rows.filter((r) => r.missed).length,
-      inputToPresented: pick('presentedMs'), inputToDisplay: pick('displayMs'),
+      inputToArrived: pick('arrivedMs'), inputToPresented: pick('presentedMs'), inputToDisplay: pick('displayMs'),
       hostInjectToCapture: pick.call(null, 'injectToCaptureMs', host), hostHandle: pick.call(null, 'handleMs', host) };
   }
 

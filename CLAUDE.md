@@ -77,6 +77,9 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/deploy/hypr-057/` | Hyprland 0.57.2 for container 480: `build.sh` (every component from source into `/opt/hypr-057`), the main unit, Lua config and portal drop-in, `hyprland-switch`, and the scripts for a private test desktop and its benchmarks |
 | `trial/resize.py` | Screen size follows the viewer's window, host side: which viewer's size is in force, the limits, Hyprland's IPC for 0.55 and 0.57 (`test_resize.py`) |
 | `trial/resize.js` | The page's side: reports its video area in device pixels, shows the picture pixel for pixel when it is this window's size, times each change |
+| `trial/render.js`, `trial/render-worker.js` | How the page shows frames: `?render=canvas` draws each decoded frame on a desynchronized 2D canvas, `?render=worker` decodes and draws in a worker; the default stays the `<video>` (`docs/baseline.md`, "Showing frames") |
+| `trial/probe-worker.js` | The input-delay test's spot check on copies of decoded frames, off the page's thread |
+| `tools/render-test.mjs`, `tools/render-calibrate.mjs` | Compares the render modes in a test Chrome, alternating, with a second window that captures the first to time when Chrome hands each picture to Windows; the calibration times that step alone |
 | `tools/resize-test.mjs` | Screen size end to end in a test Chrome: time to a picture at the new size, frame gaps, keys and pointer during a change, CPU, two viewers, sharpness against `grim` |
 | `trial/deploy/pipewire-gst/build.sh` | Builds PipeWire 1.4's pipewiresrc with `patches/pipewire-1.4-gst-renegotiation.patch` into the user's GStreamer plugin folder |
 | `trial/motion_bench.py` | Host cost and frame rate while the pointer moves all the time (`host_bench.py` measures a still screen) |
@@ -767,6 +770,15 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
   leaves a crash flag that opens a "closed unexpectedly" dialog at the next start; `toolkit.startup.max_resumed_crashes`
   -1 and `browser.sessionstore.resume_from_crash` false in the profile's `user.js` stop that. YouTube draws nothing
   in Firefox on 9804 (black page with the API and with a plain embed); `tools/pan-page.html` stands in for film.
+- Reading pixels back on a page's own thread blocks it for 3 to 9 ms here (Chrome 158, RX 5700 XT): `drawImage` of
+  a `<video>` or canvas plus `getImageData`, `createImageBitmap`, and `VideoFrame.copyTo` too, although the last two
+  return promises. During the input-delay test that delayed the next frame's arrival by about 5 ms. Read in a worker
+  (`trial/probe-worker.js`); a worker that also draws frames needs its own probe worker for the same reason.
+- A window capture of a Chrome window (getDisplayMedia, `captureTime`) marks when Chrome hands the picture to
+  Windows, not when it is on the glass: on an idle page every change is captured 0.2 to 0.6 ms after the script
+  made it (`tools/render-calibrate.mjs`). `--auto-select-desktop-capture-source=<title> - Google Chrome` picks the
+  window with no prompt; the bare page title picks the tab instead (Chrome's own compositor output). A full-screen
+  capture managed only about 45 a second here, a window 144.
 - `pkill -f firefox-esr` inside `su - dev -c "..."` kills the `su` shell too (its command line matches). Use
   `pkill -f firefox-es[r]`.
 
