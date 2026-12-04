@@ -29,20 +29,20 @@ const evaluate = async (expression, awaitPromise = false) =>
   (await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise })).result.result.value;
 
 // Counts frames as the video element shows them, and the waits between them, apart from the page's own counters.
-const WATCH = `(() => { const v = document.querySelector('video'); const w = window.__watch = { shown: 0, gapMax: 0, last: 0, gaps250: 0 };
-  const tick = (now) => { if (w.last) { const g = now - w.last; if (g > w.gapMax) w.gapMax = g; if (g > 250) w.gaps250++; }
+const WATCH = `(() => { const v = document.querySelector('video'); const w = window.__watch = { shown: 0, gapMax: 0, last: 0, gaps250: 0, frozenMs: 0 };
+  const tick = (now) => { if (w.last) { const g = now - w.last; if (g > w.gapMax) w.gapMax = g; if (g > 250) { w.gaps250++; w.frozenMs += g; } }
     w.last = now; w.shown++; v.requestVideoFrameCallback(tick); };
   v.requestVideoFrameCallback(tick); return 1; })()`;
 const SAMPLE = `JSON.stringify((() => { const h = window.heliostat, n = h.net, w = window.__watch, now = performance.now();
   const arrive = n.gaps.filter((g) => g[0] > now - 1000).map((g) => g[1]);
   // A freeze still going on counts as it grows, not only once the next frame ends it.
   const out = { state: h.state, visible: document.visibilityState, shown: w.shown, shownGapMax: Math.round(Math.max(w.gapMax, w.last ? now - w.last : 0)),
-    gaps250: w.gaps250, arriveGapMax: Math.round(Math.max(0, ...arrive, n.lastArrival ? now - n.lastArrival : 0)),
+    gaps250: w.gaps250, frozenMs: Math.round(w.frozenMs), arriveGapMax: Math.round(Math.max(0, ...arrive, n.lastArrival ? now - n.lastArrival : 0)),
     drops: n.drops, reconnects: n.reconnects, transport: h.host && h.host.transport,
     r2p: h.frames && h.frames.receiveToPresent && h.frames.receiveToPresent.avg,
     decodeQueueDrops: h.frames && h.frames.decodeQueueDrops, dg: h.datagram && { ...h.datagram }, dgError: h.datagramError,
     audio: h.audio && { underruns: h.audio.underruns, bufferedMs: h.audio.bufferedMs } };
-  w.shown = 0; w.gapMax = 0; w.gaps250 = 0; return out; })())`;
+  w.shown = 0; w.gapMax = 0; w.gaps250 = 0; w.frozenMs = 0; return out; })())`;
 
 const started = Date.now();
 const elapsed = () => (Date.now() - started) / 1000;

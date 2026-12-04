@@ -41,8 +41,13 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
   const incomingDefault = transport.datagrams.incomingHighWaterMark;
   try { transport.datagrams.incomingHighWaterMark = INCOMING_QUEUE; } catch { /* older Chrome */ }
   const writer = transport.datagrams.writable.getWriter();
+  // Frames given up, by why: lostShort (a group lacks two or more packets, or one and its parity, so error
+  // correction could not rebuild it; lostMissing counts their missing packets), lostWhole (no packet of it came),
+  // and lateAfterGiveUp: packets that came for a frame already given up (given up too soon, or very late packets).
   const stats = { packets: 0, framesIn: 0, recovered: 0, lost: 0, late: 0, open: true, inputSent: 0, inputResent: 0,
-    incomingDefault, incomingQueue: transport.datagrams.incomingHighWaterMark };
+    incomingDefault, incomingQueue: transport.datagrams.incomingHighWaterMark,
+    lostShort: 0, lostMissing: 0, lostWhole: 0, lateAfterGiveUp: 0 };
+  const givenUp = new Set();     // the last few frame ids given up, to count packets that come for them later
   const frames = new Map();      // frame id -> partial frame
   const complete = new Map();    // frame id -> { key, timestamp, bytes, at }
   let next = null;               // next frame id to hand on
@@ -154,6 +159,15 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
       if (passed || stuck) {
         frames.delete(next);
         stats.lost++;
+        if (!partial) stats.lostWhole++;
+        else if (!ready(partial)) {
+          stats.lostShort++;
+          let parity = 0;
+          for (let g = 0; g < partial.groups; g++) if (partial.parity[g]) parity++;
+          stats.lostMissing += partial.dataCount - partial.have + partial.groups - parity;
+        }
+        givenUp.add(next);
+        if (givenUp.size > 256) givenUp.delete(givenUp.values().next().value);
         tell(KIND_LOST, next);
         onLost(next);
         next++;
@@ -200,7 +214,7 @@ export async function openDatagrams({ url, onFrame, onLost, onAudio }) {
         if (kind !== KIND_DATA && kind !== KIND_PARITY) continue;
         const id = v.getUint32(2, true);
         if (next === null) next = id;
-        if (id < next || complete.has(id)) { stats.late++; continue; }
+        if (id < next || complete.has(id)) { stats.late++; if (givenUp.has(id)) stats.lateAfterGiveUp++; continue; }
         let f = frames.get(id);
         if (!f) {
           f = { key: (v.getUint8(1) & 1) === 1, dataCount: v.getUint16(8, true), groups: v.getUint16(10, true),

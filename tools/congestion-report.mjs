@@ -41,12 +41,12 @@ for (let s = Math.floor(shape[0].t - t0); s < end - t0; s++) {
     wire: l ? l.wireKbps : null,
     queueMs: l && l.queueBytes !== undefined && capKbps && s >= 0 && s < lifted - t0 ? Math.round(l.queueBytes * 8 / capKbps) : (l && l.queueBytes ? 0 : null),
     dropped: l && lp && l.dropped !== undefined && lp.dropped !== undefined ? Math.max(0, l.dropped - lp.dropped) : 0,
-    target: h ? h.flow.targetKbps : null, level: h ? h.encoderLevelKbps : null, sent: h ? h.sentKbps : null,
+    target: h && h.flow ? h.flow.targetKbps : null, level: h ? h.encoderLevelKbps : null, sent: h ? h.sentKbps : null,
     encoded: h ? h.encodedKbps : null, captured: h ? h.capturedFps : null, gateFps: h ? h.gateFps : null,
     skipped: h ? h.droppedForQueue : null, keys: h ? h.keyFrames : null,
-    ackQueueMs: h ? h.flow.queueMs : null, backlogMs: h ? h.flow.backlogMs : null, floorMs: h ? h.flow.ackFloorMs : null,
+    ackQueueMs: h && h.flow ? h.flow.queueMs : null, backlogMs: h && h.flow ? h.flow.backlogMs : null, floorMs: h && h.flow ? h.flow.ackFloorMs : null,
     hostLost: h && hp ? h.lostFrames - hp.lostFrames : 0,
-    shown: p ? p.shown : null, gap: p ? p.shownGapMax : null, gaps250: p ? p.gaps250 : 0,
+    shown: p ? p.shown : null, gap: p ? p.shownGapMax : null, gaps250: p ? p.gaps250 : 0, frozenMs: p ? p.frozenMs || 0 : 0,
     lost: p && pp && p.dg && pp.dg ? p.dg.lost - pp.dg.lost : 0, state: p ? p.state : null, reconnects: p ? p.reconnects : null,
     audioUnderruns: p && pp && p.audio && pp.audio ? p.audio.underruns - pp.audio.underruns : 0,
   });
@@ -59,13 +59,13 @@ const phases = limit
   ? [['before', -Infinity, 0], ['capped, first 10 s', 0, 10], ['capped, after 10 s', 10, lifted - t0], ['lifted, first 10 s', lifted - t0, lifted - t0 + 10], ['lifted, after 10 s', lifted - t0 + 10, Infinity]]
   : [['whole run', -Infinity, Infinity]];
 const summary = phases.map(([name, from, to]) => {
-  const r = rows.filter((x) => x.s >= from && x.s < to && x.target !== null);
+  const r = rows.filter((x) => x.s >= from && x.s < to && x.sent !== null);   // seconds with a host report (flow control may be off)
   const changes = log.filter((x) => x.t - t0 >= from && x.t - t0 < to);
   const tests = inputs.filter((x) => x.from - t0 >= from && x.to - t0 < to + 2).map((x) => x.input);
   return { name, seconds: r.length, wire: avg(r.map((x) => x.wire)), sent: avg(r.map((x) => x.sent)), encoded: avg(r.map((x) => x.encoded)),
     target: avg(r.map((x) => x.target)), targetMin: Math.min(...r.map((x) => x.target)), targetMax: max(r.map((x) => x.target)),
     queueMsAvg: avg(r.map((x) => x.queueMs)), queueMsMax: max(r.map((x) => x.queueMs)), dropped: sum(r.map((x) => x.dropped)),
-    shownFps: avg(r.map((x) => x.shown)), gapMax: max(r.map((x) => x.gap)), freezes250: sum(r.map((x) => x.gaps250)),
+    shownFps: avg(r.map((x) => x.shown)), gapMax: max(r.map((x) => x.gap)), freezes250: sum(r.map((x) => x.gaps250)), frozenMs: sum(r.map((x) => x.frozenMs)),
     framesLost: sum(r.map((x) => x.lost)), skipped: sum(r.map((x) => x.skipped)), keyFrames: sum(r.map((x) => x.keys)),
     levelChanges: changes.filter((x) => x.text.includes('encoder level')).length,
     trimChanges: changes.filter((x) => x.text.includes('encoder given')).length,

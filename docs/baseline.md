@@ -2397,3 +2397,90 @@ in the VM instead of GNOME).
 - No real network. Internet delay, loss and jitter are absent.
 - Easy screen content. Scrolling or video will cost more.
 - Short runs. Enough to see the averages agree, not enough to know the spread.
+
+## Key frame parity and one datagram per QUIC packet (proxmini 9802, Hyprland 0.55.2, test Chrome on this PC), 3 Dec 2026
+
+Roadmap item 5, fewer frames given up on lossy links. The recommendation in "Flow control on a link that is too
+small" was one parity packet per two data packets on key frames. Built and measured, it helped less than expected,
+because on `bad-inorder` most frames given up were not key frames: three quarters to nine tenths were ordinary
+frames of 1 to 3 packets. New counters on the page showed why: half or more of the frames given up had not one
+packet arrive (`lostWhole`), 6 to 7 times what independent 3% losses give. The cause was aioquic: it puts every
+pending datagram that fits into the QUIC packet it is building, so a data packet under about 140 bytes (a small
+frame, or the last piece of a larger one) went out in the same packet as the frame's parity, and one lost packet
+took both. `send_frame` now transmits each datagram on its own. With both changes, on `bad-inorder` with flow
+control on, frames given up fell to a third (135 and 143 to 51 and 46 in 2 minutes) and frozen time from 37 and 41 s
+to 16 and 11 s; a clean link costs about 1.5% more on the wire and no more sender CPU.
+
+Setup: test container 9802 (a clone of 480, Hyprland 0.55.2 patched, Radeon 780M shared with other guests), a test
+sender on port 8085 (`--encoder va --codec hevc --bitrate 16000`, datagrams, self-signed certificate), the test
+Chrome on this PC over the LAN (`tools/congestion-run.sh` with `SSH_HOST`, `RATE=profile:<name>`, 2 minutes each,
+before and after alternating, each from its own copy of `trial/`). Content: `tools/pan-page.html` in Firefox, full
+screen. Not YouTube: the film's own traffic went through the same shaping and stalled on `bad-inorder`, and a
+stalled film reads as a freeze (the first runs, with YouTube, are left out). Other load: 480 and 9806 (other
+sessions) and other agents' test containers at times; the GPU was shared.
+
+Columns: wire and sent in kbit/s (all that left the interface, and video); fps shown on the page; freezes: gaps of
+over 250 ms between frames shown, and their total time (`frozenMs`, new in `congestion-test.mjs`); lost: frames the
+page gave up, key / other (the sender's new `lostKey` and `lostDelta`); whole: of those, frames none of whose
+packets arrived (the page's new `lostWhole`); keys: key frames sent; parity: parity packets per 100 data packets.
+
+At a fixed rate (`--no-adapt --bitrate 2000`) on `bad-inorder` (3% loss, 60 ± 25 ms, in order), so the error
+correction is compared at the same bitrate:
+
+| Run | wire | fps | freezes | frozen s | gap max ms | lost (key/other) | whole | keys | parity |
+|---|---|---|---|---|---|---|---|---|---|
+| before, 1 | 3184 | 40 | 65 | 23.8 | 757 | 121 (35/86) | 61 | 144 | 40 |
+| one datagram per packet, 1 | 3355 | 50 | 30 | 12.1 | 757 | 73 (31/42) | 20 | 101 | 44 |
+| both, 1 | 3888 | 52 | 26 | 9.6 | 611 | 61 (22/39) | 17 | 98 | 55 |
+| before, 2 | 3456 | 41 | 79 | 28.9 | 708 | 171 (44/127) | 89 | 185 | 45 |
+| one datagram per packet, 2 | 3507 | 51 | 32 | 13.2 | 736 | 82 (41/41) | 27 | 110 | 44 |
+| both, 2 | 3815 | 52 | 23 | 8.3 | 681 | 68 (21/47) | 21 | 96 | 58 |
+
+With flow control on (the real setup):
+
+| Run | wire | sent | target | fps | freezes | frozen s | gap max ms | lost (key/other) | whole | keys | input median ms |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `bad-inorder`, before 1 | 2629 | 1448 | 759 | 35 | 61 | 37.3 | 2299 | 135 (25/110) | 83 | 98 | 124, 116 |
+| `bad-inorder`, after 1 | 3386 | 1911 | 1286 | 43 | 25 | 15.8 | 1590 | 51 (13/38) | 11 | 63 | 109, 113 |
+| `bad-inorder`, before 2 | 2527 | 1352 | 726 | 33 | 65 | 40.5 | 2285 | 143 (20/123) | 89 | 98 | 131, 120 |
+| `bad-inorder`, after 2 | 3026 | 1881 | 1379 | 38 | 19 | 11.0 | 1840 | 46 (11/35) | 6 | 53 | 129, 115 |
+| `wifi-inorder`, before | 14137 | 10396 | 15536 | 102 | 0 | 0 | 243 | 6 (0/6) | 2 | 18 | |
+| `wifi-inorder`, after | 13957 | 10135 | 16000 | 102 | 0 | 0 | 195 | 2 (0/2) | 1 | 15 | |
+| clean, before | 13716 | 10048 | 16000 | 107 | 0 | 0 | 35 | 0 | 0 | 13 | 16, 13 |
+| clean, after | 15978 | 11532 | 16000 | 109 | 0 | 0 | 97 | 1 (0/1) | 0 | 16 | 22, 20 |
+
+On `bad-inorder` the stream also runs at almost twice the bitrate (target 1290 to 1380 kbit/s against 730 to 760):
+fewer frames lost means fewer loss cuts in flow control. On the clean link the wire carried 1.386 times the video
+against 1.365 (parity 24.6 per 100 data packets against 22.7, with 16 key frames against 13); in two more pairs of
+clean runs, 1.381 and 1.380 against 1.368 and 1.363, and the sender used 30.1 and 30.5% of a core against 28.1 and
+30.7% (60 s each, `CPUUsageNSec` of its unit).
+
+What was tried and dropped, or kept for a smaller reason than planned:
+
+- Key frame parity alone (4 pairs with flow control on, two with YouTube, two with the pan page): key frames given
+  up went from 18, 5, 17 and 18 a run to 2, 9, 9 and 15, but frozen time did not move (23 s on average both ways),
+  since most frames given up were ordinary ones. On top of one datagram per packet, at a fixed rate, it takes the
+  share of key frames given up from about a third to a fifth (31 of 101 and 41 of 110, against 22 of 98 and 21 of
+  96) and frozen time from 12.1 and 13.2 s to 9.6 and 8.3 s. It costs a tenth to a sixth more on the wire on a lossy
+  link, where every lost frame asks for a key frame, and little on a clean one. Kept.
+- More parity on ordinary frames for 10 s after the page gave one up (one per two packets, as for key frames), 2
+  runs with flow control and 2 at a fixed rate: no fewer frames given up (71 and 83 against 54 and 85 with key frame
+  parity alone; 136 and 128 against 140 and 108 at a fixed rate). Ordinary frames here are 1 to 3 packets, which
+  form one group either way, and with flow control on the bitrate rose until losses were back where they had been.
+  Not kept.
+
+What is still not good:
+
+- Frozen time on `bad-inorder` is still 11 to 16 s in 2 minutes. Its jitter and its loss each do little alone
+  (60 s at a fixed 2 Mbit/s with the change: jitter alone, 0 freezes; loss alone with a flat 60 ms, 4 freezes and
+  2.1 s; both, 23 to 26 freezes in 2 minutes) but together they do: every frame given up needs a key frame, which
+  takes the page's give-up wait, the request, the key frame's own send time and the jittered delay, often more
+  than 250 ms in all. Needing fewer key frames (frames that refer only to frames the page has confirmed) is the
+  next step for this; acknowledging each frame on arrival would make the give-up wait shorter.
+- Frames given up with packets missing still lack 4 to 8 packets each on average (the page's `lostMissing`), more
+  than independent 3% losses explain. One cause is known and left: while aioquic paces a burst (a key frame larger
+  than its burst allowance), datagrams wait in its queue and can still share a packet. Padding small data packets
+  so nothing fits beside them (the page would trim them) or a code with two or more parity packets per group (the
+  `main` branch has Reed-Solomon) would help; both change the page.
+- Jitter alone (in order, no loss) lost 12 frames in 60 s, all with no packet arriving, at 0.2% QUIC loss. Not
+  explained.
