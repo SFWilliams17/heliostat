@@ -434,7 +434,8 @@ setInterval(() => {
     `${h.host ? h.host.transport : '–'}` + (h.datagram ? ` (packets ${h.datagram.packets}, rebuilt ${h.datagram.recovered}, frames lost ${h.datagram.lost})` : '') +
       (h.datagramError ? `  datagrams unavailable: ${h.datagramError}` : ''),
     `link ${net.window.kbps} kbit/s  longest gap ${net.window.longestGapMs ?? '–'} ms  drops ${net.drops}` +
-      (h.host && h.host.flow ? `  ack ${h.host.flow.ackMs} ms (floor ${h.host.flow.ackFloorMs})  queue ${h.host.flow.queueMs} ms  target ${h.host.flow.targetKbps} kbit/s  skipped ${h.host.droppedForQueue}` : ''),
+      (h.host && h.host.flow ? `  ack ${h.host.flow.ackMs} ms (floor ${h.host.flow.ackFloorMs})  queue ${h.host.flow.queueMs} ms  target ${h.host.flow.targetKbps} kbit/s  skipped ${h.host.droppedForQueue}` +
+        (h.host.boost && h.host.boost.on ? `  boosted to ${h.host.boost.ceilingKbps}` : '') : ''),
     h.audio ? `audio ${h.audio.state}  buffer ${h.audio.bufferedMs} ms (target ${h.audio.targetMs})  device ${h.audio.outputLatencyMs} ms  ` +
       `underruns ${h.audio.underruns}  rebuilt ${h.audio.recovered}  skipped ${h.audio.skipped}` +
       (h.audio.state === 'suspended' ? '  (click the page for sound)' : '') : 'audio off',

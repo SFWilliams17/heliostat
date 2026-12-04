@@ -172,14 +172,16 @@ export function setupLatencyTest({ video, send, controls, hooks }) {
   };
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  async function run(count = 30) {
+  // settleMs: the wait between the move to the first spot and the probe. A long one makes each probe the first input
+  // after an idle stretch (idle_boost.py; docs/baseline.md, "Idle boost").
+  async function run(count = 30, settleMs = 0) {
     results.length = 0;
     window.heliostat.hostProbes = [];
     window.heliostat.latency = { running: true, results };
     for (let i = 0; i < count; i++) {
       place();
       send({ type: 'pointer', x: A.x, y: A.y, w: A.w, h: A.h });
-      await sleep(300 + Math.random() * 100); // random phase against the 60 Hz frame clock
+      await sleep((settleMs || 300) + Math.random() * 100); // random phase against the 60 Hz frame clock
       setProbe({ x: B.x, y: B.y, box: BOX });
       trial = { sentAt: performance.now(), found: false, bright: new Set(), shown: new Map() };
       send({ type: 'pointer', x: B.x, y: B.y, w: B.w, h: B.h, probe: true });

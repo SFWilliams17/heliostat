@@ -191,7 +191,37 @@ class Drag(Clip):
         return y, u, v
 
 
-CLIPS = {"scroll": Scroll, "typing": Typing, "drag": Drag}
+class Film(Clip):
+    """A stand-in for a film (tools/pan-page.html?grain=1): a photo-like picture panning a few pixels a frame, with
+    grain that changes every frame. The pan alone is predicted almost perfectly from the frame before; the grain is
+    what makes a film cost bits, as a real one's grain, light and motion do (idle_boost.py)."""
+
+    def __init__(self, frames):
+        rnd = np.random.default_rng(5)
+        pw, ph = W + 700, H + 420
+        picture = np.zeros((ph, pw, 3), np.float32)
+        for n, amp in ((6, 1.0), (20, 0.55), (60, 0.3), (180, 0.17)):
+            grid = rnd.random((n * ph // pw + 2, n + 1, 3)).astype(np.float32)
+            picture += amp * np.asarray([np.asarray(Image.fromarray(grid[..., c], mode="F").resize((pw, ph), Image.BILINEAR))
+                                         for c in range(3)]).transpose(1, 2, 0)
+        picture /= 2.02
+        picture = np.clip(255 * (0.15 + 0.8 * picture) + rnd.normal(0, 6, picture.shape), 0, 255).astype(np.uint8)
+        self.y, self.u, self.v = to_i420(picture)
+        # Grain a little coarser than a pixel, as a film's is after scaling to 1080p.
+        self.grain = [np.asarray(Image.fromarray(rnd.normal(0, 5, ((H + 64) // 2, (W + 64) // 2)).astype(np.float32),
+                                                 mode="F").resize((W + 64, H + 64), Image.BILINEAR)) for _ in range(8)]
+        self.frames = frames
+
+    def frame(self, i):
+        x = int(340 + 330 * np.sin(i * 0.7 / 60)) // 2 * 2
+        yy = int(210 + 200 * np.sin(i * 0.45 / 60)) // 2 * 2
+        g = self.grain[i % 8]
+        dx, dy = (i * 37) % 64, (i * 23) % 64
+        y = np.clip(self.y[yy:yy + H, x:x + W] + g[dy:dy + H, dx:dx + W], 0, 255).astype(np.uint8)
+        return y, self.u[yy // 2:yy // 2 + H // 2, x // 2:x // 2 + W // 2], self.v[yy // 2:yy // 2 + H // 2, x // 2:x // 2 + W // 2]
+
+
+CLIPS = {"scroll": Scroll, "typing": Typing, "drag": Drag, "film": Film}
 
 
 # ---- Encode -----------------------------------------------------------------------------------------------------

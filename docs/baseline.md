@@ -2569,3 +2569,64 @@ Chosen: the `<video>` stays the default. `?render=canvas` and `?render=worker` s
 other systems (another GPU, Linux or macOS Chrome), where the compositor may treat them differently. The input-delay
 test now reads its probe in a worker in every mode, so its figures from now on are about 5 ms lower than the earlier
 ones for the same stream.
+
+## Idle boost: a higher bitrate while the viewer only watches (proxmini 9801, Hyprland 0.55.2, test Chrome on this PC over the LAN), 4 Dec 2026
+
+What: `trial/idle_boost.py`. After 5 s with no input from the viewer, with the picture moving and flow control
+clear (at its ceiling, no queue, no cut, no skip, no loss for 5 s), the ceiling flow control may use goes from
+`--bitrate` to `--boost-bitrate` (default twice `--bitrate`), in one step: one encoder restart. A flow control cut
+ends the boost and the next try waits 60 s, doubling. The question was what ends it on input, since lowering a VA
+encoder's bitrate is a restart with a key frame.
+
+Setup: sender on 9801, HEVC, `--encoder va --bitrate 16000`, `--resize off`, datagrams over the LAN; Firefox full
+screen on `tools/pan-page.html?band=1&grain=1` (the pan with grain that changes every frame, a black band where the
+input test looks for the cursor). Four sender settings, each run twice, alternated (other agents' containers shared
+the GPU). Each run: 8 probes of the page's input test, each the first input after 15 s with none
+(`measureInputDelay(8, 15000)`), then 25 probes 0.35 s apart (input that goes on). Frames are those the page
+received in the 500 ms after each probe.
+
+| Setting | First input: input to display p50 / p95 | Largest frame within 500 ms, p50 / p95 | Probes followed by a frame over 200 KB | Sustained input: p50 / p95 | Sent while connected, p50 |
+|---|---|---|---|---|---|
+| no boost (`--no-idle-boost`) | 29.5 / 40.3 ms | 29 / 1013 KB | 3 of 16 | 22.7 / 36.8 ms | 10.6 Mbit/s |
+| boost, ends on the first input (`--boost-drop input`) | 29.8 / 80.8 ms | 366 / 415 KB | 16 of 16 | 28.6 / 40.7 ms | 20.1 Mbit/s |
+| boost, ends on sustained input (default) | 29.0 / 36.8 ms | 62 / 70 KB | 0 of 16 | 24.1 / 34.3 ms | 22.9 Mbit/s |
+| fixed 32 Mbit/s, no boost (for comparison) | 25.2 / 29.5 ms | 61 / 745 KB | 1 of 16 | 25.4 / 37.5 ms | 23.6 Mbit/s |
+
+(The 1013 KB and 745 KB frames are key frames that had nothing to do with input: the rate trim's own restarts.)
+
+- Ending the boost on the first input put the restart's key frame (366 to 415 KB) right behind every first input,
+  and the longest gap between frames after it reached 89 ms (p95) even on the LAN. On a 50 Mbit/s link that key
+  frame alone is 60 to 70 ms on the wire.
+- Ending it on input that goes on for 2 s (gaps under 1 s) leaves the first input with ordinary frames: 62 to
+  70 KB, the boosted level's delta frames, against 29 KB without the boost. The restart comes 2 s into the input
+  (381 to 529 KB, seen behind 3 of 50 sustained probes), when the user is already busy and gets the 16 Mbit/s
+  stream from then on.
+- On the LAN a higher bitrate costs no measurable delay: fixed 32 Mbit/s matched 16 Mbit/s (22.7 to 25.4 ms p50
+  under sustained input). On a smaller link it does, through frame size: a boosted delta frame (about 65 KB)
+  against 28 KB is 5 to 6 ms more on the wire at 50 Mbit/s for every frame, which is why the boost ends once
+  input goes on rather than staying for good.
+
+Picture quality, the same encoder settings on drawn clips (`trial/codec_bench.py`, new clip `film`: a photo-like
+pan with grain that changes every frame, 60 fps, 8 s; `scroll`: a web page at 120 fps, 6 s), HEVC:
+
+| Bitrate | film: PSNR / SSIM | scroll: PSNR avg / min |
+|---|---|---|
+| 16 Mbit/s | 31.01 dB / 0.770 | 46.82 / 25.61 dB |
+| 24 Mbit/s | 31.24 dB / 0.787 | |
+| 32 Mbit/s | 31.51 dB / 0.806 | 49.69 / 29.20 dB |
+| 48 Mbit/s | 32.23 dB / 0.851 | 50.88 / 32.27 dB |
+
+- The gain is real but modest on the 780M: grain is mostly smoothed away at any of these rates, and a scroll gains
+  about 3 dB from twice the bitrate. Live, a picture that only pans gains nothing: the frame the page showed when
+  the pan was paused scored 41.8 to 42.9 dB against `grim` with the boost on (32 or 48 Mbit/s) and 42.3 to 43.0
+  off, because each frame is predicted almost perfectly from the one before; the encoder pads the rest of the
+  budget with filler.
+  The same paused-frame check with grain did not work: the frame with the paused grain often never reached the
+  cast (as on 9804), so the page and `grim` differed by the grain alone.
+- Chosen: on by default, ceiling twice `--bitrate`, ended by sustained input. 48 Mbit/s gave a little more
+  picture, but every boost and its end are restarts whose key frames grow with the bitrate, and the tailnet's
+  room is unknown.
+
+Not settled: the sender crashed (segmentation fault in a GStreamer thread, no Python frame) twice in about 30
+sender starts, both times with the boost off, during the rate trim's bitrate changes. Each boost adds two bitrate
+changes per idle stretch, so if the cause is the encoder's restart it will now happen a little more often.

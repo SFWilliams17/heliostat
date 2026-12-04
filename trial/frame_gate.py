@@ -73,6 +73,21 @@ class FrameGate:
             self.frame_kbit *= self.level_kbps / old
         return self.level_kbps if self.level_kbps != old else None
 
+    def set_max(self, max_kbps, target_kbps):
+        """A new ceiling (idle_boost.py). Under a lower one the level comes down to it at once (a restart the caller
+        chose); with the target above the level, the level goes up as in update(). Returns the new level, or None."""
+        old = self.level_kbps
+        self.max_kbps = max_kbps
+        self.target_kbps = target_kbps
+        level = min(self.level_kbps, max_kbps)
+        if target_kbps > level:
+            level = min(max_kbps, target_kbps * 2)
+        self.level_kbps = max(self.min_kbps, level)
+        self.low_since = self.very_low_since = None
+        if self.level_kbps != old and self.frame_kbit:
+            self.frame_kbit *= self.level_kbps / old
+        return self.level_kbps if self.level_kbps != old else None
+
     def on_encoded(self, size, key):
         """Every encoded frame, with its size in bytes. Key frames are left out of the running cost."""
         if key:

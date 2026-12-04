@@ -92,11 +92,12 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/rate_trim.py` | Keeps a VA encoder's real output at its target: corrects for the real frame rate and for pictures that overshoot (`test_rate_trim.py`) |
 | `trial/frame_gate.py` | Flow control for a VA encoder: leaves frames out before it instead of changing its bitrate, which restarts its rate control (`test_frame_gate.py`) |
 | `trial/refine.py` | Still screen: drops the capture's repeats, passes a few as refinement frames to sharpen the last picture, then sends nothing (`test_refine.py`) |
+| `trial/idle_boost.py` | A higher bitrate ceiling for flow control while the viewer gives no input (`test_idle_boost.py`) |
 | `trial/filler.py` | Takes the encoder's filler data (constant-bitrate padding) out of each frame before it is sent (`test_filler.py`) |
 | `trial/refine_bench.py` | What repeating a still picture into an encoder does to its quality, frame by frame, and whether a setting change restarts it |
 | `tools/still-test.mjs`, `trial/still_compare.py` | Still-screen test: page screenshots in a test Chrome at the host's pixels, the host's `grim` shot, PSNR and SSIM between them |
 | `tools/chroma-page.html` | A page of fine coloured detail that 4:2:0 cannot carry |
-| `tools/pan-page.html` | A photo-like picture panning at the display's rate, paused and played through a `cmd.txt` beside it (a stand-in for film) |
+| `tools/pan-page.html` | A photo-like picture panning at the display's rate, paused and played through a `cmd.txt` beside it (a stand-in for film); `?grain=1` adds grain that changes every frame, `?band=1` a black band for the input test |
 | `trial/link_watch.py` | What really leaves the network interface each second, and the shaper's queue, for tests on a capped link |
 | `tools/congestion-run.sh`, `congestion-test.mjs`, `congestion-report.mjs` | One run with the link capped mid-stream: sender, link and viewer logged each second, then lined up |
 | `trial/datagram_transport.py` | Video over WebTransport datagrams: QUIC server, packets with XOR parity, the `heliostat-steady` window (`test_datagram_fec.py`) |
@@ -237,6 +238,16 @@ the last change so the encoder sharpens the picture, and stops after a few (when
 after 3 s). Then nothing is sent until the screen changes; the host's report every second keeps the page's link
 alive. The sender also strips the encoder's filler data (`--no-strip-filler` keeps it). The host report's `refine`
 has the state and counts, `fillerKbps` what was stripped. Measurements: `docs/baseline.md`, "Still screen".
+
+Idle boost: on by default (`--no-idle-boost` turns it off; needs flow control, so `--no-adapt` turns it off too).
+After 5 s with no pointer, key, button or wheel input from a viewer (WebSocket or datagram), with the picture
+moving and flow control clear for 5 s, `idle_boost.py` raises flow control's ceiling to `--boost-bitrate` (default
+twice `--bitrate`) in one step. Input that goes on for 2 s (gaps under 1 s) ends it, and so does any flow control
+cut (the next try then waits 60 s, doubling); a single click or nudge does not, because ending it is an encoder
+restart whose key frame (about 400 KB) would land right behind the first input. `--boost-drop input` ends it on
+the first input instead, for comparison. The host report's `boost` has the state; the page's meter shows "boosted
+to". Measurements: `docs/baseline.md`, "Idle boost". `window.heliostat.measureInputDelay(count, settleMs)` waits
+`settleMs` before each probe, so each is the first input after an idle stretch.
 
 Unit tests: `python3 -m unittest discover -s trial -p "test_*.py"` from the repo's top folder runs all of them. Run
 it on the VM or the GPU container; on the Windows PC the files that need `aioquic` or `python3-gi` fail to load and

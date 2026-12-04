@@ -43,6 +43,7 @@ from portal_capture import CURSOR_HIDDEN  # noqa: E402
 import web_auth  # noqa: E402
 from flow_control import TICK_SECONDS, FlowControl  # noqa: E402
 from frame_gate import KEEPALIVE_GATED_MS, KEEPALIVE_MS, FrameGate  # noqa: E402
+from idle_boost import DROP_POLICIES, MOVING_SHARE, IdleBoost, flow_clear  # noqa: E402
 from key_frames import KeyFrames  # noqa: E402
 from rate_trim import MIN_FPS, WINDOW_SECONDS, RateTrim  # noqa: E402
 import resize  # noqa: E402
@@ -84,6 +85,7 @@ HEADER = struct.Struct("<BBHId")   # WebSocket binary messages: type (1 video, 2
 FLAG_KEY = 1
 MAX_PENDING_SENDS = 4
 KEY_WAIT_SECONDS = 2.0   # a key frame asked for this long ago and not seen is no longer waited for
+INPUT_KINDS = {"pointer", "move", "button", "wheel", "key"}   # what counts as the viewer's input (idle_boost.py)
 
 # A viewer's part of the pipeline. The capture part (pipewiresrc, the converter, a tee) is shared and kept between
 # viewers: capture_keeper.py.
@@ -179,6 +181,10 @@ class Session:
         self.gate = (FrameGate(args.bitrate, args.min_bitrate)
                      if self.flow and self.encoder == "va" and args.frame_gate else None)
         self.level_kbps = args.bitrate
+        # While the viewer gives no input, a higher ceiling for flow control (idle_boost.py). Needs flow control.
+        self.boost = (IdleBoost(args.bitrate, args.boost_bitrate, args.boost_drop)
+                      if self.flow and args.idle_boost and args.boost_bitrate > args.bitrate else None)
+        self.boost_decreases = 0
         self.keepalive_ms = KEEPALIVE_MS
         self.gate_dropped_seen = {"report": 0, "trim": 0}
         self.trim_wanted = self.encoder == "va" and args.bitrate_correction
@@ -447,6 +453,9 @@ class Session:
 
     def handle(self, message):
         kind = message.get("type")
+        if kind in INPUT_KINDS and self.boost:   # WebSocket and datagram input both come through here
+            with self.lock:
+                self.boost.on_input(time.monotonic())
         if kind == "alive":
             self.alive_seen = True
             return
@@ -736,14 +745,18 @@ class Session:
                 due = True   # a skip on a still screen: nothing reaches should_skip to ask (flow_control.py)
             if new:
                 self.target_kbps = new
+            ceiling = self.boost_tick(now) if self.boost else None
             if self.gate:
-                level = self.gate.update(self.target_kbps, time.monotonic(), self.flow.skipping)
+                if ceiling:
+                    level = self.gate.set_max(ceiling, self.target_kbps)
+                else:
+                    level = self.gate.update(self.target_kbps, time.monotonic(), self.flow.skipping)
                 if level:
                     self.level_kbps = level
                     self.set_encoder_bitrate()
                 keepalive = KEEPALIVE_GATED_MS if self.gate.gating else KEEPALIVE_MS
-            elif new:
-                self.level_kbps = new
+            elif new or ceiling:
+                self.level_kbps = self.target_kbps
                 self.set_encoder_bitrate()
         if due:
             GLib.idle_add(self.request_key_frame)
@@ -756,6 +769,24 @@ class Session:
             if level and self.args.log_bitrate:
                 print(f"bitrate: encoder level {level} kbit/s for a target of {self.target_kbps}", flush=True)
         return True
+
+    def boost_tick(self, now):
+        """Raise or lower flow control's ceiling as idle_boost.py decides. Called with the lock held. Returns the
+        new ceiling, or None."""
+        flow = self.flow
+        cut = flow.decreases != self.boost_decreases
+        self.boost_decreases = flow.decreases
+        moving = flow.sent_kbps(now) >= MOVING_SHARE * flow.target_kbps
+        ceiling = self.boost.update(now, flow_clear(flow, now), moving, flow.link_kbps, cut)
+        if ceiling is None:
+            return None
+        flow.max_kbps = ceiling
+        # Up: straight to the new ceiling, one restart (a ramp would leave frames out at the gate meanwhile).
+        flow.target_kbps = ceiling if self.boost.boosted else min(flow.target_kbps, ceiling)
+        self.target_kbps = flow.target_kbps
+        print(f"boost: ceiling {ceiling} kbit/s" + ("" if self.boost.boosted else f" (ended: {self.boost.last_end})"),
+              flush=True)
+        return ceiling
 
     def trim_rate(self):
         """Every two seconds: correct the figure the VA encoder is given so it sends what was asked."""
@@ -890,6 +921,9 @@ class Session:
         if self.flow:
             with self.lock:
                 stats["flow"] = self.flow.stats()
+        if self.boost:
+            with self.lock:
+                stats["boost"] = self.boost.stats(time.monotonic())
         if self.gate:
             with self.lock:
                 stats["encoderLevelKbps"] = self.level_kbps
@@ -1073,6 +1107,12 @@ def main():
                         help="take the encoder's filler data (padding to a constant bitrate) out before sending")
     parser.add_argument("--refine", action=argparse.BooleanOptionalAction, default=True,
                         help="send nothing while the screen is still, and sharpen the still picture (refine.py)")
+    parser.add_argument("--idle-boost", action=argparse.BooleanOptionalAction, default=True,
+                        help="while the viewer gives no input, let flow control go up to --boost-bitrate (idle_boost.py)")
+    parser.add_argument("--boost-bitrate", type=int, default=0,
+                        help="kbit/s; the ceiling while the viewer gives no input (default: twice --bitrate)")
+    parser.add_argument("--boost-drop", choices=DROP_POLICIES, default="sustained",
+                        help="what ends a boost: sustained input (default) or the first input")
     parser.add_argument("--log-bitrate", action="store_true", help="print every change of the encoder's figure")
     parser.add_argument("--stats-log", default="",
                         help="append each second's host figures to this file, one JSON object a line, for tests")
@@ -1120,6 +1160,7 @@ def main():
     parser.add_argument("--profile", default="constrained-baseline", help="H.264 profile to ask the encoder for")
     parser.add_argument("--x264", default="", help="extra encoder properties, for example 'threads=4'")
     args = parser.parse_args()
+    args.boost_bitrate = args.boost_bitrate or 2 * args.bitrate
     if args.codec == "hevc" and args.encoder != "va":
         parser.error("--codec hevc needs --encoder va")
     if args.insecure_http and not is_loopback(args.bind):
