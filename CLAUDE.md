@@ -695,6 +695,12 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
 - aioquic 1.9 made `on_persistent_congestion` an abstract method of its congestion control base. Without it the
   `heliostat-steady` window cannot be created, every WebTransport session fails, and the page silently falls back
   to the WebSocket (`datagram_transport.py` has it now).
+- aioquic puts every pending datagram that fits into the QUIC packet it is building (1200 bytes). A data packet
+  under about 140 bytes (a frame that small, such as a repeat of an unchanged picture, or the last piece of a larger
+  frame) went out in one packet with the frame's parity, so one lost packet took both and the frame could not be
+  rebuilt: at 3% loss in order that was about half of the frames given up, and the page's lost frames with no packet
+  at all (`lostWhole`) were 6 to 7 times what independent losses give. `send_frame` now transmits each datagram on
+  its own. While aioquic paces (after a burst such as a key frame) datagrams still wait and can share a packet.
 - Chrome accepts a WebTransport server only with a certificate it trusts, one named by hash in the page's
   `serverCertificateHashes` (our page does not use that), or any certificate when Chrome is started with
   `--webtransport-developer-mode`. `--ignore-certificate-errors-spki-list` and even `--ignore-certificate-errors`

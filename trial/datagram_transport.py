@@ -10,7 +10,9 @@ Pieces:
   sign-in still guards the stream (WebTransport does not send cookies).
 - `packetize()`: splits one encoded frame into datagrams and adds XOR parity packets. Packets are spread over
   interleaved groups (packet i is in group i % groups), so a burst of consecutive losses lands in different groups;
-  each group's parity rebuilds one missing packet of that group.
+  each group's parity rebuilds one missing packet of that group. Key frames get one parity packet per KEY_GROUP_SIZE
+  data packets, other frames one per GROUP_SIZE (`parity_group()`). The page reads the group count from each packet,
+  so the sender alone decides how much parity a frame gets.
 
 Datagram layout (little-endian), every packet:
     u8  kind         2 = frame data, 3 = parity
@@ -91,13 +93,28 @@ register_congestion_control("heliostat-steady", SteadyWindow)
 HEADER = struct.Struct("<BBIHHHId")
 PAYLOAD = 1000          # bytes of frame per datagram; with headers this stays under Chrome's datagram size limit
 GROUP_SIZE = 5          # data packets per parity packet (20% overhead)
+# Key frames: one parity packet per two data packets (50%). A frame the page gives up waits for a key frame, and a key
+# frame is dozens of packets: at 3% loss in order about a third of them were lost with GROUP_SIZE, a fifth with this
+# (docs/baseline.md, "Key frame parity and one datagram per QUIC packet"). Key frames are rare on a clean link, so it
+# costs little there; on a lossy link, where every lost frame asks for one, it adds a tenth to a sixth to the wire.
+KEY_GROUP_SIZE = 2
+SMALL_PACKET = 150      # bytes of frame; a data packet this small fits in one QUIC packet beside a parity packet
+RECENT_FRAMES = 4096    # frames remembered per session, to count which kind the page gave up
 KIND_DATA, KIND_PARITY, KIND_ACK, KIND_LOST, KIND_INPUT, KIND_INPUT_ACK, KIND_DONE = 2, 3, 4, 5, 6, 7, 8
 INPUT_ACK = struct.Struct("<BIII")
 TOKEN_SECONDS = 30
 
 
-def packetize(frame_id, frame, key, timestamp_us, group_size=GROUP_SIZE):
-    """Split one encoded frame into data datagrams plus interleaved XOR parity datagrams."""
+def parity_group(key):
+    """Data packets per parity packet for a frame."""
+    return KEY_GROUP_SIZE if key else GROUP_SIZE
+
+
+def packetize(frame_id, frame, key, timestamp_us, group_size=None):
+    """Split one encoded frame into data datagrams plus interleaved XOR parity datagrams. group_size: data packets per
+    parity packet; by default parity_group(key)."""
+    if group_size is None:
+        group_size = parity_group(key)
     data_count = max(1, -(-len(frame) // PAYLOAD))
     groups = max(1, -(-data_count // group_size))
     flags = 1 if key else 0
@@ -153,16 +170,37 @@ class DatagramSession:
         self.sent_packets = 0
         self.input = InputReceiver(owner.handle)
         self.input_datagrams = 0
+        # Which frames the page gave up, by kind, and what the error correction costs: for the sender's report.
+        self.sent_frames = {}       # frame id -> (key frame, data packets), for the last RECENT_FRAMES frames
+        self.lost_key = self.lost_delta = 0
+        self.lost_delta_packets = self.delta_frames = self.delta_packets = 0
+        self.data_packets = self.parity_packets = 0
+        self.small_last = 0         # frames whose last data packet could have shared a QUIC packet with a parity packet
 
     def send_frame(self, frame_id, frame, key, timestamp_us):
         """Call on the event loop thread."""
         if self.closed:
             return
+        data_count = max(1, -(-len(frame) // PAYLOAD))
+        self.sent_frames[frame_id] = (key, data_count)
+        self.sent_frames.pop(frame_id - RECENT_FRAMES, None)
+        self.small_last += len(frame) - (data_count - 1) * PAYLOAD < SMALL_PACKET
+        if not key:
+            self.delta_frames += 1
+            self.delta_packets += data_count
         try:
             for packet in packetize(frame_id, frame, key, timestamp_us):
                 self.protocol.h3.send_datagram(self.stream_id, packet)
                 self.sent_packets += 1
-            self.protocol.transmit()
+                if packet[0] == KIND_DATA:
+                    self.data_packets += 1
+                else:
+                    self.parity_packets += 1
+                # Each datagram in a QUIC packet of its own. aioquic fills a packet with as many pending datagrams
+                # as fit (1200 bytes), so a data packet of under about 140 bytes (a frame that small, such as a
+                # repeat of an unchanged picture, or the last piece of a larger one) went out in one packet with the
+                # frame's parity, and one lost packet lost both: the frame could not be rebuilt.
+                self.protocol.transmit()
         except Exception as error:  # connection gone between the check and the send
             print(f"datagrams: send failed: {error}", flush=True)
             self.close()
@@ -185,6 +223,9 @@ class DatagramSession:
         loss = getattr(quic, "_loss", None)
         cc = getattr(loss, "_cc", None)
         out = {"sentPackets": self.sent_packets, "inputDatagrams": self.input_datagrams,
+               "dataPackets": self.data_packets, "parityPackets": self.parity_packets,
+               "lostKey": self.lost_key, "lostDelta": self.lost_delta, "lostDeltaPackets": self.lost_delta_packets,
+               "deltaFrames": self.delta_frames, "deltaPackets": self.delta_packets, "smallLast": self.small_last,
                "pending": len(getattr(quic, "_datagrams_pending", ())),
                "rttMs": round(getattr(loss, "_rtt_smoothed", 0) * 1000, 1),
                "rttLatestMs": round(getattr(loss, "_rtt_latest", 0) * 1000, 1),
@@ -232,6 +273,13 @@ class DatagramSession:
         if kind == KIND_ACK:
             self.owner.on_datagram_ack(frame_id)
         elif kind == KIND_LOST:
+            sent = self.sent_frames.pop(frame_id, None)
+            if sent is not None:
+                if sent[0]:
+                    self.lost_key += 1
+                else:
+                    self.lost_delta += 1
+                    self.lost_delta_packets += sent[1]
             self.owner.on_datagram_lost(frame_id)
         elif kind == KIND_DONE:
             self.owner.on_datagram_done(frame_id)

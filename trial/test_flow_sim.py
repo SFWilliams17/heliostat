@@ -40,20 +40,21 @@ class Link:
         self.free_at = 0.0
         self.random = random.Random(seed)
 
-    def send(self, now, size):
+    def send(self, now, size, key=False):
         """Returns when the whole frame has arrived at the page (or would have), and whether it was lost."""
         video_kbps = max(50, self.kbps - SOUND_KBPS)
         start = max(now, self.free_at)
         self.free_at = start + size * WIRE_TIMES * 8 / (video_kbps * 1000)
-        return self.free_at + self.delay + max(0.0, self.random.gauss(0, self.jitter)), self.frame_lost(size)
+        return self.free_at + self.delay + max(0.0, self.random.gauss(0, self.jitter)), self.frame_lost(size, key)
 
-    def frame_lost(self, size):
+    def frame_lost(self, size, key=False):
         """loss is per packet. As datagram_transport.py sends them: 1000 bytes a packet, one XOR parity packet for
-        each group of up to 5, interleaved; a frame is lost when a group loses two of its packets."""
+        each group of up to 5 (2 in a key frame), interleaved; a frame is lost when a group loses two of its
+        packets."""
         if not self.loss:
             return False
         data = max(1, -(-size // 1000))
-        groups = max(1, -(-data // 5))
+        groups = max(1, -(-data // (2 if key else 5)))
         for g in range(groups):
             members = len(range(g, data, groups)) + 1
             if sum(self.random.random() < self.loss for _ in range(members)) > 1:
@@ -111,7 +112,7 @@ class Run:
             self.force_key = True
         self.count(now, "sent", size * 8 / 1000)
         self.count(now, "keys", int(key))
-        arrived, lost = self.link.send(now, size)
+        arrived, lost = self.link.send(now, size, key)
         self.count(now, "queue", self.link.free_at - now)
         self.events.append((arrived, "arrive", self.frame_id, key, lost))
 

@@ -111,6 +111,13 @@ the page's protocol).
 
 - Payoff: medium on bad links. Effort: medium.
 - Files: `trial/datagram_transport.py`, `trial/datagram.js`, `trial/sender_ws.py`.
+- Status (3 Dec 2026): first step done, sender only (`docs/baseline.md`, "Key frame parity and one datagram per QUIC
+  packet"). Key frames get one parity packet per two data packets, and each datagram now goes in a QUIC packet of
+  its own: aioquic had been packing a small data packet with its frame's parity, so one loss took both. On
+  `bad-inorder` frames given up fell to a third and frozen time from about 39 s to 11 to 16 s in 2 minutes; a clean
+  link costs about 1.5% more on the wire. Most frames given up there were ordinary frames, not key frames. Next:
+  fewer key frames needed after a loss (frames that refer only to frames the page confirmed), acknowledging each
+  frame on arrival, or a code with two parity packets per group (page changes; the `main` branch has Reed-Solomon).
 
 ## 6. A second GPU vendor
 
