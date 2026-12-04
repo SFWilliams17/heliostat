@@ -36,12 +36,12 @@ a clipboard is mandatory.
   encoder (Runs 23 to 25).
 - Hyprland no longer crashes when a viewer disconnects. The crash showed in Runs 16, 24 and 25; Run 27 found the
   cause. The sender keeps one screen cast for its whole life, so a disconnect never ends one, and since 3 Dec 2026
-  the live desktop runs Hyprland 0.57.2, which has the upstream fix (0 crashes in 100 cycles that ended a cast each
+  480's main desktop runs Hyprland 0.57.2, which has the upstream fix (0 crashes in 100 cycles that ended a cast each
   time). After a crash from any other cause a connected viewer has a picture again in about 8 s (Run 30).
 - Clipboard, text both ways, up to 1 MiB each way (Run 28, 2 Dec 2026). On by default.
 - Local cursor (Run 29, 2 Dec 2026): the browser draws the pointer, so it moves with no network delay. Built but off
-  by default, and it needs Hyprland started with the cursor plane (`AQ_HEADLESS_CURSOR_PLANE=1`). The live desktop on
-  480 starts with `AQ_HEADLESS_CURSOR_PLANE=0`, so there the cursor stays in the video.
+  by default, and it needs Hyprland started with the cursor plane (`AQ_HEADLESS_CURSOR_PLANE=1`). 480's main desktop
+  starts with `AQ_HEADLESS_CURSOR_PLANE=0`, so there the cursor stays in the video.
 - The host's screen follows the viewer's window, so the picture is shown pixel for pixel (3 Dec 2026, `baseline.md`,
   "Screen size follows the window"): about 0.47 s from the window's last change to the sharp picture, 0.4 s of it
   the page waiting for the window to settle. Built and measured on a test container, but off on 480: 480's

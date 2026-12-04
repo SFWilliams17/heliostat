@@ -58,7 +58,7 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/portal_capture.py` | Screen capture through the desktop portal (Hyprland, GNOME, KDE). The sender's default. |
 | `trial/capture_keeper.py` | One screen cast for the sender's whole life, shared by every viewer; each viewer adds its own encoder (`test_capture_keeper.py`) |
 | `trial/cast_cycles.py`, `trial/cast_exit_test.sh` | Count desktop crashes over many viewer connects and disconnects, and over many sender stops |
-| `trial/crash_recovery.py` | Crashes the live desktop under a connected viewer and times how long until it has video again |
+| `trial/crash_recovery.py` | Crashes 480's main desktop under a connected viewer and times how long until it has video again |
 | `trial/idle_cost.py` | CPU of the sender, the desktop and the capture services, and GPU load, over a stretch of time |
 | `trial/web_auth.py` | HTTPS (self-signed or supplied certificate) and the password sign-in for the sender |
 | `trial/auth_test.py` | Checks every sign-in and socket rule against a running sender |
@@ -72,9 +72,9 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/cursor.py` | Local cursor, host side: watches Hyprland's cursor, finds its picture (two screenshots, with and without the cursor, checked against the cursor theme) and sends the page shape and position messages (`test_cursor.py`) |
 | `trial/cursor.js` | The page's side: the picture becomes the video's CSS cursor; with the mouse locked it is drawn over the video at a predicted position; the cursor measurements |
 | `tools/cursor-test.mjs` | Checks the local cursor in a test Chrome: shapes, scaling, distance from the host's pointer, shape change time, locked mouse, and the old mode |
-| `trial/deploy/cursor-desktop/` | Scripts for a second, private Hyprland on 480 (own socket, own D-Bus session, cursor plane on), to test without touching the live desktop |
-| `patches/` | Patches we carry for other projects (aquamarine: Hyprland headless on a render device, and a cursor plane for the headless output; PipeWire 1.4: pipewiresrc follows a format change); `aquamarine-0.16-*` for the live 0.57.2, the unnumbered ones for 0.11.0 (0.55.2) |
-| `trial/deploy/hypr-057/` | Hyprland 0.57.2 for container 480: `build.sh` (every component from source into `/opt/hypr-057`), the live unit, Lua config and portal drop-in, `hyprland-switch`, and the scripts for a private test desktop and its benchmarks |
+| `trial/deploy/cursor-desktop/` | Scripts for a second, private Hyprland on 480 (own socket, own D-Bus session, cursor plane on), to test without touching 480's main desktop |
+| `patches/` | Patches we carry for other projects (aquamarine: Hyprland headless on a render device, and a cursor plane for the headless output; PipeWire 1.4: pipewiresrc follows a format change); `aquamarine-0.16-*` for 480's 0.57.2, the unnumbered ones for 0.11.0 (0.55.2) |
+| `trial/deploy/hypr-057/` | Hyprland 0.57.2 for container 480: `build.sh` (every component from source into `/opt/hypr-057`), the main unit, Lua config and portal drop-in, `hyprland-switch`, and the scripts for a private test desktop and its benchmarks |
 | `trial/resize.py` | Screen size follows the viewer's window, host side: which viewer's size is in force, the limits, Hyprland's IPC for 0.55 and 0.57 (`test_resize.py`) |
 | `trial/resize.js` | The page's side: reports its video area in device pixels, shows the picture pixel for pixel when it is this window's size, times each change |
 | `tools/resize-test.mjs` | Screen size end to end in a test Chrome: time to a picture at the new size, frame gaps, keys and pointer during a change, CPU, two viewers, sharpness against `grim` |
@@ -117,7 +117,7 @@ Set by the owner on 29 Nov 2026, "for now":
 | `docs/baseline.md` | Measurements. Every optimization adds a before and after number here. |
 | `docs/components.md` | The newest release of each component, against what Arch and Debian 13 package and what the Arch host runs |
 | `trial/deploy/arch/` | The Arch host, container 9806: `rebuild.sh` makes it from the template in one command, `setup.sh` installs and builds everything on it, `compare.sh` measures two hosts back to back |
-| `trial/deploy/hypr-057/` | Hyprland 0.57.2 built from source on Debian 13 (480), its Lua config and live unit |
+| `trial/deploy/hypr-057/` | Hyprland 0.57.2 built from source on Debian 13 (480), its Lua config and main unit |
 | `tools/reference/` | Script for the Sunshine-to-Moonlight reference measurement |
 
 ## Run the trial
@@ -179,7 +179,7 @@ delay. With "Lock mouse (raw)" the page draws the picture itself at the host's r
 since. It needs Hyprland started with `AQ_HEADLESS_CURSOR_PLANE=1` and the aquamarine build with
 `patches/aquamarine-headless-cursor-plane.patch`; without those the cursor stays in the video and the page gets
 "hidden". A screen cast has one cursor mode for its whole life, so local-cursor viewers share a second kept
-cast beside the usual one (`capture_keeper.py`); it opens when the first of them comes. The live desktop (0.57.2) has the
+cast beside the usual one (`capture_keeper.py`); it opens when the first of them comes. 480's main desktop (0.57.2) has the
 patch but starts with `AQ_HEADLESS_CURSOR_PLANE=0`, so the cursor stays in the video there. `window.heliostat.measureCursorDistance()` and
 `measureShapeChange()` are the measurements (Run 29); "Measure input delay" only works with the cursor in the video.
 
@@ -260,6 +260,15 @@ CPUs, 8 GB RAM, 40 GB disk, no GPU. It is separate from the `fleet-*` VMs, which
   used for the reference measurement. Sunshine's test login is in `~/.config/heliostat-dev-creds` in the VM. Do not
   print it.
 
+## Containers are on demand (owner, 3 Dec 2026)
+
+No VM or container for Heliostat is permanent, and none is live: nothing and nobody depends on one being up. Start
+the ones a task needs, stop them when the task is done (`ssh proxmini pct shutdown <id>`, `Stop-VM`), and leave
+`onboot 0`. A service inside one (the sender, the desktop, the certificate timer) runs only while its container is
+up. "Main desktop" and "the sender service" below mean the ones that start with container 480, not a service in
+use. Before stopping a container someone else may be using (another session's test unit, a shaper), check its
+running units first.
+
 ## GPU test container (proxmini)
 
 For anything that needs a GPU, use container 480 `heliostat-gpu` on the owner's Proxmox host `proxmini`, or a test
@@ -306,8 +315,9 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 - Since 30 Nov 2026 (owner's choice after Run 22) it sends HEVC (`--codec hevc`) to any Chrome that can decode it and
   H.264 to the rest; `?codec=h264` on the page asks for H.264. The H.264-only versions of the unit, `sender_ws.py` and
   `webcodecs.html` are kept beside them as `.h264`.
-- The sender reads its sessions file only at start, so a session made from outside (for a test Chrome) needs a
-  restart before it works. Use a separate `--config-dir` (`~dev/.config/heliostat-test`) for test senders instead.
+- The sender rereads its sessions file and password within a second of a change, so a session made from outside
+  (for a test Chrome) works without a restart. Test senders still use a separate `--config-dir`
+  (`~dev/.config/heliostat-test`), so a test never signs anyone else out.
 - The certificate is Let's Encrypt via `tailscale cert`, in `~dev/.config/heliostat/tls/tailnet.{crt,key}`.
   `heliostat-cert.timer` renews it daily if needed and restarts the sender when it changes. `dev` is Tailscale's
   operator, which allows that without root.
@@ -330,7 +340,7 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   `cls_matchall` and `sch_ingress` loaded on proxmini (unload them after too). Shaping
   slows everything to and from 480, SSH included, so tell any other session using 480 first.
 - Run `netem.sh status` before measuring anything on 480: on 3 Dec a shaper (`delay 15ms rate 20Mbit`) was found
-  left on eth0 by an earlier session, adding 15 ms to everything including the live service.
+  left on eth0 by an earlier session, adding 15 ms to everything including the sender service.
 - Only `slow` (4 Mbit/s) and `tight` (1.5 Mbit/s) limit bandwidth. `netem.sh squeeze <rate> [before] [hold] [after]`
   caps the rate in the middle of a stream and lifts it again, keeping the queue across each change (a netem change
   that names no rate keeps the old one, so "no cap" is `rate 1gbit`). netem's queue here holds 1000 packets and
@@ -345,7 +355,7 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   script), with `RATE=profile:<name>` for a whole run under one `netem.sh` profile, and `TRIAL` naming the copy of
   `trial/` to run, so before and after can run back to back from two copies. Full-screen YouTube in Firefox on a
   test container needs the film page and Firefox set up as on 480 ("Real video on the desktop").
-- `tools/net-profiles.sh` takes `TRIAL`, `UNIT`, `PORT` and `CONFIG` to use another copy of `trial/` than the live one.
+- `tools/net-profiles.sh` takes `TRIAL`, `UNIT`, `PORT` and `CONFIG` to use another copy of `trial/` than the one in `~/trial`.
 - `tools/net-profiles.sh` runs profiles in two or more modes (`MODES="--no-datagrams|--datagrams"`, default flow
   control off and on) against a test sender on 8084 (a transient user
   unit `heliostat-test`, so SSH returns at once), each scored by `tools/net-test.mjs` in a test Chrome with a session
@@ -357,7 +367,7 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
 
 - 480 has `firefox-esr`, `grim` (screenshots), `wtype` and `wlrctl` (Debian packages, 30 Nov 2026). Start Firefox
   through Hyprland: `hyprctl dispatch exec "firefox-esr --profile <dir> --kiosk <url>"`, with
-  `HYPRLAND_INSTANCE_SIGNATURE` set to the live instance (the one `hyprctl monitors` answers on; it changes when
+  `HYPRLAND_INSTANCE_SIGNATURE` set to the running instance (the one `hyprctl monitors` answers on; it changes when
   Hyprland restarts). A `user.js` in the profile with `media.autoplay.default` 0 lets YouTube play by itself.
 - YouTube refuses an embed URL opened on its own (error 153). For full-screen video, serve a one-line page on
   127.0.0.1 holding a 100vw x 100vh iframe of `youtube.com/embed/<id>?autoplay=1&mute=1`; in kiosk mode neither
@@ -519,7 +529,7 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
   patched aquamarine 0.11.0 built into `/opt/aq-rn`: a 1920x1080 headless output drawn by radeonsi, `grim` working, and
   a portal screen cast delivering DMA-BUF frames to `vah264enc` at about 58 fps. The full setup (unit
   `hyprland-headless.service`, `~/.config/hypr/hyprland-rn.conf`, `xdph.conf` with a picker script that chooses the
-  first screen, `~/.local/bin/hyprland-add-headless-output`) is in the container. Since 3 Dec 2026 the live desktop
+  first screen, `~/.local/bin/hyprland-add-headless-output`) is in the container. Since 3 Dec 2026 480's main desktop
   is 0.57.2 with the same patch ported to aquamarine 0.16 (`patches/aquamarine-0.16-*`); `/opt/aq-rn` is the way
   back. Details that matter:
   - Run a copy of the binary (`/opt/aq-rn/bin/Hyprland`): `/usr/bin/Hyprland` has `cap_sys_nice`, so the loader
@@ -535,7 +545,7 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
   uses a null pointer (`~CGLRenderbuffer`). It is a race, about 1 in 50 viewer disconnects here. Hyprland 0.56.0 and
   later have the fix (PR 15167, a null check); no 0.55.x has it, and 0.53 and 0.54 never had the bug. Debian 13
   backports still ships 0.55.2; Debian testing and Arch have 0.57.2 (2 Dec 2026). The portal 1.5.0 cancels the
-  waiting request when a cast ends, but not when buffers are freed by a reconnect or a suspend. The live desktop is
+  waiting request when a cast ends, but not when buffers are freed by a reconnect or a suspend. 480's main desktop is
   0.57.2 since 3 Dec 2026, which has the fix (0 crashes in 100 cast-per-viewer cycles); the rules below stay, since
   they cost nothing and the way back is 0.55.2.
 - So the sender never ends a cast because a viewer left. `capture_keeper.py` opens one cast when the first viewer
@@ -563,7 +573,7 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
   crash out: it opens a new cast when the portal is back and a connected viewer gets its picture again without
   reconnecting. Since 3 Dec 2026 it also opens the virtual keyboard and pointer and the cursor watcher again on the
   new desktop (before, the picture came back and input did not; requests on the dead connection vanish without an
-  error). `trial/crash_recovery.py` measures it (each run crashes the live desktop; it times only the picture).
+  error). `trial/crash_recovery.py` measures it (each run crashes 480's main desktop; it times only the picture).
 - When the sender exits it still ends the cast: it pauses, waits 0.3 s, then frees the buffers. 50 stops and kills in
   a row did not crash Hyprland (`trial/cast_exit_test.sh`). Restarting the sender is therefore safe; ending a cast in
   any other order is not.
@@ -595,11 +605,11 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
 - With the cursor plane the desktop redraws less: a moving pointer no longer repaints the screen, so the capture
   delivers about 87 frames a second instead of 120 while the pointer circles over a running clock, and about 62
   on a still screen (repeats of the same picture: each cursor move commits the output). `AQ_HEADLESS_CURSOR_PLANE=2` asks for a frame on every move and gives 120 again.
-- A second Hyprland beside the live one must not reach `systemctl` or `dbus-update-activation-environment`: Hyprland
+- A second Hyprland beside the main one must not reach `systemctl` or `dbus-update-activation-environment`: Hyprland
   imports `WAYLAND_DISPLAY`, `DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` into the user's systemd environment at
   start, `HYPRLAND_NO_SD_VARS=1` does not stop it, and every user unit started afterwards points at the wrong
   desktop. `trial/deploy/cursor-desktop/private-start.sh` puts do-nothing stand-ins first in its `PATH`. Tools that
-  take "the newest instance" in `$XDG_RUNTIME_DIR/hypr` pick the wrong one too: the live instance is the one whose
+  take "the newest instance" in `$XDG_RUNTIME_DIR/hypr` pick the wrong one too: the running instance is the one whose
   `hyprland.lock` names `wayland-1`.
 - A test Chrome reaching a container over the LAN with a self-signed certificate needs
   `--webtransport-developer-mode` for the datagrams: `--ignore-certificate-errors` and
@@ -659,7 +669,7 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
 - Debian's `libseat.pc` adds `-L/usr/lib/x86_64-linux-gnu`, so a CMake build in a private prefix links Debian's older
   libinput and xkbcommon instead of the prefix's. `build.sh` names the libraries outright (`pkgcfg_lib_deps_*`).
 - Hyprland's lock files in `$XDG_RUNTIME_DIR/hypr/*/hyprland.lock` stay behind after a crash, so several can name
-  `wayland-1`. The live instance is the one whose process (line 1 of the lock) is alive; `hyprland-switch` checks that.
+  `wayland-1`. The running instance is the one whose process (line 1 of the lock) is alive; `hyprland-switch` checks that.
 - Git Bash rewrites `/home/...` in environment variables passed to Windows programs such as Node; run Node tools that
   take a host path in a variable (`HOST_TRIAL`) from PowerShell, or put `MSYS2_ENV_CONV_EXCL=HOST_TRIAL
   MSYS_NO_PATHCONV=1` before the command. A test Chrome profile keeps its session cookie, so a
@@ -745,7 +755,7 @@ group, not Debian's 992), `onboot 0`, tag `heliostat`, no Tailscale. Heliostat h
 - Changing `min-qp` or `max-qp` on a running VA encoder does nothing; changing `qpp` or `rate-control` starts a new
   sequence with a key frame. So a still screen cannot be given a lower quantizer without paying for a key frame.
 - In benchmarks, `vapostproc` uploading system-memory I420 into VA memory gives the encoders broken chroma (9 dB);
-  `videoconvert ! video/x-raw,format=NV12` before the encoder works (`refine_bench.py`). The live path (DMA-BUF from
+  `videoconvert ! video/x-raw,format=NV12` before the encoder works (`refine_bench.py`). The sender's own path (DMA-BUF from
   the capture through `vapostproc`) is not affected.
 - `rate_trim.py`'s pace goes back to 1 in any 2 s window under 20 fps, and every change of it restarts the encoder
   (about a second of starved picture and a 300 to 480 KB key frame). With refinement on, the sender ignores still
