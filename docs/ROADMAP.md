@@ -131,11 +131,16 @@ other encoders.
 
 ## 7. Measure Wolf
 
-Gaming waits until Heliostat measures better than Wolf on the same host and link (`README.md`). No Wolf measurement
-exists.
+Gaming waits until Heliostat measures better than Wolf on the same host and link (`README.md`).
 
+- Status (4 Dec 2026): Wolf runs in container 9807 `heliostat-wolf` (privileged, Docker, render node only, no
+  gamepads) and streams to Moonlight on the PC; `tools/screen-delay.mjs` measures both clients the same way. First
+  result (`baseline.md`, "Wolf against Heliostat"): Heliostat's median is lower (23 against 31 ms), the 95th
+  percentile about level (52 against 49 ms). Not conclusive: the observer sees the window only about 47 times a
+  second, and Wolf's median moved from 23 to 36 ms between rounds. Left: a finer observer (a camera, or a capture
+  that keeps up with 120 Hz), more rounds, and the frame rate, dropped frames and picture parts of the bar.
+- The test drives the PC's real mouse, so it runs only when the owner is away from the PC.
 - Payoff: none for desktop work; it unlocks gaming features (gamepads, for one).
-- Effort: medium. Wolf runs in Docker and needs more than container 480 has, so the owner decides where it runs.
 
 ## 8. 4:4:4 chroma for text
 

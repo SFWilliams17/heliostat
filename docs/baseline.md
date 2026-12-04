@@ -2720,3 +2720,49 @@ What is still not good:
   `main` branch has Reed-Solomon) would help; both change the page.
 - Jitter alone (in order, no loss) lost 12 frames in 60 s, all with no packet arriving, at 0.2% QUIC loss. Not
   explained.
+
+## Wolf against Heliostat, input to screen (proxmini 9807 and 9804, this PC), 4 Dec 2026
+
+The first measurement for the gaming bar (`README.md`). Both on proxmini's Radeon 780M, both 1920x1080 at 120 fps,
+HEVC at 16 Mbit/s, over the LAN to this PC (RX 5700 XT, 2560x1440 at 144 Hz, Chrome 158, Moonlight 6.1.0).
+
+- Wolf: container 9807 `heliostat-wolf` (CLAUDE.md, "Wolf container"), `ghcr.io/games-on-whales/wolf:stable` with its
+  default encoder settings, streaming its Firefox app (a still page) to Moonlight in a 1920x1080 window with
+  `--absolute-mouse --no-vsync --no-frame-pacing`. Moonlight's overlay showed 119.88 fps from the network, 1 ms
+  network latency, no dropped frames.
+- Heliostat: container 9804, Hyprland 0.55.2 at 120 Hz, the merged `docs/readme` code, `--encoder va --codec hevc
+  --bitrate 16000 --resize off`, HTTPS with datagrams, a still terminal on screen; a test Chrome with the page area
+  sized to 1920x1080.
+- Method: `tools/screen-delay.mjs`. The PC's real mouse moves (SendInput) from spot A to spot B in the client window,
+  and an observer Chrome captures that window and times the first picture where the square at B changed (the host's
+  cursor). Clocks are lined up to within 0.3 to 0.8 ms. Both clients go through the same input path on the PC and
+  the same capture, so "input to screen" covers the client's input handling, the network both ways, the host and
+  the client's decode and draw, up to handing the picture to Windows.
+- Limit: the window capture delivers about 47 pictures a second for either client (checked with a track reader as
+  well as the video element), so each figure carries 0 to 21 ms of the capture's own timing, about 10 ms on average,
+  for both alike. Medians and means over many moves compare fairly; single moves and the 95th percentile are
+  blurred, and every figure reads high by about that average.
+
+Four rounds of 40 moves, alternated (Wolf first in each round); a move counts if its change came 0 to 500 ms after it:
+
+| | Wolf to Moonlight | Heliostat in Chrome |
+|---|---|---|
+| Moves counted (missed, invalid) | 155 (3, 2) | 156 (4, 0) |
+| Median | 30.9 ms | 23.2 ms |
+| Mean | 30.7 ms | 25.6 ms |
+| 95th percentile | 49.3 ms | 52.3 ms |
+| Lowest, highest | 7.8, 57.8 ms | 6.5, 133.7 ms |
+| Median per round | 22.9, 25.1, 36.4, 33.4 ms | 22.2, 24.9, 24.2, 21.0 ms |
+
+Wolf's two "invalid" moves were a change 21 ms before the move (something else changed in the square) and one seen
+927 ms after it. What it says: Heliostat's median and mean are lower, by 5 to 8 ms over all moves, and its 95th
+percentile is about level with Wolf's. In the first two rounds the two were level (medians 23 and 25 ms each); in
+the last two Wolf's median rose to 33 to 36 ms, and the cause was not found (Moonlight's window losing focus to the
+test's Chrome windows is one guess). A second set with Heliostat first in each round was stopped after three rounds,
+because the test takes over the PC's mouse and the owner needed the PC. The owner may have used the mouse during
+those rounds, so they are not pooled: medians per round Heliostat 23.8, 25.4, 22.3 ms, Wolf 34.3, 25.0, 33.1 ms, the
+same pattern as the first set. The bar
+asks for lower median and 95th percentile: not shown yet.
+
+Next: a finer observer (a high-speed camera, or a capture that keeps up with 120 Hz), more rounds at a time when
+the PC is free, and the frame rate, dropped frames and picture quality at the same bitrate.

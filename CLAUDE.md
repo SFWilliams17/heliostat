@@ -123,6 +123,7 @@ Set by the owner on 29 Nov 2026, "for now":
 | `trial/deploy/arch/` | The Arch host, container 9806: `rebuild.sh` makes it from the template in one command, `setup.sh` installs and builds everything on it, `compare.sh` measures two hosts back to back |
 | `trial/deploy/hypr-057/` | Hyprland 0.57.2 built from source on Debian 13 (480), its Lua config and main unit |
 | `tools/reference/` | Script for the Sunshine-to-Moonlight reference measurement |
+| `tools/screen-delay.mjs`, `tools/win-input.ps1` | Input to screen for any client window: moves the PC's real mouse with SendInput and times the change in a capture of the window. Measures Heliostat in Chrome and Wolf in Moonlight the same way |
 
 ## Run the trial
 
@@ -388,6 +389,36 @@ Container 480 is on the owner's tailnet as `heliostat-gpu` (100.64.0.10). Helios
   `f` through `wtype` nor a double-click through `wlrctl` made the watch page's player go full screen.
 - Check the video is still playing before trusting a run (two `grim` shots a second apart differ, `pgrep firefox`):
   a Hyprland crash takes Firefox with it and the desktop falls back to the foot terminal's clock (57 fps).
+
+## Wolf container (9807 `heliostat-wolf`)
+
+For the gaming bar (`README.md`): Wolf streaming to Moonlight on the same host, GPU and link as Heliostat. Made on
+4 Dec 2026 (owner's choice: Wolf without gamepads first). Wolf is MIT licensed.
+
+- A privileged container (Wolf runs its apps as Docker containers and does not support unprivileged LXC), `nesting=1`,
+  Debian 13, 6 cores, 6 GB, 32 GB on `local-zfs`, DHCP on `vmbr0`, `onboot 0`, tag `heliostat`. Only the render node
+  is passed in: `dev0: /dev/dri/renderD128,gid=993` (in a privileged container the host's `render` gid). No
+  `/dev/uinput` or `/dev/uhid`, so no gamepads; mouse and keyboard work without them. Nothing on proxmini itself was
+  changed for it. Proxmini has `/dev/uinput` and `/dev/uhid` already; passing them in (for gamepads) is the owner's
+  call, since a virtual device made there is visible to the host.
+- Connect: `ssh -F C:/Hyper-V/heliostat-dev/ssh_config heliostat-wolf` (root, the same key; LAN address by DHCP).
+  Start and stop with `ssh proxmini pct start 9807` and `pct shutdown 9807`.
+- Docker from Debian (`docker.io`). Wolf is the container `wolf`, made with
+  `docker run -d --name wolf --network=host -e WOLF_RENDER_NODE=/dev/dri/renderD128 -v /etc/wolf:/etc/wolf:rw -v /var/run/docker.sock:/var/run/docker.sock:rw --device /dev/dri/ ghcr.io/games-on-whales/wolf:stable`;
+  after the container starts again, `docker start wolf`. Its config is `/etc/wolf/cfg/config.toml` (Wolf's default
+  beside it as `.orig`), with Wolf's Firefox app copied into the first profile so Moonlight lists it.
+- Wolf's own encoder settings on the 780M (its defaults): `vah265enc`/`vah264enc` in constant bitrate with
+  `cpb-size` from its VBV buffer setting, `min-qp=20`, `target-usage=6`, slices, no B-frames, one reference frame, key frame
+  every 1024; a fixed bitrate for the whole stream.
+- Moonlight 6.1.0 on this PC is paired with it. To pair again: `Moonlight.exe pair <address> --pin 1234`, then Wolf
+  logs a line "Insert pin at http://<address>:47989/pin/#<secret>"; POST `{"pin": "1234", "secret": "<secret>"}` to
+  `/pin/` there.
+- Stream as for the measurements: `"C:\Program Files\Moonlight Game Streaming\Moonlight.exe" stream <address> Firefox
+  --resolution 1920x1080 --fps 120 --bitrate 16000 --video-codec HEVC --display-mode windowed --absolute-mouse
+  --no-vsync --no-frame-pacing`. The window is titled "Wolf - Moonlight"; `--performance-overlay` adds Moonlight's
+  figures (it showed 119.88 fps from the network). The first start of an app pulls its image (Firefox: 1.9 GB).
+- `tools/screen-delay.mjs` measures it (`moonlight "Wolf - Moonlight"`) and Heliostat (`heliostat <url> <password-file>
+  <spki>`) the same way. It moves the PC's real mouse: nobody may touch the mouse while it runs.
 
 ## Arch host (container 9806 `heliostat-arch`)
 

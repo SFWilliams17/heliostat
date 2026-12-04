@@ -51,7 +51,10 @@ the viewer side: Moonlight takes about 2 ms from receiving a frame to showing it
 - an even or better frame rate with fewer dropped or late frames,
 - and no worse picture at the same bitrate.
 
-No Wolf measurement exists yet. Until there is one in `docs/baseline.md`, gaming features (gamepads, for one) wait.
+The first Wolf measurement (`docs/baseline.md`, "Wolf against Heliostat", 4 Dec 2026) puts Heliostat ahead on the
+median input-to-screen delay and level on the 95th percentile, but the measurement's own timing is coarse (it sees
+the screen about 47 times a second) and Wolf drifted between rounds, so the bar is not yet shown to be met. Until it
+is, gaming features (gamepads, for one) wait.
 
 ## Status
 
