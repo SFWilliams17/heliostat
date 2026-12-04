@@ -23,7 +23,9 @@ def _nal_type(codec, byte):
 
 
 def strip_filler(frame, codec):
-    """The frame without its filler NAL units. A frame with none is returned as it is."""
+    """The frame without its filler NAL units. A frame with none is returned as it is. `codec` is the sender's
+    name for the stream: "h264", "hevc", or a variant such as "h264-444" (same NAL syntax as its base)."""
+    codec = codec.split("-")[0]
     if _MARK[codec] not in frame:   # the usual case, checked at C speed
         return frame
     filler = FILLER_TYPE[codec]

@@ -106,7 +106,26 @@ class CommandsTest(unittest.TestCase):
         self.assertTrue(resize.portal_follows("1.3.11"))
         self.assertFalse(resize.portal_follows("1.5.0"))
         self.assertFalse(resize.portal_follows("1.6"))
-        self.assertTrue(resize.portal_follows(None), "unknown: as before")
+        self.assertFalse(resize.portal_follows(None), "unknown: off, a wrong yes freezes the cast")
+
+    def test_unit_portal_reads_the_drop_in_path(self):
+        show = ("ExecStart={ path=/opt/hypr-057/libexec/xdg-desktop-portal-hyprland ; "
+                "argv[]=/opt/hypr-057/libexec/xdg-desktop-portal-hyprland ; ignore_errors=no ; }\n")
+        self.assertEqual(resize.unit_portal(show), "/opt/hypr-057/libexec/xdg-desktop-portal-hyprland")
+        self.assertIsNone(resize.unit_portal("ExecStart=\n"))
+
+    @unittest.skipUnless(hasattr(os, "getuid"), "needs a Unix /proc")
+    def test_running_portals_finds_the_process_not_the_installed_file(self):
+        with tempfile.TemporaryDirectory() as proc:
+            def process(pid, comm, exe):
+                os.makedirs(f"{proc}/{pid}")
+                pathlib.Path(f"{proc}/{pid}/comm").write_text(comm + "\n")
+                os.symlink(exe, f"{proc}/{pid}/exe")
+            process(10, "xdg-desktop-por", "/opt/hypr-057/libexec/xdg-desktop-portal-hyprland")
+            process(11, "xdg-desktop-por", "/usr/libexec/xdg-desktop-portal-gtk")
+            process(12, "bash", "/usr/bin/bash")
+            pathlib.Path(f"{proc}/self").write_text("")
+            self.assertEqual(resize.running_portals(proc), [f"{proc}/10/exe"])
 
 
 class FakeOutputs:

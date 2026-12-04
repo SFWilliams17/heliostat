@@ -130,7 +130,10 @@ export function setupCursor({ video, send, sendInput }) {
       image.src = `data:image/png;base64,${data.png}`;
       try { await image.decode(); } catch { return; }
       if (shapes.size > 300) shapes.clear();
-      shapes.set(data.id, { w: data.w, h: data.h, hx: data.hx, hy: data.hy, image, exact: data.exact });
+      // The host numbers shapes per connection (and per cursor watcher), so a known id can bring a new picture:
+      // drop what was scaled from the old one.
+      for (const key of [...scaled.keys()]) if (key.startsWith(`${data.id}@`)) scaled.delete(key);
+      shapes.set(data.id,{ w: data.w, h: data.h, hx: data.hx, hy: data.hy, image, exact: data.exact });
       stats.shapes = shapes.size;
     }
     if (data.id && !shapes.has(data.id)) return;   // a picture we never got: keep what is shown

@@ -10,7 +10,8 @@ encoder starting with a key frame. pipewiresrc in PipeWire 1.4.x cannot follow a
 xdg-desktop-portal-hyprland 1.5.0 does not follow: after a size change it runs out of buffers and stops sending
 frames for good, to every cast of that output (tried on Hyprland 0.57.2 and PipeWire 1.6.12 with both pipewiresrc
 1.6.12 and the patched 1.4.2). 1.4.1 works because it renegotiates again whenever it runs out of buffers; 1.5.0
-dropped that. portal_follows() says whether the installed portal is one that works.
+dropped that. portal_follows() says whether the portal in use (the running one, else the one its unit starts) is
+one that works.
 
 Several viewers: the most recent request wins (a viewer that connects or resizes its window takes the screen). The
 person changing a window is the one looking at it; a first-viewer rule would tie the screen to a window that may be
@@ -234,13 +235,67 @@ def pipewiresrc_version():
     return plugin.get_version() if plugin else None
 
 
-PORTAL_PATHS = ("/usr/libexec/xdg-desktop-portal-hyprland", "/usr/lib/xdg-desktop-portal-hyprland")
+PORTAL_NAME = "xdg-desktop-portal-hyprland"
+PORTAL_PATHS = (f"/usr/libexec/{PORTAL_NAME}", f"/usr/lib/{PORTAL_NAME}")
+
+
+def running_portals(proc="/proc"):
+    """Executables of this user's running xdg-desktop-portal-hyprland processes, as /proc/<pid>/exe paths (which
+    still run when the file on disk was replaced)."""
+    found = []
+    uid = os.getuid()
+    try:
+        entries = os.listdir(proc)
+    except OSError:
+        return found
+    for pid in entries:
+        if not pid.isdigit():
+            continue
+        try:
+            if os.stat(f"{proc}/{pid}").st_uid != uid:
+                continue
+            with open(f"{proc}/{pid}/comm") as f:
+                comm = f.read().strip()
+        except OSError:
+            continue
+        if PORTAL_NAME.startswith(comm):   # comm is cut to 15 characters: "xdg-desktop-por"
+            try:
+                if os.path.basename(os.readlink(f"{proc}/{pid}/exe")).split(" ")[0] == PORTAL_NAME:
+                    found.append(f"{proc}/{pid}/exe")
+            except OSError:
+                continue
+    return found
+
+
+def unit_portal(show=None):
+    """The executable the user's portal unit starts, drop-ins included (on 480 hypr-057.conf points it at
+    /opt/hypr-057), or None."""
+    import subprocess
+    if show is None:
+        try:
+            show = subprocess.run(["systemctl", "--user", "show", "-p", "ExecStart", f"{PORTAL_NAME}.service"],
+                                  capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+    match = re.search(r"path=(\S+)", show)
+    return match.group(1) if match else None
+
+
+def portal_candidates():
+    """Where to ask for the portal's version, best first: the one running, the one its unit starts, the one a
+    distribution installs. Debian's 1.4.1 stays in /usr/libexec when a newer one is built elsewhere and run instead,
+    so the installed copy alone says nothing about the one in use."""
+    seen = []
+    for path in [*running_portals(), unit_portal(), *PORTAL_PATHS]:
+        if path and path not in seen:
+            seen.append(path)
+    return seen
 
 
 def portal_version():
     """xdg-desktop-portal-hyprland's version, such as '1.4.1', or None when it is not found."""
     import subprocess
-    for path in PORTAL_PATHS:
+    for path in portal_candidates():
         try:
             out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5).stdout
         except (OSError, subprocess.SubprocessError):
@@ -253,9 +308,10 @@ def portal_version():
 
 def portal_follows(version):
     """Whether this portal keeps a cast going through a size change: 1.4.x does, 1.5.0 stalls (module notes).
-    An unknown version counts as one that works, as before this check."""
+    An unknown version counts as one that does not: a wrong yes freezes every cast of the output for good, a wrong
+    no only keeps the screen at its size (--resize on still forces it)."""
     if not version:
-        return True
+        return False
     numbers = tuple(int(n) for n in version.split(".")[:3])
     return numbers < (1, 5, 0)
 

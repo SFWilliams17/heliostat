@@ -23,7 +23,8 @@ const EVDEV = {
   AltRight: 100, Home: 102, ArrowUp: 103, PageUp: 104, ArrowLeft: 105, ArrowRight: 106, End: 107, ArrowDown: 108,
   PageDown: 109, Insert: 110, Delete: 111, Pause: 119, MetaLeft: 125, MetaRight: 126, ContextMenu: 127,
 };
-const BUTTONS = [0x110, 0x112, 0x111, 0x113, 0x114]; // browser button 0 left, 1 middle, 2 right, 3 back, 4 forward
+// Pointer Events' `buttons` bits: 1 left, 2 right, 4 middle, 8 back, 16 forward.
+const BUTTON_BITS = [0x110, 0x111, 0x112, 0x113, 0x114];
 
 export function setupInput({ video, send, controls }) {
   // Test switches: ?raw=0 uses pointermove instead of pointerrawupdate, ?wheel=0 leaves the wheel off,
@@ -41,26 +42,44 @@ export function setupInput({ video, send, controls }) {
     return { x: Math.round((clientX - left) / scale), y: Math.round((clientY - top) / scale), vw, vh };
   }
 
+  // Buttons go by the event's `buttons` bitmask, not by pointerdown and pointerup alone: those fire only for the
+  // first button down and the last one up, and a second button pressed or released meanwhile comes as a
+  // pointermove. `held` is what the host was told is down.
+  let held = 0;
+  const syncButtons = (buttons) => {
+    const changed = (buttons ^ held) & ((1 << BUTTON_BITS.length) - 1);
+    if (!changed) return;
+    BUTTON_BITS.forEach((code, bit) => {
+      if (changed & (1 << bit)) send({ type: 'button', button: code, down: (buttons & (1 << bit)) !== 0 });
+    });
+    held = buttons & ((1 << BUTTON_BITS.length) - 1);
+  };
+
   // pointerrawupdate fires as soon as the OS reports motion, before the next animation frame.
   const moveEvent = flags.get('raw') !== '0' && 'onpointerrawupdate' in video ? 'pointerrawupdate' : 'pointermove';
   video.addEventListener(moveEvent, (e) => {
     if (locked()) {
       if (e.movementX || e.movementY) send({ type: 'move', dx: e.movementX, dy: e.movementY });
-      return;
+    } else {
+      const p = toStream(e.clientX, e.clientY);
+      // w and h: the picture's size the position refers to, so it lands right while the host screen changes size.
+      if (p.x >= 0 && p.y >= 0 && p.x < p.vw && p.y < p.vh) send({ type: 'pointer', x: p.x, y: p.y, w: p.vw, h: p.vh });
     }
-    const p = toStream(e.clientX, e.clientY);
-    // w and h: the picture's size the position refers to, so it lands right while the host screen changes size.
-    if (p.x >= 0 && p.y >= 0 && p.x < p.vw && p.y < p.vh) send({ type: 'pointer', x: p.x, y: p.y, w: p.vw, h: p.vh });
+    syncButtons(e.buttons);
   });
+  // A chorded button change is a pointermove; pointerrawupdate may not carry it.
+  if (moveEvent !== 'pointermove') video.addEventListener('pointermove', (e) => syncButtons(e.buttons));
   video.addEventListener('pointerdown', (e) => {
     video.focus();
-    if (BUTTONS[e.button] !== undefined) send({ type: 'button', button: BUTTONS[e.button], down: true });
+    // Keep the pointer's events on the video until the last button is up, so a release over the controls or
+    // outside the window still reaches the host.
+    try { video.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
+    syncButtons(e.buttons);
     e.preventDefault();
   });
-  video.addEventListener('pointerup', (e) => {
-    if (BUTTONS[e.button] !== undefined) send({ type: 'button', button: BUTTONS[e.button], down: false });
-    e.preventDefault();
-  });
+  video.addEventListener('pointerup', (e) => { syncButtons(e.buttons); e.preventDefault(); });
+  // Capture lost with a button still down (the video hidden, a lock taken): let go rather than leave it held.
+  video.addEventListener('lostpointercapture', () => { if (!locked()) syncButtons(0); });
   video.addEventListener('contextmenu', (e) => e.preventDefault());
   if (flags.get('wheel') !== '0') video.addEventListener('wheel', (e) => {
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
@@ -70,11 +89,16 @@ export function setupInput({ video, send, controls }) {
 
   // Keys go to the host while the video has focus. Without Keyboard Lock the browser keeps some shortcuts
   // (Ctrl+W, Alt+Tab); in fullscreen with the lock, those reach the host too.
+  // A key the host was told is down is always let go when it comes up, wherever focus went meanwhile (Esc ending
+  // the pointer lock, a click on the controls), or it would stay down and repeat on the host.
   video.tabIndex = 0;
+  const keysDown = new Set();
   const onKey = (down) => (e) => {
-    if (document.activeElement !== video && !locked() && !document.fullscreenElement) return;
     const code = EVDEV[e.code];
     if (code === undefined) return;
+    if (!down && keysDown.delete(code)) { send({ type: 'key', code, down }); e.preventDefault(); return; }
+    if (document.activeElement !== video && !locked() && !document.fullscreenElement) return;
+    if (down) keysDown.add(code);
     send({ type: 'key', code, down });
     e.preventDefault();
   };
@@ -82,7 +106,7 @@ export function setupInput({ video, send, controls }) {
     window.addEventListener('keydown', onKey(true));
     window.addEventListener('keyup', onKey(false));
   }
-  const releaseAll = () => send({ type: 'release' });
+  const releaseAll = () => { keysDown.clear(); held = 0; send({ type: 'release' }); };
   window.addEventListener('blur', releaseAll);
   document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
 

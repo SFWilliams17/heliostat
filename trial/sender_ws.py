@@ -302,8 +302,48 @@ class Session:
                 print(f"capture: no screen cast yet: {error}", flush=True)
                 self.detach_capture()
                 return
+            self.reopen_cursor()
+        # The virtual keyboard and pointer were bound on the old desktop's connection, where requests now vanish
+        # without an error. Input is applied on the event loop, so it is reopened there.
+        self.loop.call_soon_threadsafe(self.reopen_input)
         if self.resizer:  # a restarted desktop starts at its configured size
             self.resizer.reapply()
+
+    def reopen_input(self):
+        """Open the virtual keyboard and pointer again, on the desktop that is running now. On the event loop."""
+        if self.stopped or self.args.input != "wayland" or WaylandInput is None:
+            return
+        old = self.input
+        try:
+            new = WaylandInput(self.args.wayland_display or None)
+        except Exception as error:
+            print(f"input: not back after the desktop restarted: {error}", flush=True)
+            return
+        if self.keeper.size:
+            new.width, new.height = self.keeper.size
+        elif old:
+            new.width, new.height = old.width, old.height
+        self.input = new
+        if old:
+            old.close()   # its connection is dead: this only frees it (close() swallows the errors)
+        print("input: virtual pointer and keyboard reopened", flush=True)
+
+    def reopen_cursor(self):
+        """The cursor watcher's thread ends with the desktop it watched: start a new one. Called with capture_lock
+        held, off the event loop (stop() waits for the old thread)."""
+        old = self.cursor
+        if not old:
+            return
+        old.stop()
+        self.cursor = None
+        try:
+            width, height = self.keeper.size or (old.width, old.height)
+            new = CursorWatcher(self.args.wayland_display or None, self.send_json, width, height)
+            new.want_positions = old.want_positions
+            new.start()
+            self.cursor = new
+        except Exception as error:  # the page then keeps its own arrow
+            print(f"cursor: not back after the desktop restarted: {error}", flush=True)
 
     def stop(self):
         if self.stats_timer:

@@ -32,6 +32,11 @@ class FillerTest(unittest.TestCase):
         self.assertEqual(strip_filler(H264_SLICE + H264_FILL, "h264"), H264_SLICE)
         self.assertEqual(strip_filler(H264_SLICE, "h264"), H264_SLICE)
 
+    def test_h264_444_is_parsed_as_h264(self):
+        # The sender names the 4:4:4 stream "h264-444"; that once raised KeyError on every frame.
+        self.assertEqual(strip_filler(H264_SLICE + H264_FILL, "h264-444"), H264_SLICE)
+        self.assertEqual(strip_filler(H264_SLICE, "h264-444"), H264_SLICE)
+
     def test_three_byte_start_codes(self):
         frame = SLICE + SC3 + b"\x4c\x01\xff\x80" + SC3 + SLICE[4:]
         self.assertEqual(strip_filler(frame, "hevc"), SLICE + SC3 + SLICE[4:])

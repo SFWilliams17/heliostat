@@ -9,6 +9,7 @@
 // times how long until the click comes out, from the audio clock. "To output" is when Chrome hands the click to the
 // sound device; "heard" adds the device's own latency as Chrome reports it.
 const WAIT_MS = 25;
+const RESTART_GAP = 500;   // packets (5 s): a packet this far behind belongs to a new stream
 
 export function createAudio({ send }) {
   const stats = { state: 'starting', packets: 0, recovered: 0, skipped: 0, late: 0, decoded: 0, errors: 0,
@@ -82,12 +83,21 @@ export function createAudio({ send }) {
   // One packet: seq, timestamp in microseconds, Opus bytes. `copy` is true for the earlier packet a datagram carries.
   function onPacket(seq, timestamp, data, copy = false) {
     if (!copy) stats.packets++;
+    // Far behind: a new stream from the host (it numbers each connection's packets from 0), not a late packet.
+    if (next !== null && !copy && next - seq > RESTART_GAP) reset();
     if (next === null) next = seq;
     if (seq < next) { if (!copy) stats.late++; return; }
     if (pending.has(seq)) return;
     if (copy) stats.recovered++;
     pending.set(seq, { timestamp, data: data.slice() });
     drain();
+  }
+
+  // A new connection: its packets are numbered from 0 again, so forget where the last one was.
+  function reset() {
+    next = null;
+    missingSince = 0;
+    pending.clear();
   }
 
   // Audio clock time to the page clock, at the moment that sample leaves the sound device.
@@ -130,5 +140,5 @@ export function createAudio({ send }) {
   }
 
   setInterval(() => { if (ctx) stats.outputLatencyMs = +((ctx.outputLatency || 0) * 1000).toFixed(1); }, 1000);
-  return { stats, onPacket, resume, measureAudioDelay };
+  return { stats, onPacket, reset, resume, measureAudioDelay };
 }
