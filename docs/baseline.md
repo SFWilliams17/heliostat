@@ -2401,7 +2401,9 @@ in the VM instead of GNOME).
 ## Gaming baseline, 3 Dec 2026 (container 9804)
 
 The "before" for the gaming work: today's `trial/` (commit `3eab8511`), measured end to end so later changes and a
-future Wolf measurement have something to compare with.
+future Wolf measurement have something to compare with. Its input-to-display figures come from the input test as it
+was then, which read the probe spot on the page's main thread and added about 5 ms to its own results (next
+section, "Showing frames"); later runs with the fixed test read about 5 ms lower for the same stream.
 
 Setup. Container 9804 `heliostat-test-4`, Hyprland 0.55.2 with the patched aquamarine, Radeon 780M, 4 cores. Sender:
 `sender_ws.py --encoder va --codec hevc --bitrate 16000`, HTTPS with a self-signed certificate, datagrams on (every
